@@ -1,0 +1,103 @@
+/**
+ * @fileoverview Tests for the mirror's reading of a text query (#97): stop words of any searched
+ * language dropped, elided words kept as one phrase of their non-stop parts, Han, Kana, and Thai
+ * left to 2.x, no-word and all-stop-word queries never turned into an empty match, and a scan
+ * linear in the query's length.
+ * @module tests/services/mirror/mirror-text-query.test
+ */
+
+import { describe, expect, it } from 'vitest';
+import { isStopWord, mirrorTextMatch } from '@/services/mirror/mirror-text-query.js';
+
+describe('mirrorTextMatch', () => {
+  it.each([
+    ['soy sauce', '"sauce"'],
+    ['just mayo', '"mayo"'],
+    ['macaroni and cheese', '"macaroni" AND "cheese"'],
+    ['confiture de fraise', '"confiture" AND "fraise"'],
+    ["jus d'orange", '"orange"'],
+    ['Cookies', '"cookies"'],
+    ['lait 1,5%', '"lait" AND "1 5"'],
+    ['milk-chocolate', '"milk" AND "chocolate"'],
+    ['AND OR NOT milk', '"milk"'],
+  ])('reads %j as %s', (query, match) => {
+    expect(mirrorTextMatch(query)).toBe(match);
+  });
+
+  it('drops a word that is a stop word in any searched language, not only the five largest', () => {
+    for (const word of ['with', 'ja', 'és', 'и', 've', 'agus', 'og', 'não', 'just', 'soy']) {
+      expect({ word, stop: isStopWord(word) }).toEqual({ word, stop: true });
+    }
+    expect(isStopWord('mayo')).toBe(false);
+  });
+
+  it.each(['巧克力', 'ชาเขียว', 'matcha 抹茶', 'カレー'])(
+    'leaves %j to 2.x: its script has no separators to split on',
+    (query) => {
+      expect(mirrorTextMatch(query)).toBeUndefined();
+    },
+  );
+
+  it('leaves a query of stop words alone to 2.x rather than matching every product', () => {
+    for (const query of ['the', 'de la', 'and the', "l'a"]) {
+      expect({ query, match: mirrorTextMatch(query) }).toEqual({ query, match: undefined });
+    }
+  });
+
+  it('leaves a query with no word to 2.x, never building an empty match', () => {
+    for (const query of ['%%%', '', '  ', '_ _']) {
+      expect({ query, match: mirrorTextMatch(query) }).toEqual({ query, match: undefined });
+    }
+  });
+});
+
+/** Least CPU milliseconds per call of `run` across three samples, each batched past 20 ms. */
+function cpuMs(run: () => void): number {
+  let best = Number.POSITIVE_INFINITY;
+  for (let sample = 0; sample < 3; sample += 1) {
+    const start = process.threadCpuUsage();
+    let runs = 0;
+    let spentMs = 0;
+    do {
+      run();
+      runs += 1;
+      const used = process.threadCpuUsage(start);
+      spentMs = (used.user + used.system) / 1000;
+    } while (spentMs < 20);
+    best = Math.min(best, spentMs / runs);
+  }
+  return best;
+}
+
+describe('query scanner timing', () => {
+  /**
+   * Each shape: its builder for a size. The scan's joiners (`'`, `.`, a decimal `,`) and an elided
+   * word's split are the costliest steps, so two shapes repeat them; the timing body is
+   * synchronous, so vitest's timeout is off and the per-size CPU bound stops a super-linear scan.
+   */
+  const shapes: [string, (size: number) => string][] = [
+    ['one long line ending in a break', (size) => `${"§1 d'x".repeat(size / 6)}\ny`],
+    ['breaks throughout', (size) => '  \r\n'.repeat(size / 4)],
+    ['one joined word', (size) => `${"a'".repeat(size / 2)}b`],
+    ['a long digit run with decimal commas', (size) => `${'1,'.repeat(size / 2)}1`],
+  ];
+
+  it.each(shapes)('reads a query in linear time: %s', { timeout: 0 }, (_, build) => {
+    const sizes = [5_000, 10_000, 20_000, 40_000, 80_000, 160_000, 320_000];
+    const timed = (size: number) => {
+      const query = build(size);
+      const ms = cpuMs(() => {
+        mirrorTextMatch(query);
+      });
+      expect(ms).toBeLessThan(5 + query.length * 0.002);
+      return ms;
+    };
+    for (const size of sizes.slice(0, -1)) timed(size);
+    const [smallest, largest] = [sizes[0] as number, sizes.at(-1) as number];
+    let growth = Number.POSITIVE_INFINITY;
+    for (let pair = 0; pair < 3 && growth >= 256; pair += 1) {
+      growth = Math.min(growth, timed(largest) / timed(smallest));
+    }
+    expect(growth).toBeLessThan(256);
+  });
+});

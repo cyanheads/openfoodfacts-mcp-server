@@ -22,6 +22,7 @@ vi.mock('@/config/server-config.js', () => ({
     baseUrl: 'https://world.openfoodfacts.org',
     rateLimitProduct: 100,
     rateLimitSearch: 10,
+    rateLimitTextSearch: 10,
     rateLimitTaxonomy: 100,
   })),
 }));
@@ -30,9 +31,35 @@ import { offBrowseTaxonomyTool } from '@/mcp-server/tools/definitions/browse-tax
 import { initOpenFoodFactsService } from '@/services/openfoodfacts/openfoodfacts-service.js';
 import { getTaxonomyService, initTaxonomyService } from '@/services/taxonomy/taxonomy-service.js';
 import { CANONICAL_TAG_IDS } from '../../../fixtures/canonical-tag-ids.js';
+import {
+  AUTOCOMPLETE_CREME,
+  AUTOCOMPLETE_PLANT_BASED,
+} from '../../../fixtures/upstream-envelopes.js';
 
-/** One suggestion in the shape the autocomplete endpoint returns. */
-type Option = { id: string; text: string; taxonomy_name?: string };
+/**
+ * One suggestion in the shape the autocomplete endpoint returns: `text` the name or synonym the
+ * term matched, `name` the tag's display name.
+ */
+type Option = { id: string; text: string; name?: string; taxonomy_name?: string };
+
+/**
+ * The term the known-present check asks each live facet's vocabulary for, keyed by the taxonomy
+ * name it is sent under.
+ */
+const KNOWN_TERMS: Record<string, string> = {
+  categories: 'skyr',
+  labels: 'demeter',
+  allergens: 'kiwi',
+  additives: 'e171',
+  countries: 'kenya',
+  ingredients: 'inulin',
+};
+
+/** Whether a request is the known-present check that follows an empty answer. */
+function asksKnownTerm(input: unknown): boolean {
+  const url = new URL(String(input));
+  return KNOWN_TERMS[url.searchParams.get('taxonomy_names') ?? ''] === url.searchParams.get('q');
+}
 
 /** Wrap a body + status in a minimal Response-like mock, as a real fetch would resolve. */
 function mockResponse(body: unknown, status = 200): Response {
@@ -45,9 +72,26 @@ function mockResponse(body: unknown, status = 200): Response {
   } as unknown as Response;
 }
 
-/** Stub the autocomplete endpoint with a fixed option list. */
+/**
+ * Stub the autocomplete endpoint with a fixed option list, from a vocabulary that answers: an
+ * empty list is a genuine miss, so the check that follows it is answered.
+ */
 function stubAutocomplete(options: Option[]): void {
-  global.fetch = vi.fn().mockResolvedValue(mockResponse({ took: 1, timed_out: false, options }));
+  global.fetch = vi.fn(async (input: unknown) =>
+    mockResponse({
+      took: 1,
+      timed_out: false,
+      options:
+        options.length === 0 && asksKnownTerm(input)
+          ? [{ id: 'en:known', text: 'Known', name: 'Known' }]
+          : options,
+    }),
+  );
+}
+
+/** Stub the autocomplete endpoint as a vocabulary that answers nothing, its known term included. */
+function stubSilentVocabulary(): void {
+  global.fetch = vi.fn(async () => mockResponse({ took: 1, timed_out: false, options: [] }));
 }
 
 /** Stub the autocomplete endpoint as it answers live: the first `size` of the whole answer. */
@@ -208,7 +252,7 @@ describe('off_browse_taxonomy', () => {
   describe('live resolution (GH issue #14)', () => {
     it('resolves a term the offline sample does not hold', async () => {
       // The reported repro: "hummus" returned zero tags while en:hummus filters 4,375 products.
-      stubAutocomplete([{ id: 'en:hummus', text: 'Hummus', taxonomy_name: 'category' }]);
+      stubAutocomplete([{ id: 'en:hummus', text: 'Hummus', taxonomy_name: 'categories' }]);
 
       const result = await offBrowseTaxonomyTool.handler(
         { facet: 'categories', search: 'hummus', limit: 10 },
@@ -222,7 +266,7 @@ describe('off_browse_taxonomy', () => {
     it('returns the upstream tag verbatim rather than the singular term asked for', async () => {
       // Live-verified: "kombucha" resolves to en:kombuchas. Issue #14's own repro table says
       // en:kombucha, so a fix that assumed the query term were the tag would emit an invalid ID.
-      stubAutocomplete([{ id: 'en:kombuchas', text: 'Kombuchas', taxonomy_name: 'category' }]);
+      stubAutocomplete([{ id: 'en:kombuchas', text: 'Kombuchas', taxonomy_name: 'categories' }]);
 
       const result = await offBrowseTaxonomyTool.handler(
         { facet: 'categories', search: 'kombucha', limit: 10 },
@@ -232,6 +276,64 @@ describe('off_browse_taxonomy', () => {
       expect(result.tags.map((t) => t.id)).toEqual(['en:kombuchas']);
     });
 
+    it('lists a live tag under its display name, not the synonym its term matched, on both surfaces (#105)', async () => {
+      // Live 2026-11-30: `e171` answers en:e171 with the text "E171" it matched and the display
+      // name "E171 - Titanium dioxide".
+      stubAutocomplete([{ id: 'en:e171', text: 'E171', name: 'E171 - Titanium dioxide' }]);
+
+      const result = await runToolContract(offBrowseTaxonomyTool, {
+        facet: 'additives',
+        search: 'e171',
+      });
+
+      expect((result.structuredContent as { tags: unknown[] }).tags).toEqual([
+        { id: 'en:e171', name: 'E171 - Titanium dioxide' },
+      ]);
+      expect(contractText(result)).toContain('- `en:e171` — E171 - Titanium dioxide');
+    });
+
+    it('confirms a tag by the synonym its term matched and lists it under its display name (#105)', async () => {
+      // Live 2026-11-30: `milk` reaches en:dairies through its synonym "Milk products".
+      stubAutocomplete([
+        { id: 'en:milks', text: 'Milk as a drink', name: 'Milks' },
+        { id: 'en:dairies', text: 'Milk products', name: 'Dairies' },
+      ]);
+
+      const result = await runToolContract(offBrowseTaxonomyTool, {
+        facet: 'categories',
+        search: 'milk products',
+      });
+
+      const { tags } = result.structuredContent as { tags: { id: string; name: string }[] };
+      expect(tags[0]).toEqual({ id: 'en:dairies', name: 'Dairies' });
+      expect(contractText(result)).toContain('- `en:dairies` — Dairies');
+      expect(contractText(result)).not.toContain('Milk products');
+      await expect(
+        getTaxonomyService().canonicalizeTag('categories', 'Milk products', createMockContext()),
+      ).resolves.toEqual({ value: 'en:dairies', resolution: 'vocabulary' });
+    });
+
+    it('answers from the sample with an unchecked-vocabulary notice when the vocabulary answers nothing, its known term included, on both surfaces (#105)', async () => {
+      stubSilentVocabulary();
+
+      const result = await runToolContract(offBrowseTaxonomyTool, {
+        facet: 'categories',
+        search: 'cheese',
+      });
+
+      expect(result.isError).toBeFalsy();
+      const structured = result.structuredContent as { tags: { id: string }[]; notice?: string };
+      expect(structured.tags.map((tag) => tag.id)).toEqual(['en:cheeses', 'en:fresh-cheeses']);
+      expect(structured.notice).toContain('it answered nothing, even for "skyr", a term it holds');
+      expect(structured.notice).not.toContain('No categories tag matched');
+      expect(contractText(result)).toContain('it answered nothing, even for');
+      expect(
+        vi
+          .mocked(global.fetch)
+          .mock.calls.map(([url]) => new URL(String(url)).searchParams.get('q')),
+      ).toEqual(['cheese', 'skyr']);
+    });
+
     it('queries the autocomplete endpoint with the facet taxonomy name and the full suggestion pool', async () => {
       await offBrowseTaxonomyTool.handler({ facet: 'labels', search: 'organic', limit: 5 }, ctx);
 
@@ -239,21 +341,21 @@ describe('off_browse_taxonomy', () => {
       expect(url.host).toBe('search.openfoodfacts.org');
       expect(url.pathname).toBe('/autocomplete');
       expect(url.searchParams.get('q')).toBe('organic');
-      expect(url.searchParams.get('taxonomy_names')).toBe('label');
-      // The whole answer, not limit + 1: upstream lists compound tags ahead of the plain one, so a
-      // request sized to the limit misses the exact tag (#42). Anything past the limit still reads
-      // as truncation.
+      expect(url.searchParams.get('taxonomy_names')).toBe('labels');
+      // The whole answer, not limit + 1, so the accept rule reads all of it and a request sized to
+      // the limit cannot miss the exact tag (#42). Anything past the limit still reads as
+      // truncation.
       expect(url.searchParams.get('size')).toBe('2000');
     });
 
-    it('maps each open facet to its upstream taxonomy name', async () => {
+    it('maps each open facet to its upstream taxonomy name, the plural search-a-licious 2.x serves (#105)', async () => {
       const expected: [string, string][] = [
-        ['categories', 'category'],
-        ['labels', 'label'],
-        ['allergens', 'allergen'],
-        ['additives', 'additive'],
-        ['countries', 'country'],
-        ['ingredients', 'ingredient'],
+        ['categories', 'categories'],
+        ['labels', 'labels'],
+        ['allergens', 'allergens'],
+        ['additives', 'additives'],
+        ['countries', 'countries'],
+        ['ingredients', 'ingredients'],
       ];
 
       for (const [facet, taxonomyName] of expected) {
@@ -498,6 +600,7 @@ describe('off_browse_taxonomy', () => {
           baseUrl: 'https://world.openfoodfacts.org',
           rateLimitProduct: 100,
           rateLimitSearch: 100,
+          rateLimitTextSearch: 100,
           rateLimitTaxonomy: 1,
         }),
       );
@@ -1156,7 +1259,7 @@ describe('off_browse_taxonomy', () => {
       'plant based milk alternatives': [
         ['en:plant-based-milk-alternatives', 'Plant-based milk alternatives'],
       ],
-      // taxonomy_names=ingredient; en:egg carries the synonym text "eggs".
+      // taxonomy_names=ingredients; en:egg carries the synonym text "eggs".
       eggs: [
         ['en:eggs-from-switzerland', 'Eggs from Switzerland'],
         ['en:eggs-yolk-powder-from-free-range-hens', 'Eggs yolk powder from free range hens'],
@@ -1292,14 +1395,17 @@ describe('off_browse_taxonomy', () => {
 
     describe('a confirmed tag the substring gate drops', () => {
       /**
-       * The term spells with spaces what the tag spells with hyphens, so neither its ID nor its
-       * name contains the term, while the sample confirms it by its normalized ID.
+       * Synthetic: the tag ID drops the fraction sign as a separator, so the sample confirms the
+       * tag by its normalized ID, while the gate keeps the sign as a digit neither the ID nor the
+       * name carries.
        */
-      const TERM = 'plant based milk alternatives';
+      const TERM = '½ plant based milk alternatives';
+      /** The captured answer for the term without the sign. */
+      const CAPTURED = 'plant based milk alternatives';
       const ROW = '- `en:plant-based-milk-alternatives` — Plant-based milk alternatives';
 
       it('is listed first and counted, on both surfaces', async () => {
-        stubCaptured(TERM);
+        stubCaptured(CAPTURED);
 
         const result = await runToolContract(offBrowseTaxonomyTool, {
           facet: 'categories',
@@ -1329,8 +1435,8 @@ describe('off_browse_taxonomy', () => {
 
       it('counts toward the match total a cut names', async () => {
         stubAutocomplete([
-          ...LIVE[TERM].map(([id, text]) => ({ id, text })),
-          // Synthetic: a suggestion whose name does contain the spaced term.
+          ...LIVE[CAPTURED].map(([id, text]) => ({ id, text })),
+          // Synthetic: a suggestion whose name does contain the term.
           { id: 'en:plant-based-milk-alternatives-for-babies', text: `${TERM} for babies` },
         ]);
 
@@ -1350,8 +1456,8 @@ describe('off_browse_taxonomy', () => {
       });
 
       it('is listed first when the live answer does not name it, since the sample settles the accept rule first', async () => {
-        // Synthetic: an answer without the tag, as for the E-number terms the autocomplete answers
-        // with unrelated tags. canonicalizeTag confirms the tag from the sample with no lookup.
+        // Synthetic: an empty answer from a vocabulary that answers its known term.
+        // canonicalizeTag confirms the tag from the sample with no lookup.
         stubAutocomplete([]);
 
         const result = await runToolContract(offBrowseTaxonomyTool, {
@@ -1359,7 +1465,8 @@ describe('off_browse_taxonomy', () => {
           search: TERM,
         });
 
-        expect(global.fetch).toHaveBeenCalledOnce();
+        // The term's lookup, then the known-present check its empty answer calls for.
+        expect(global.fetch).toHaveBeenCalledTimes(2);
         const structured = result.structuredContent as { tags: { id: string }[] };
         expect(structured.tags.map((t) => t.id)).toEqual(['en:plant-based-milk-alternatives']);
         expect(contractText(result)).toContain(ROW);
@@ -1397,12 +1504,131 @@ describe('off_browse_taxonomy', () => {
         expect(text).toContain('These 1 result(s)');
       });
 
-      it('is named in the search description, beside the substring rule it is an exception to', () => {
-        const { description } = offBrowseTaxonomyTool.input.shape.search;
-        expect(description).toContain(
-          `even when neither its ID nor its name contains the term as typed ("${TERM}" → en:plant-based-milk-alternatives)`,
+      it('is named once, in the limit description', () => {
+        expect(offBrowseTaxonomyTool.input.shape.limit.description).toContain(
+          'The tag the term itself names (e.g. "lentil" → en:lentils, "US" → en:united-states) is listed first',
+        );
+        expect(offBrowseTaxonomyTool.input.shape.search.description).not.toContain(
+          'leads the list',
         );
       });
+    });
+  });
+
+  // ── #105: accents and separators folded as search-a-licious 2.x folds them ─
+
+  describe('accents and separators folded as 2.x folds them (#105)', () => {
+    /** Rows a listing holds, as `- \`id\` — name`. */
+    const rows = (text: string) => text.split('\n').filter((line) => line.startsWith('- '));
+
+    it('lists every completion of "creme", the one only an accent fold finds included, on both surfaces', async () => {
+      stubAutocomplete(AUTOCOMPLETE_CREME.options);
+
+      const result = await runToolContract(offBrowseTaxonomyTool, {
+        facet: 'categories',
+        search: 'creme',
+      });
+
+      const structured = result.structuredContent as { tags: unknown[] } & Record<string, unknown>;
+      expect(structured.tags).toEqual([
+        { id: 'en:creme-brulee', name: 'Crème brûlée' },
+        { id: 'en:cremes-fraiches', name: 'Crèmes fraîches' },
+        { id: 'en:chestnut-spreads', name: 'Chestnut spreads' },
+        { id: 'en:creme-fraiche-substitutes', name: 'Crème fraîche substitutes' },
+        { id: 'en:light-custard-cream-with-vanilla', name: 'Light custard cream with vanilla' },
+      ]);
+      expect(structured).not.toHaveProperty('notice');
+      const text = contractText(result);
+      expect(text).toContain('## categories (5 entries)');
+      expect(rows(text)).toEqual([
+        '- `en:creme-brulee` — Crème brûlée',
+        '- `en:cremes-fraiches` — Crèmes fraîches',
+        '- `en:chestnut-spreads` — Chestnut spreads',
+        '- `en:creme-fraiche-substitutes` — Crème fraîche substitutes',
+        '- `en:light-custard-cream-with-vanilla` — Light custard cream with vanilla',
+      ]);
+    });
+
+    it.each([
+      // en:plant-based is the tag the term names, so it leads.
+      [
+        'plant based',
+        ['en:plant-based', 'en:plant-based-milk-alternatives', 'en:plant-based-foods'],
+      ],
+      // Typed without the separator 2.x drops: no tag is named, so the sample block leads.
+      [
+        'plantbased',
+        ['en:plant-based-milk-alternatives', 'en:plant-based-foods', 'en:plant-based'],
+      ],
+    ] as const)(
+      'lists the hyphenated completions of "%s" and the sample entries it matches, on both surfaces',
+      async (search, first) => {
+        stubAutocomplete(AUTOCOMPLETE_PLANT_BASED.options);
+
+        const result = await runToolContract(offBrowseTaxonomyTool, {
+          facet: 'categories',
+          search,
+        });
+
+        const structured = result.structuredContent as {
+          tags: { id: string; name: string }[];
+          notice?: string;
+        };
+        const live = [
+          'en:vegan-pizzas',
+          'en:vegetable-oils',
+          'en:plant-based-pates',
+          'en:plant-based-skagenroror',
+          'en:vegan-sausages-from-tofu',
+        ];
+        expect(structured.tags.map((t) => t.id)).toEqual([...first, ...live]);
+        expect(structured.notice).toBeUndefined();
+        const text = contractText(result);
+        expect(text).toContain('## categories (8 entries)');
+        expect(rows(text)).toContain('- `en:vegan-pizzas` — Vegan pizzas');
+        expect(rows(text)).toContain('- `en:plant-based-pates` — Plant-based pâtés');
+        expect(rows(text)).toContain(
+          '- `en:plant-based-milk-alternatives` — Plant-based milk alternatives',
+        );
+        expect(text).not.toContain('No categories tag matched');
+      },
+    );
+
+    it('lists a match only folding finds without confirming it as the canonical tag, on both surfaces', async () => {
+      stubAutocomplete(
+        AUTOCOMPLETE_CREME.options.filter(
+          (option) => option.id === 'en:light-custard-cream-with-vanilla',
+        ),
+      );
+
+      const result = await runToolContract(offBrowseTaxonomyTool, {
+        facet: 'categories',
+        search: 'creme anglaise',
+      });
+
+      const structured = result.structuredContent as { tags: unknown[] };
+      expect(structured.tags).toEqual([
+        { id: 'en:light-custard-cream-with-vanilla', name: 'Light custard cream with vanilla' },
+      ]);
+      expect(rows(contractText(result))).toEqual([
+        '- `en:light-custard-cream-with-vanilla` — Light custard cream with vanilla',
+      ]);
+      // A filter on the same term confirms nothing: the accept rule reads the accent exactly.
+      await expect(
+        getTaxonomyService().canonicalizeTag('categories', 'creme anglaise', createMockContext()),
+      ).resolves.toEqual({
+        value: 'en:creme-anglaise',
+        resolution: 'normalized',
+        reason: 'no_match',
+      });
+    });
+
+    it('describes the fold in the search description', () => {
+      const { description } = offBrowseTaxonomyTool.input.shape.search;
+      expect(description).toContain('ignoring case, accents, and spacing or punctuation');
+      expect(description).toContain('"creme" keeps "Crème brûlée"');
+      expect(description).toContain('"plantbased" keeps "Plant-based foods"');
+      expect(description).not.toContain('case-insensitive substring');
     });
   });
 
@@ -1435,7 +1661,7 @@ describe('off_browse_taxonomy', () => {
       expect(structured).not.toHaveProperty('notice');
       expect(structured).not.toHaveProperty('total_in_facet');
       expect(contractText(result)).toContain('- `en:inulin` — inulin');
-      expect(fetchedUrl().searchParams.get('taxonomy_names')).toBe('ingredient');
+      expect(fetchedUrl().searchParams.get('taxonomy_names')).toBe('ingredients');
       expect(fetchedUrl().searchParams.get('q')).toBe('inulin');
     });
 

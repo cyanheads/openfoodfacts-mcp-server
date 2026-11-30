@@ -24,15 +24,25 @@ import {
   searchByTags,
 } from '@/services/mirror/mirror-queries.js';
 import {
+  ensureNutrientIndexes,
   ensureSortIndexes,
   openMirrorStore,
   SORT_COLUMNS,
   SORT_KEYS_INDEX,
   sortIndexName,
 } from '@/services/mirror/mirror-store.js';
+import { type MirrorTextMatch, mirrorTextMatch } from '@/services/mirror/mirror-text-query.js';
 import { buildMirrorRecord } from '@/services/mirror/record-builder.js';
+import type { NutrientFilter } from '@/services/openfoodfacts/types.js';
 
 type Line = Record<string, unknown>;
+
+/** The FTS5 match `query` reads as; throws for a query the mirror does not serve. */
+function textMatch(query: string): MirrorTextMatch {
+  const match = mirrorTextMatch(query);
+  if (match === undefined) throw new Error(`${query} is not served`);
+  return match;
+}
 
 const FIXTURE_DIR = new URL('../../fixtures/mirror/', import.meta.url);
 
@@ -87,6 +97,8 @@ async function write(lines: Line[], recordVersion = 1): Promise<void> {
         [...new Set(record.tags.map((key) => ids.get(key) as number))].sort((a, b) => a - b),
       ),
       doc: JSON.stringify(record.doc),
+      names: record.names,
+      ...record.nutrients,
     })),
     [],
   );
@@ -1490,5 +1502,168 @@ describe('heldTags (#98)', () => {
       codes: ['81000004'],
       total: 1,
     });
+  });
+});
+
+describe('text, nutrient, and states search (#97, #106)', () => {
+  const sugars = (value: number) => ({
+    nutrition: {
+      aggregated_set: {
+        preparation: 'as_sold',
+        per: '100g',
+        nutrients: { sugars: { value, unit: 'g' } },
+      },
+    },
+  });
+  /**
+   * 40 products: names cycle through four, popularity descends with the index, a sugars figure on
+   * every product but the multiples of 5, `en:ingredients-completed` on the even ones, and the
+   * US on every third.
+   */
+  const NAMES = ['Soy sauce', 'Chocolate cookies', 'Jus orange', 'Confiture de fraises'];
+  const CORPUS: Line[] = Array.from({ length: 40 }, (_, i) =>
+    line(String(10_000_000 + i), {
+      product_name: NAMES[i % 4],
+      popularity_key: 1_000 - i,
+      ...(i % 5 !== 0 && sugars(i === 6 ? 3.5 : i === 7 ? 3.6 : i / 10)),
+      states_tags: i % 2 === 0 ? ['en:ingredients-completed'] : ['en:ingredients-to-be-completed'],
+      countries_tags: i % 3 === 0 ? ['en:united-states'] : ['en:france'],
+    }),
+  );
+  const codesWhere = (keep: (i: number) => boolean) =>
+    CORPUS.flatMap((l, i) => (keep(i) ? [String(l.code)] : []));
+
+  async function find(
+    options: Partial<MirrorTagSearch> & { include?: MirrorTagFilter[] },
+  ): Promise<{ codes: string[]; total: number }> {
+    const page = await searchByTags(store, {
+      include: [],
+      exclude: [],
+      page: 1,
+      pageSize: 50,
+      ...options,
+    });
+    return { codes: page.docs.map((doc) => String(doc.code)), total: page.total };
+  }
+
+  beforeEach(async () => {
+    await write(CORPUS, 5);
+    const handle = await store.raw();
+    await ensureSortIndexes(handle);
+    await ensureNutrientIndexes(handle);
+  });
+
+  it('matches the products of the non-stop words, in popularity then code order, with an exact total', async () => {
+    const sauce = codesWhere((i) => i % 4 === 0);
+    await expect(find({ text: textMatch('soy sauce') })).resolves.toEqual({
+      codes: sauce,
+      total: 10,
+    });
+    await expect(find({ text: textMatch('cookie') })).resolves.toEqual(
+      await find({ text: textMatch('cookies') }),
+    );
+    await expect(find({ text: textMatch('confiture de fraise') })).resolves.toMatchObject({
+      total: 10,
+    });
+    await expect(find({ text: textMatch("jus d'orange") })).resolves.toMatchObject({ total: 10 });
+    await expect(find({ text: textMatch('sauce chocolate') })).resolves.toEqual({
+      codes: [],
+      total: 0,
+    });
+  });
+
+  it('compares a nutrient bound as given: gt 3.5 excludes 3.5 and keeps 3.6', async () => {
+    const bound: NutrientFilter[] = [{ nutrient: 'sugars', operator: 'gt', value: 3.5 }];
+    const { codes, total } = await find({ nutrients: bound });
+    expect(codes).not.toContain(String(CORPUS[6]?.code));
+    expect(codes).toContain(String(CORPUS[7]?.code));
+    expect(codes).toEqual(codesWhere((i) => i % 5 !== 0 && i !== 6 && (i === 7 || i / 10 > 3.5)));
+    expect(total).toBe(codes.length);
+    const gte = await find({ nutrients: [{ nutrient: 'sugars', operator: 'gte', value: 3.5 }] });
+    expect(gte.codes).toContain(String(CORPUS[6]?.code));
+  });
+
+  it('combines text, nutrient, tag, states, and exclusion constraints, every sort key and page included', async () => {
+    const expected = codesWhere(
+      (i) => i % 4 === 1 && i % 5 !== 0 && i / 10 < 3 && i % 2 === 0 && i % 3 !== 0,
+    );
+    const options = {
+      text: textMatch('chocolate'),
+      nutrients: [{ nutrient: 'sugars', operator: 'lt', value: 3 }] as NutrientFilter[],
+      include: [{ facet: 'states', value: 'en:ingredients-completed' }] as MirrorTagFilter[],
+      exclude: [{ facet: 'countries', value: 'en:united-states' }] as MirrorTagFilter[],
+    };
+    // Odd indexes cycle through `Chocolate cookies` only at i % 4 === 1, never even: none match.
+    expect(expected).toEqual([]);
+    await expect(find(options)).resolves.toEqual({ codes: [], total: 0 });
+    const loose = codesWhere((i) => i % 4 === 1 && i % 3 !== 0);
+    const looseOptions = { ...options, include: [], nutrients: [] as NutrientFilter[] };
+    await expect(find({ ...looseOptions, text: textMatch('cookies') })).resolves.toEqual({
+      codes: loose,
+      total: loose.length,
+    });
+    for (const sortBy of SORT_COLUMNS) {
+      const page = await find({
+        ...looseOptions,
+        text: textMatch('cookies'),
+        sortBy,
+        pageSize: 2,
+        page: 2,
+      });
+      expect(page.total).toBe(loose.length);
+      expect(page.codes).toHaveLength(2);
+    }
+    await expect(
+      find({ ...looseOptions, text: textMatch('cookies'), page: 99, pageSize: 10 }),
+    ).resolves.toEqual({ codes: [], total: loose.length });
+  });
+
+  it('filters on en:ingredients-completed alone, and matches nothing for a state it never indexes', async () => {
+    await expect(
+      find({ include: [{ facet: 'states', value: 'en:ingredients-completed' }] }),
+    ).resolves.toEqual({ codes: codesWhere((i) => i % 2 === 0), total: 20 });
+    await expect(
+      find({ include: [{ facet: 'states', value: 'en:ingredients-to-be-completed' }] }),
+    ).resolves.toEqual({ codes: [], total: 0 });
+  });
+
+  it('reads no product row per match: only the page joins products for its documents', async () => {
+    const { reader, statements } = await recordingReader();
+    await searchByTags(reader, {
+      include: [{ facet: 'countries', value: 'en:france' }],
+      exclude: [],
+      page: 1,
+      pageSize: 5,
+      text: textMatch('sauce'),
+      nutrients: [{ nutrient: 'sugars', operator: 'lt', value: 10 }],
+    });
+    const handle = await store.raw();
+    // The page's own documents, and the one-seek `MAX(rowid)` bound a cut plans with, read rows.
+    const perMatch = statements.filter((s) => !s.includes(PAGE_JOIN) && !s.includes('MAX(rowid)'));
+    expect(perMatch.some((sql) => sql.includes('products_fts'))).toBe(true);
+    for (const sql of perMatch) {
+      const plan = handle
+        .prepare<{ detail: string }>(`EXPLAIN QUERY PLAN ${sql}`)
+        .all(...Array.from(sql.matchAll(/\?/g), () => 1))
+        .map((r) => r.detail);
+      // `products` is read as itself or as `w` or `r`; only through a covering index.
+      expect({
+        sql,
+        rows: plan.filter(
+          (d) => /^(SCAN|SEARCH) (products|w|r)\b/.test(d) && !d.includes('COVERING INDEX'),
+        ),
+      }).toEqual({ sql, rows: [] });
+    }
+  });
+
+  it('keeps the tag-only call shape: no text or nutrients reads exactly what it read before', async () => {
+    const { reader, statements } = await recordingReader();
+    await searchByTags(reader, {
+      include: [{ facet: 'countries', value: 'en:france' }],
+      exclude: [],
+      page: 1,
+      pageSize: 5,
+    });
+    expect(statements.some((sql) => /products_fts|product_search/.test(sql))).toBe(false);
   });
 });

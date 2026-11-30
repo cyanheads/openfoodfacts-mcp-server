@@ -1,6 +1,6 @@
 # openfoodfacts-mcp-server - Directory Structure
 
-Generated on: 2026-11-24 23:02:19
+Generated on: 2026-11-30 10:46:15
 
 ```text
 openfoodfacts-mcp-server/
@@ -167,6 +167,7 @@ openfoodfacts-mcp-server/
 │   │       └── record-metadata.ts
 │   ├── services/
 │   │   ├── mirror/
+│   │   │   ├── analyzer-stop-words.ts
 │   │   │   ├── mirror-feeds.ts
 │   │   │   ├── mirror-ingester.ts
 │   │   │   ├── mirror-job.ts
@@ -175,15 +176,18 @@ openfoodfacts-mcp-server/
 │   │   │   ├── mirror-scheduler.ts
 │   │   │   ├── mirror-store.ts
 │   │   │   ├── mirror-sync.ts
+│   │   │   ├── mirror-text-query.ts
 │   │   │   └── record-builder.ts
 │   │   ├── openfoodfacts/
 │   │   │   ├── nutrition-sets.ts
 │   │   │   ├── openfoodfacts-service.ts
+│   │   │   ├── text-search-langs.ts
 │   │   │   ├── types.ts
 │   │   │   └── user-agent.ts
 │   │   └── taxonomy/
 │   │       ├── brand-keys.ts
 │   │       ├── brand-synonyms.ts
+│   │       ├── stream-safe.ts
 │   │       ├── tag-id.ts
 │   │       └── taxonomy-service.ts
 │   ├── utils/
@@ -242,7 +246,9 @@ openfoodfacts-mcp-server/
 │   │   │   ├── le1000-no-nutrition-0025000054167.json
 │   │   │   ├── le1000-per-100ml-0008295661012.json
 │   │   │   ├── le1000-per-serving-0000651041025.json
-│   │   │   └── le1000-prepared-only-0799475327049.json
+│   │   │   ├── le1000-prepared-only-0799475327049.json
+│   │   │   ├── pre-migration-2.ts
+│   │   │   └── pre-migration-3.ts
 │   │   ├── as-sold-captures.ts
 │   │   ├── barcode-cases.ts
 │   │   ├── canonical-tag-ids.ts
@@ -250,9 +256,12 @@ openfoodfacts-mcp-server/
 │   ├── mcp-server/
 │   │   └── tools/
 │   │       ├── definitions/
+│   │       │   ├── __snapshots__/
+│   │       │   │   └── tool-structure.snap
 │   │       │   ├── browse-taxonomy.tool.test.ts
 │   │       │   ├── compare-products.tool.test.ts
 │   │       │   ├── get-product.tool.test.ts
+│   │       │   ├── index.test.ts
 │   │       │   └── search-products.tool.test.ts
 │   │       └── record-metadata.test.ts
 │   ├── prompts/
@@ -267,6 +276,7 @@ openfoodfacts-mcp-server/
 │   │   │   ├── mirror-scheduler.test.ts
 │   │   │   ├── mirror-store.test.ts
 │   │   │   ├── mirror-sync.test.ts
+│   │   │   ├── mirror-text-query.test.ts
 │   │   │   └── record-builder.test.ts
 │   │   ├── openfoodfacts/
 │   │   │   ├── nutrition-sets.test.ts

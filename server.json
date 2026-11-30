@@ -37,7 +37,14 @@
         },
         {
           "name": "OFF_RATE_LIMIT_SEARCH",
-          "description": "Search rate limit (requests/min).",
+          "description": "Tag-only search rate limit (requests/min). Applies to searches by tag filters alone that read /api/v2/search. Matches the 10 req/min/IP Open Food Facts documents for that endpoint.",
+          "format": "string",
+          "isRequired": false,
+          "default": "10"
+        },
+        {
+          "name": "OFF_RATE_LIMIT_TEXT_SEARCH",
+          "description": "Text search rate limit (requests/min). Applies to searches carrying a query, nutrient filters, or an ingredient filter, which read search.openfoodfacts.org, and to the text index date check sent beside them.",
           "format": "string",
           "isRequired": false,
           "default": "10"
@@ -90,7 +97,14 @@
         },
         {
           "name": "OFF_RATE_LIMIT_SEARCH",
-          "description": "Search rate limit (requests/min).",
+          "description": "Tag-only search rate limit (requests/min). Applies to searches by tag filters alone that read /api/v2/search. Matches the 10 req/min/IP Open Food Facts documents for that endpoint.",
+          "format": "string",
+          "isRequired": false,
+          "default": "10"
+        },
+        {
+          "name": "OFF_RATE_LIMIT_TEXT_SEARCH",
+          "description": "Text search rate limit (requests/min). Applies to searches carrying a query, nutrient filters, or an ingredient filter, which read search.openfoodfacts.org, and to the text index date check sent beside them.",
           "format": "string",
           "isRequired": false,
           "default": "10"

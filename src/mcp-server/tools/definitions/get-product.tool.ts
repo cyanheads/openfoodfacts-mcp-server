@@ -201,9 +201,9 @@ function normalizedUnit(base: string): string | undefined {
   return nutrient.startsWith('fruits') || nutrient.startsWith('collagen') ? '%' : 'g';
 }
 
-/** The unit every open-map entry carries, stated once for both maps. */
+/** The unit every open-map entry carries, stated on `additional_100g`, which the serving map points to. */
 const NUTRIMENT_UNIT_DESCRIPTION =
-  'Unit Open Food Facts normalizes this nutrient to: "g" for most nutrients, "kJ" for energy, energy_kj, and energy_from_fat, "kcal" for energy_kcal, "% vol" for alcohol, "%" for the fruits-vegetables, collagen, cocoa, whole-grain, moisture, and crude (ash, fat, fibre, protein) ratios, and "mmol/l" for water hardness; a _prepared entry takes its base nutrient\'s unit. Absent for the unitless pH and glycemic index.';
+  'Unit Open Food Facts normalizes this nutrient to: "g" for most, "kJ" for energy, energy_kj, and energy_from_fat, "kcal" for energy_kcal, "% vol" for alcohol, "%" for the fruits-vegetables, collagen, cocoa, whole-grain, moisture, and crude (ash, fat, fibre, protein) ratios, and "mmol/l" for water hardness; a _prepared entry takes its base nutrient\'s unit. Absent for the unitless pH and glycemic index.';
 
 /**
  * Collects every numeric nutrient carrying `suffix` that is not already a named field, keyed by the
@@ -334,25 +334,34 @@ function normalizeNutrientLevels(
   return Object.keys(levels).length > 1 ? levels : undefined;
 }
 
-/** The description of one level, `nutrient` named as the text names it. */
+/**
+ * The description of one level, `nutrient` named as the text names it. The values and when a level
+ * is absent are stated once, on `nutrient_levels`.
+ */
 const levelDescription = (nutrient: string) =>
-  `"low", "moderate", or "high". Absent when Open Food Facts has no ${nutrient} figure for the product.`;
+  `${nutrient.charAt(0).toUpperCase()}${nutrient.slice(1)} level.`;
 
 /**
- * Fields every parsed-ingredient entry carries, at every level of the tree. A factory rather than
- * a shared object so each level gets its own schema instances.
+ * Fields every parsed-ingredient entry carries, at every level of the tree, each described in that
+ * level's words: the top level states what a field holds, and the levels below name their own entry
+ * rather than restate it. A factory rather than a shared object so each level gets its own schema
+ * instances.
  */
-const ingredientEntryFields = () => ({
-  id: z.string().optional().describe('Canonical ingredient ID (e.g. "en:sugar", "en:salt").'),
-  text: z.string().describe('Ingredient name as it appears in the list.'),
-  percent_estimate: z
-    .number()
-    .optional()
-    .describe(
-      "Estimated share of the whole product, in percent. On a sub-ingredient it is still a share of the whole product, not of its parent — a parent's estimate already includes its sub-ingredients, so summing across levels double-counts.",
-    ),
-  vegan: z.string().optional().describe('"yes", "no", or "maybe" — absent when unknown.'),
-  vegetarian: z.string().optional().describe('"yes", "no", or "maybe" — absent when unknown.'),
+const ingredientEntryFields = (describe: Record<keyof IngredientEntry, string>) => ({
+  id: z.string().optional().describe(describe.id),
+  text: z.string().describe(describe.text),
+  percent_estimate: z.number().optional().describe(describe.percent_estimate),
+  vegan: z.string().optional().describe(describe.vegan),
+  vegetarian: z.string().optional().describe(describe.vegetarian),
+});
+
+/** The descriptions of a below-top entry's fields, `entry` naming that entry. */
+const nestedEntryDescriptions = (entry: string, percentEstimate: string) => ({
+  id: `Canonical ID of the ${entry}.`,
+  text: `Name of the ${entry} as listed.`,
+  percent_estimate: percentEstimate,
+  vegan: `Vegan verdict for the ${entry}.`,
+  vegetarian: `Vegetarian verdict for the ${entry}.`,
 });
 
 /**
@@ -366,33 +375,45 @@ const INGREDIENT_TREE_DEPTH = 3;
 
 /** A third-level entry — the deepest the schema declares, so it carries no `ingredients` of its own. */
 const thirdLevelIngredient = z
-  .object(ingredientEntryFields())
-  .describe(
-    'A sub-ingredient at the third level. An entry nested deeper upstream is listed at this level too, directly after the entry it belongs under.',
-  );
+  .object(
+    ingredientEntryFields(
+      nestedEntryDescriptions(
+        'third-level entry',
+        'Share of the whole product, in percent, as at the second level.',
+      ),
+    ),
+  )
+  .describe('A third-level sub-ingredient, or one nested deeper upstream.');
 
 /** A second-level entry, whose own sub-ingredients are the third level. */
 const secondLevelIngredient = z
   .object({
-    ...ingredientEntryFields(),
+    ...ingredientEntryFields(
+      nestedEntryDescriptions(
+        'sub-ingredient',
+        "Its share of the whole product, not of its parent, in percent — the parent's estimate already includes it, so summing across levels double-counts.",
+      ),
+    ),
     ingredients: z
       .array(thirdLevelIngredient)
       .optional()
       .describe(
-        'Sub-ingredients of this entry. Anything nested deeper upstream is listed here as well, right after the entry it belongs under, so no entry is dropped. Absent when the entry has none.',
+        'Its sub-ingredients; anything nested deeper upstream is listed here too, right after the entry it belongs under, so none is dropped.',
       ),
   })
   .describe('A sub-ingredient of a top-level entry.');
 
-/** One parsed-ingredient entry and its sub-ingredients, as the output carries them. */
-type IngredientOutput = {
+/** The fields of one parsed-ingredient entry, at any level. */
+type IngredientEntry = {
   id?: string;
   text: string;
   percent_estimate?: number;
   vegan?: string;
   vegetarian?: string;
-  ingredients?: IngredientOutput[];
 };
+
+/** One parsed-ingredient entry and its sub-ingredients, as the output carries them. */
+type IngredientOutput = IngredientEntry & { ingredients?: IngredientOutput[] };
 
 /**
  * Normalize a parsed-ingredient list, keeping each entry's sub-ingredients nested under it down to
@@ -472,7 +493,7 @@ function servingSizeLine(
 export const offGetProductTool = tool('off_get_product', {
   title: 'Get Food Product by Barcode',
   description:
-    'Fetch a packaged food product by barcode (4–40 digits: EAN-13, EAN-8, UPC, and the shorter and longer codes Open Food Facts also holds) from Open Food Facts. Returns the product name and generic name, brand, quantity, ingredients (raw text and parsed list), declared allergens, trace allergens the label warns about, additives, the product-level vegan/vegetarian/palm-oil analysis, computed scores (Nutri-Score a–e and Green-Score, each with the points behind its grade, and NOVA 1–4), the low/moderate/high levels of fat, saturated fat, sugars, and salt Open Food Facts computes, nutrition per serving and per 100 g, or per 100 ml for liquids, categories, labels, packaging, origins, countries of sale, image URL, data completeness, and when the record was last modified and created. The ingredients text is in the record\'s main language, named by lang, and can be a contributor\'s translation rather than what the pack prints; ingredients_text_languages carries the text in every language entered, and image_ingredients_url and image_nutrition_url link the label photos to check it against. Open Food Facts is a crowd-sourced database — a missing field means "not yet entered by contributors," not that the attribute is absent from the actual product. Nutrition is the exception: Open Food Facts returns one preparation state per read, so a read of prepared figures (_prepared keys under nutriments) omits as-sold figures the record can still hold; when that happens, one more product read fetches the as-sold set the record stores into the as-sold fields, and nutriments.stored_as_sold says whether it was read, the record stores none, or it could not be read. Computed scores carry regional formula caveats and are indicators, not absolute rankings; Nutri-Score points rank products of one kind only. Data is under ODbL 1.0 — cite Open Food Facts in downstream use.',
+    'Fetch a packaged food product by barcode (4–40 digits: EAN-13, EAN-8, UPC, and the shorter and longer codes Open Food Facts also holds) from Open Food Facts. Returns name and generic name, brand, quantity, ingredients (raw text and parsed list), declared allergens, trace allergens the label warns about, additives, the vegan/vegetarian/palm-oil analysis, computed scores (Nutri-Score a–e and Green-Score, each with the points behind its grade, and NOVA 1–4), the fat, saturated fat, sugars, and salt levels Open Food Facts computes, nutrition per serving and per 100 g, or per 100 ml for liquids, categories, labels, packaging, origins, countries of sale, image URLs, data completeness, and when the record was last modified and created. The ingredients text is in the record\'s main language and can be a contributor\'s translation. Open Food Facts is a crowd-sourced database — a missing field means "not yet entered by contributors," not that the attribute is absent from the actual product. Nutrition is the exception: Open Food Facts returns one preparation state per read, so a read of prepared figures (_prepared keys) omits as-sold figures the record can still hold; one more product read then fetches the as-sold set the record stores into the as-sold fields, and nutriments.stored_as_sold says how it went. Computed scores carry regional formula caveats and are indicators, not absolute rankings; Nutri-Score points rank products of one kind only. Data is under ODbL 1.0 — cite Open Food Facts in downstream use.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
   input: z.object({
@@ -480,13 +501,13 @@ export const offGetProductTool = tool('off_get_product', {
       .string()
       .regex(BARCODE_PATTERN, BARCODE_PATTERN_MESSAGE)
       .describe(
-        'Product barcode, digits only: 4–40 digits after any leading zeros. The primary key for Open Food Facts — the barcode of an off_search_products row works as is. Example: "3017620422003" (Nutella FR).',
+        'Product barcode, digits only: 4–40 digits after any leading zeros; the barcode of an off_search_products row works as is. Example: "3017620422003" (Nutella FR).',
       ),
     fields: z
-      .array(z.enum(FIELD_OPTIONS).describe('A specific product field to include in the response.'))
+      .array(z.enum(FIELD_OPTIONS))
       .optional()
       .describe(
-        'Subset of fields to return. Omitting returns all standard fields. Use to reduce payload when only scores or ingredients are needed. A field that cannot be read on its own arrives with what it depends on: nutriments brings serving_size, serving_quantity, and serving_quantity_unit so per-serving figures carry their denominator, serving_quantity and serving_quantity_unit each bring the other plus serving_size, since a quantity reads only with its unit, and nutrient_levels brings nutriments and the same serving fields, since the figures nutriments holds decide its basis. ingredients_text and ingredients_text_languages each bring lang, which names the main language. nutriscore_score brings nutriscore_grade and ecoscore_score brings ecoscore_grade, the grade its points stand behind. requested_fields echoes the full set that was fetched.',
+        'Subset of fields to return, to cut payload; omitting it returns all standard fields. A field arrives with what it depends on: nutriments brings serving_size, serving_quantity, and serving_quantity_unit; serving_quantity and serving_quantity_unit each bring the other plus serving_size; nutrient_levels brings nutriments and the same serving fields; ingredients_text and ingredients_text_languages bring lang; nutriscore_score brings nutriscore_grade and ecoscore_score brings ecoscore_grade. requested_fields echoes the full set fetched.',
       ),
   }),
 
@@ -494,19 +515,16 @@ export const offGetProductTool = tool('off_get_product', {
     barcode: z
       .string()
       .describe(
-        'The input barcode, echoed back unchanged. Open Food Facts can hold the record under another form of the same code (030000010402 resolves to the record stored as 0030000010402); that stored form is not reported.',
+        'The input barcode, echoed back unchanged, even when Open Food Facts holds the record under another form of the code (030000010402 resolves to 0030000010402).',
       ),
     product: z
       .object({
-        product_name: z
-          .string()
-          .optional()
-          .describe('Product name. May be absent if not yet entered by contributors.'),
+        product_name: z.string().optional().describe('Product name.'),
         generic_name: z
           .string()
           .optional()
           .describe(
-            'What the product is, in its main language (e.g. "Cacao fortement dégraissé sucré." for the product named "1848"), often the only description when product_name holds a brand or line name. Absent when contributors have not entered one in the product\'s main language, even if a translation exists, or when mirror_fields_unread names it as not read.',
+            'What the product is, in its main language (e.g. "Cacao fortement dégraissé sucré." for "1848"), often the only description when product_name is a brand or line name. Absent when none is entered in the main language, even if a translation exists.',
           ),
         brands: z.string().optional().describe('Brand name(s), comma-separated.'),
         quantity: z
@@ -517,13 +535,13 @@ export const offGetProductTool = tool('off_get_product', {
           .string()
           .optional()
           .describe(
-            'Language code of the record\'s main language (e.g. "en"), the language ingredients_text is in. Absent when mirror_fields_unread names it as not read.',
+            'Language code of the record\'s main language (e.g. "en"), the language ingredients_text is in.',
           ),
         ingredients_text: z
           .string()
           .optional()
           .describe(
-            "Raw ingredients text in the record's main language, the one lang names. It can be a contributor's translation rather than the text printed on the pack, so when it is short or disagrees with allergens_tags, read ingredients_text_languages and the image_ingredients_url photo.",
+            "Raw ingredients text in the record's main language, the one lang names. It can be a contributor's translation rather than the text on the pack, so when it is short or disagrees with allergens_tags, check ingredients_text_languages and the image_ingredients_url photo.",
           ),
         ingredients_text_languages: z
           .record(
@@ -532,55 +550,59 @@ export const offGetProductTool = tool('off_get_product', {
           )
           .optional()
           .describe(
-            'Ingredients text in every language contributors entered, keyed by language code, the main language included. Languages entered empty are left out. Absent when no language holds any text, or when mirror_fields_unread names it as not read.',
+            'Ingredients text in every language entered, keyed by language code, the main language included; empty ones are left out.',
           ),
         ingredients: z
           .array(
             z
               .object({
-                ...ingredientEntryFields(),
+                ...ingredientEntryFields({
+                  id: 'Canonical ingredient ID (e.g. "en:sugar").',
+                  text: 'Ingredient name as it appears in the list.',
+                  percent_estimate: 'Estimated share of the whole product, in percent.',
+                  vegan: 'Vegan verdict: "yes", "no", or "maybe"; absent when unknown.',
+                  vegetarian: 'Vegetarian verdict, in the same values.',
+                }),
                 ingredients: z
                   .array(secondLevelIngredient)
                   .optional()
                   .describe(
-                    'Sub-ingredients of this entry (e.g. the flours under "cereal"), in the same entry shape and nested up to two more levels. Absent when the entry has none.',
+                    'Sub-ingredients of this entry (e.g. the flours under "cereal"), in the same entry shape, nested up to two more levels; absent when it has none.',
                   ),
               })
-              .describe('A single top-level parsed ingredient entry.'),
+              .describe('A top-level ingredient entry.'),
           )
           .optional()
           .describe(
-            'Parsed ingredient list, top level in label order, each entry carrying its sub-ingredients. Absent when not yet parsed by contributors.',
+            'Parsed ingredient list, top level in label order, each entry carrying its sub-ingredients.',
           ),
         allergens_tags: z
-          .array(z.string().describe('Canonical allergen tag ID (e.g. "en:milk", "en:gluten").'))
+          .array(z.string())
           .optional()
           .describe(
-            'Canonical allergen tag IDs. Absence means not yet entered — not that the product is allergen-free.',
+            'Canonical allergen tag IDs (e.g. "en:milk"). Absence means not yet entered — not that the product is allergen-free.',
           ),
         traces_tags: z
-          .array(z.string().describe('Canonical allergen tag ID (e.g. "en:nuts").'))
+          .array(z.string())
           .optional()
           .describe(
-            'Allergens the label says the product may contain as traces, from cross-contamination warnings. Distinct from allergens_tags, which carries allergens declared in the ingredients. ["en:none"] means the label states no traces; an empty array or an absent field means not yet entered, not trace-free. Values resolve through off_browse_taxonomy\'s allergens facet.',
+            'Allergen tag IDs the label warns the product may contain as traces (e.g. "en:nuts"), apart from the allergens_tags it declares. ["en:none"] means the label states no traces; empty or absent means not yet entered, not trace-free. Values resolve through off_browse_taxonomy\'s allergens facet.',
           ),
         additives_tags: z
-          .array(z.string().describe('E-number additive tag ID (e.g. "en:e322", "en:e322i").'))
+          .array(z.string())
           .optional()
-          .describe('E-number additive tag IDs. Absence means not yet entered.'),
+          .describe('E-number additive tag IDs (e.g. "en:e322", "en:e322i").'),
         ingredients_analysis_tags: z
-          .array(
-            z.string().describe('Analysis verdict tag (e.g. "en:non-vegan", "en:palm-oil-free").'),
-          )
+          .array(z.string())
           .optional()
           .describe(
-            'Product-level vegan, vegetarian, and palm-oil verdicts computed by Open Food Facts from the parsed ingredients. "maybe-" and "-status-unknown" values mean the ingredients could not settle it (e.g. "en:maybe-vegan").',
+            'Product-level vegan, vegetarian, and palm-oil verdicts Open Food Facts computes from the parsed ingredients (e.g. "en:non-vegan", "en:palm-oil-free"); "maybe-" and "-status-unknown" values mean the ingredients could not settle it.',
           ),
         nutriscore_grade: z
           .string()
           .optional()
           .describe(
-            'Nutri-Score grade, lowercase: "a" (highest nutritional quality) through "e", "unknown" when the nutrition data entered is not enough to compute it, or "not-applicable" for product categories the score does not cover. Absent when Open Food Facts sent none. Regional formula variants exist.',
+            'Nutri-Score grade: "a" (highest nutritional quality) through "e"; "unknown" when the nutrition entered cannot compute it, or "not-applicable" for categories the score does not cover. Regional formula variants exist.',
           ),
         nutriscore_score: z.number().optional().describe(NUTRISCORE_POINTS_DESCRIPTION),
         nova_group: z
@@ -593,7 +615,7 @@ export const offGetProductTool = tool('off_get_product', {
           .string()
           .optional()
           .describe(
-            'Green-Score (formerly Eco-Score) environmental impact grade: "a-plus" (lowest impact), then "a" through "f"; "unknown" when the data it needs is missing, or "not-applicable" for product categories the score does not cover. Highly variable — depends on packaging, origins, and transport data completeness.',
+            'Green-Score (formerly Eco-Score) environmental impact grade: "a-plus" (lowest impact), then "a" through "f"; "unknown" when its data is missing, or "not-applicable" for categories it does not cover. Varies with how complete the packaging, origins, and transport data are.',
           ),
         ecoscore_score: z.number().optional().describe(GREEN_SCORE_POINTS_DESCRIPTION),
         nutrient_levels: z
@@ -601,7 +623,7 @@ export const offGetProductTool = tool('off_get_product', {
             basis: z
               .enum(['as_sold', 'prepared'])
               .describe(
-                'The figures the levels describe: "as_sold" for the product as sold, or "prepared" when this read\'s nutrition is the prepared product\'s (the _prepared figures), which Open Food Facts computes the levels on in preference to as-sold ones. A prepared verdict can disagree with the as-sold figures nutriments fills from the stored set.',
+                'Which figures the levels describe: "as_sold", or "prepared" when this read\'s nutrition is the prepared product\'s, which Open Food Facts prefers for the levels. A prepared verdict can disagree with the as-sold figures nutriments fills from the stored set.',
               ),
             fat: z.string().optional().describe(levelDescription('fat')),
             saturated_fat: z.string().optional().describe(levelDescription('saturated fat')),
@@ -610,209 +632,160 @@ export const offGetProductTool = tool('off_get_product', {
           })
           .optional()
           .describe(
-            "Open Food Facts' verdict on the product's fat, saturated fat, sugars, and salt per 100 g, or per 100 ml for liquids: low, moderate, or high against fixed thresholds, halved for products in en:beverages. Open Food Facts computes it on one set of figures, the prepared ones when the record holds them, so basis says which the verdict describes. Absent when Open Food Facts computed none, as for a record with no nutrition figures or a category it exempts (tea, coffee), or when mirror_fields_unread names it as not read.",
+            'Open Food Facts\' verdict on fat, saturated fat, sugars, and salt per 100 g, or per 100 ml for liquids: each "low", "moderate", or "high" against fixed thresholds (halved for en:beverages), and absent when Open Food Facts has no figure for that nutrient. It is computed on one set of figures, the prepared ones when the record holds them; basis says which. Absent when none was computed, as for a record without nutrition figures or an exempt category (tea, coffee).',
           ),
         nutriments: z
           .object({
-            energy_kcal_100g: z
-              .number()
-              .optional()
-              .describe('Energy in kcal per 100 g, or per 100 ml for liquids.'),
-            fat_100g: z
-              .number()
-              .optional()
-              .describe('Total fat in grams per 100 g, or per 100 ml for liquids.'),
-            saturated_fat_100g: z
-              .number()
-              .optional()
-              .describe('Saturated fat in grams per 100 g, or per 100 ml for liquids.'),
+            energy_kcal_100g: z.number().optional().describe('Energy in kcal.'),
+            fat_100g: z.number().optional().describe('Total fat in grams.'),
+            saturated_fat_100g: z.number().optional().describe('Saturated fat in grams.'),
             carbohydrates_100g: z
               .number()
               .optional()
               .describe(
-                "Carbohydrates in grams per 100 g, or per 100 ml for liquids: Open Food Facts' carbohydrates nutrient. Records entered from US labels often hold the label's total, fiber included, here; carbohydrates_total_100g is the separate total including fiber.",
+                "Carbohydrates in grams: Open Food Facts' carbohydrates nutrient, which records entered from US labels often fill with the label's total, fiber included; carbohydrates_total_100g is the separate total.",
               ),
             carbohydrates_total_100g: z
               .number()
               .optional()
               .describe(
-                "Total carbohydrates including fiber, in grams per 100 g, or per 100 ml for liquids: a separate Open Food Facts nutrient from carbohydrates_100g, never derived from it or merged into it. A record can hold either, both, or neither. Its per-serving figure is additional_serving's carbohydrates_total.",
+                "Total carbohydrates including fiber in grams. A separate Open Food Facts nutrient from carbohydrates_100g, never derived from or merged into it; a record can hold either, both, or neither, and its per-serving figure is additional_serving's carbohydrates_total.",
               ),
-            sugars_100g: z
-              .number()
-              .optional()
-              .describe('Total sugars in grams per 100 g, or per 100 ml for liquids.'),
-            fiber_100g: z
-              .number()
-              .optional()
-              .describe(
-                'Dietary fiber in grams per 100 g, or per 100 ml for liquids. Often absent.',
-              ),
-            proteins_100g: z
-              .number()
-              .optional()
-              .describe('Protein in grams per 100 g, or per 100 ml for liquids.'),
-            salt_100g: z
-              .number()
-              .optional()
-              .describe('Salt in grams per 100 g, or per 100 ml for liquids.'),
-            sodium_100g: z
-              .number()
-              .optional()
-              .describe('Sodium in grams per 100 g, or per 100 ml for liquids.'),
-            energy_kcal_serving: z
-              .number()
-              .optional()
-              .describe(
-                'Energy per serving in kcal. Absent when serving size not defined, and beside figures read from a stored as-sold set, which come per 100 g, or per 100 ml for liquids, only.',
-              ),
-            fat_serving: z
-              .number()
-              .optional()
-              .describe(
-                'Total fat per serving in grams. Absent when serving size not defined, and beside figures read from a stored as-sold set, which come per 100 g, or per 100 ml for liquids, only.',
-              ),
-            sugars_serving: z
-              .number()
-              .optional()
-              .describe(
-                'Sugars per serving in grams. Absent when serving size not defined, and beside figures read from a stored as-sold set, which come per 100 g, or per 100 ml for liquids, only.',
-              ),
+            sugars_100g: z.number().optional().describe('Total sugars in grams.'),
+            fiber_100g: z.number().optional().describe('Dietary fiber in grams.'),
+            proteins_100g: z.number().optional().describe('Protein in grams.'),
+            salt_100g: z.number().optional().describe('Salt in grams.'),
+            sodium_100g: z.number().optional().describe('Sodium in grams.'),
+            energy_kcal_serving: z.number().optional().describe('Energy in kcal.'),
+            fat_serving: z.number().optional().describe('Total fat in grams.'),
+            sugars_serving: z.number().optional().describe('Total sugars in grams.'),
             additional_100g: z
               .record(
                 z.string().describe('Nutrient name, hyphens normalized to underscores.'),
                 z
                   .object({
-                    value: z
-                      .number()
-                      .describe(
-                        'The figure Open Food Facts holds per 100 g, or per 100 ml for liquids.',
-                      ),
+                    value: z.number().describe('The figure Open Food Facts holds.'),
                     unit: z.string().optional().describe(NUTRIMENT_UNIT_DESCRIPTION),
                   })
                   .describe('One nutrient figure with the unit it is expressed in.'),
               )
               .optional()
               .describe(
-                'Every other nutrient this read returned per 100 g, or per 100 ml for liquids, keyed by normalized name (calcium, iron, vitamin_c, trans_fat, added_sugars, cholesterol, energy in kJ, …). Excludes the named fields above, so a nutrient appears in exactly one place. A key ending in _prepared (energy_kcal_prepared, carbohydrates_prepared, …) is a figure for the prepared product, not the product as sold. Micronutrients are in grams, so calcium 0.071 g is 71 mg.',
+                'Every other nutrient this read returned on the _100g basis, keyed by normalized name (calcium, iron, vitamin_c, trans_fat, added_sugars, cholesterol, energy in kJ, …), so a nutrient appears in exactly one place. A key ending in _prepared (energy_kcal_prepared, …) is a prepared-product figure. Micronutrients are in grams: calcium 0.071 g is 71 mg.',
               ),
             additional_serving: z
               .record(
-                z.string().describe('Nutrient name, hyphens normalized to underscores.'),
+                z.string().describe('Nutrient name, as additional_100g keys it.'),
                 z
                   .object({
                     value: z.number().describe('The figure Open Food Facts holds per serving.'),
-                    unit: z.string().optional().describe(NUTRIMENT_UNIT_DESCRIPTION),
+                    unit: z.string().optional().describe('Its unit, as in additional_100g.'),
                   })
-                  .describe('One nutrient figure with the unit it is expressed in.'),
+                  .describe('One per-serving figure with its unit.'),
               )
               .optional()
               .describe(
-                "The same nutrients per serving. Also carries the per-serving figures for macros that have a named _100g field but no named per-serving one (saturated_fat, carbohydrates, carbohydrates_total, fiber, proteins, salt, sodium). Percent, % vol, and unitless figures are concentrations, so they equal the per-100 figure. Check serving_size for the denominator the other figures are measured against. A key ending in _prepared is a prepared-product figure that Open Food Facts scales from the per-100 figure by serving_quantity, which is often a powder's dry portion rather than the prepared serving, so it can describe a fraction of what is consumed.",
+                "The same nutrients per serving, plus the per-serving figures of macros named only on the _100g side (saturated_fat, carbohydrates, carbohydrates_total, fiber, proteins, salt, sodium). Percent, % vol, and unitless figures are concentrations, equal to the per-100 figure. A _prepared key is scaled from the per-100 figure by serving_quantity, often a powder's dry portion rather than the prepared serving, so it can describe a fraction of what is consumed.",
               ),
             stored_as_sold: storedAsSoldSchema('this product'),
           })
           .optional()
           .describe(
-            "Nutrition figures normalized to underscore keys. The named fields hold as-sold figures, and keys ending in _prepared under additional_100g and additional_serving hold prepared-product figures. Open Food Facts returns one preparation state per read, and prepared wins, so when the product read returns only prepared figures the record's stored as-sold set is read as well and fills the as-sold fields per 100 g, or per 100 ml for liquids; stored_as_sold says how that went. All values may be absent when nutrition data not yet entered.",
+            "Nutrition figures under underscore keys: a _100g figure is per 100 g, or per 100 ml for liquids, and a _serving figure is per serving_size, absent when no serving size is recorded. The named fields hold as-sold figures; keys ending in _prepared in the additional maps hold prepared-product ones. Open Food Facts returns one preparation state per read, and prepared wins, so when the product read returns only prepared figures the record's stored as-sold set is read as well and fills the as-sold _100g fields, never the per-serving ones; stored_as_sold says how that went.",
           ),
         serving_size: z
           .string()
           .optional()
           .describe(
-            'Serving size as printed on the label (e.g. "28 g", "1 can (12 fl oz)"). The denominator for every per-serving figure. Absent when contributors have not entered one, in which case per-serving values cannot be converted to or from the per-100 values.',
+            'Serving size as printed on the label (e.g. "28 g", "1 can (12 fl oz)"), the denominator of every per-serving figure; without it, per-serving and per-100 values cannot be converted.',
           ),
         serving_quantity: z
           .number()
           .optional()
           .describe(
-            'Serving size parsed to a number, in serving_quantity_unit. Absent when Open Food Facts could not parse the printed serving size.',
+            'Serving size parsed to a number, in serving_quantity_unit; absent when the printed size did not parse.',
           ),
         serving_quantity_unit: z
           .string()
           .optional()
           .describe(
-            'Unit of serving_quantity — usually "g" but "ml" for liquids, so it is not safe to assume grams. Absent when serving_quantity is absent or Open Food Facts records no unit.',
+            'Unit of serving_quantity: usually "g", but "ml" for liquids, so never assume grams.',
           ),
         categories_tags: z
-          .array(z.string().describe('Canonical category tag ID (e.g. "en:spreads").'))
+          .array(z.string())
           .optional()
           .describe(
-            'Category tag IDs in canonical form. Use as filter values for off_search_products.',
+            'Category tag IDs (e.g. "en:spreads"), usable as off_search_products filter values.',
           ),
         labels_tags: z
-          .array(z.string().describe('Canonical label/certification tag ID (e.g. "en:organic").'))
-          .optional()
-          .describe('Label/certification tag IDs. Absence means not yet entered.'),
-        packaging_tags: z
-          .array(z.string().describe('Packaging material tag ID (e.g. "en:cardboard").'))
-          .optional()
-          .describe('Packaging material tag IDs. Often absent.'),
-        origins_tags: z
-          .array(z.string().describe('Ingredient origin tag ID (e.g. "en:france").'))
-          .optional()
-          .describe('Ingredient origin tag IDs. Frequently empty.'),
-        countries_tags: z
-          .array(z.string().describe('Canonical country tag ID (e.g. "en:france").'))
+          .array(z.string())
           .optional()
           .describe(
-            'Countries where the product is sold — the same values off_search_products accepts as countries_tag. Distinct from origins_tags, which is where the ingredients come from.',
+            'Label/certification tag IDs (e.g. "en:organic"). Absence means not yet entered.',
+          ),
+        packaging_tags: z
+          .array(z.string())
+          .optional()
+          .describe('Packaging material tag IDs (e.g. "en:cardboard"). Often absent.'),
+        origins_tags: z
+          .array(z.string())
+          .optional()
+          .describe('Ingredient origin tag IDs (e.g. "en:france"). Frequently empty.'),
+        countries_tags: z
+          .array(z.string())
+          .optional()
+          .describe(
+            'Countries where the product is sold (e.g. "en:france"), the values off_search_products takes as countries_tag; origins_tags is where the ingredients come from.',
           ),
         image_url: z.string().optional().describe('Front image URL (CDN-hosted JPEG).'),
         image_ingredients_url: z
           .string()
           .optional()
           .describe(
-            "Photo of the ingredients panel (CDN-hosted JPEG): the one selected for English, else for the record's main language, else the first by language code. Absent when contributors have selected none, or when mirror_fields_unread names it as not read.",
+            'Photo of the ingredients panel (CDN-hosted JPEG): the one selected for English, else the main language, else the first by language code; absent when none is selected.',
           ),
         image_nutrition_url: z
           .string()
           .optional()
-          .describe(
-            "Photo of the nutrition table (CDN-hosted JPEG): the one selected for English, else for the record's main language, else the first by language code. Absent when contributors have selected none, or when mirror_fields_unread names it as not read.",
-          ),
+          .describe('Photo of the nutrition table, chosen the same way.'),
         completeness: z
           .number()
           .optional()
           .describe(
-            'Data completeness score as Open Food Facts reports it: higher means more of the record is filled in, and it can exceed 1 (e.g. 1.0875). Below 0.5 indicates many fields are missing.',
+            'Data completeness as Open Food Facts reports it: higher is fuller, and it can exceed 1 (e.g. 1.0875); below 0.5, many fields are missing.',
           ),
         data_quality_tags: z
-          .array(
-            z
-              .string()
-              .describe(
-                'Crowd-sourced data quality flag (e.g. "en:nutrition-completed", "en:ingredients-completed-at-least-for-one-language").',
-              ),
-          )
+          .array(z.string())
           .optional()
-          .describe('Crowd-sourced data quality flags. Absence means not yet checked.'),
+          .describe(
+            'Crowd-sourced data quality flags (e.g. "en:nutrition-completed"). Absence means not yet checked.',
+          ),
         last_modified: z
           .string()
           .optional()
           .describe(
-            'When the record was last edited on Open Food Facts, as an ISO 8601 time (e.g. "2026-05-26T19:35:02.000Z") — how current the record is. When source is "off_mirror", the edit time of the revision the local copy holds. Absent when the record holds none.',
+            'When the record was last edited, as an ISO 8601 time (e.g. "2026-05-26T19:35:02.000Z"); when source is "off_mirror", that of the revision the local copy holds.',
           ),
         created: z
           .string()
           .optional()
           .describe(
-            'When the record was created on Open Food Facts, as an ISO 8601 time (e.g. "2014-11-09T21:02:13.000Z"). Absent when the record holds none.',
+            'When the record was created, as an ISO 8601 time (e.g. "2014-11-09T21:02:13.000Z").',
           ),
       })
       .describe(
-        'Product data. Always present on a successful call — a barcode with no contributor record raises the not_found error instead of returning an empty result.',
+        'Product data, always present on success; a barcode with no contributor record raises not_found instead.',
       ),
     requested_fields: z
-      .array(z.string().describe('A field name from the requested subset.'))
+      .array(z.string())
       .optional()
       .describe(
-        'The field subset that was fetched, when the caller passed `fields` — the requested fields plus the ones they depend on, so every field that can appear in `product` is named here. Absent means all standard fields were requested. Sections outside this subset are omitted because they were not requested — not because Open Food Facts lacks the data.',
+        'When fields was passed, the subset fetched: those fields plus the ones they depend on. A field outside it is missing because it was not requested, not because Open Food Facts lacks it. Absent when all standard fields were requested.',
       ),
     source: z
       .enum(['off_api', 'off_mirror'])
       .describe(
-        'Where this product was read: "off_api", Open Food Facts itself, or "off_mirror", this server\'s local copy of the Open Food Facts export, which serves a barcode it holds on a deployment that keeps one. The stored as-sold read behind nutriments.stored_as_sold, when one runs, reads the same source.',
+        'Where this product was read: "off_api", Open Food Facts itself, or "off_mirror", this server\'s local copy of the Open Food Facts export, which serves the barcodes it holds where a deployment keeps one. A stored as-sold read reads the same source.',
       ),
     mirror_as_of: z
       .string()
@@ -824,7 +797,7 @@ export const offGetProductTool = tool('off_get_product', {
       .string()
       .optional()
       .describe(
-        'Present only when source is "off_mirror", the local copy holds this product from before it stored some of the requested fields, and the live read for them failed or found no product. Names the fields this answer lacks for that reason, which are not read rather than not entered, and gives the live read\'s failure or says it found no product under the barcode.',
+        'Present when source is "off_mirror", the local copy predates some requested fields, and the live read for them failed or found no product; names those fields, which are not read rather than not entered.',
       ),
   }),
 
@@ -833,7 +806,7 @@ export const offGetProductTool = tool('off_get_product', {
       .string()
       .optional()
       .describe(
-        'Present only when source is "off_mirror". States that the product comes from the local copy, which reflects contributor edits through mirror_as_of, so a later one is not; that computed values (grades, nutrient levels, estimated nutrients, parsed ingredients and their analysis, additives, allergens and traces, completeness, data-quality tags) are as of the record\'s last edit or the copy\'s last full reload (about every 30 days), whichever is later; and that a product removed since that reload can still be shown.',
+        'Freshness caveats for a product read from the local copy; present only when source is "off_mirror".',
       ),
   },
 
@@ -853,7 +826,7 @@ export const offGetProductTool = tool('off_get_product', {
     {
       reason: 'upstream_error',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: 'Open Food Facts returns a 5xx other than 501 or 504, serves an HTML error page with a 2xx or 5xx status, answers 2xx with a malformed envelope, closes the connection before finishing its answer, or is unreachable',
+      when: 'Open Food Facts answers a 5xx other than 501 or 504, an HTML error page, or a malformed envelope, drops the connection, or is unreachable',
       retryable: true,
       thrownBy: 'service',
       recovery:
@@ -862,7 +835,7 @@ export const offGetProductTool = tool('off_get_product', {
     {
       reason: 'upstream_timeout',
       code: JsonRpcErrorCode.Timeout,
-      when: 'Open Food Facts did not answer within the request or retry deadline, or answered 408, 425, or 504',
+      when: 'Open Food Facts misses the request or retry deadline, or answers 408, 425, or 504',
       retryable: true,
       thrownBy: 'service',
       recovery:
@@ -870,17 +843,17 @@ export const offGetProductTool = tool('off_get_product', {
     },
     {
       reason: 'upstream_rejected',
-      code: JsonRpcErrorCode.InvalidParams,
-      when: 'Open Food Facts refuses the request with a 4xx other than 404, 408, 425, or 429, or with 501 Not Implemented',
+      code: JsonRpcErrorCode.InternalError,
+      when: 'Open Food Facts refuses the request this server built, or this client, with a 4xx other than 404, 408, 425, or 429, a 501, or a redirect this server cannot follow',
       retryable: false,
       thrownBy: 'service',
       recovery:
-        'Do not retry — the request will be refused again. Read data.status and the upstream explanation in the message, then correct the request.',
+        'Do not resend the same request — Open Food Facts will refuse it again, and the barcode is not what it refused. Read data.status and the upstream explanation in the message, and report the refusal rather than changing the input.',
     },
     {
       reason: 'rate_limited',
       code: JsonRpcErrorCode.RateLimited,
-      when: "This server's own per-minute product budget is spent, or Open Food Facts answers 429",
+      when: "This server's per-minute product budget is spent, or Open Food Facts answers 429",
       retryable: true,
       thrownBy: 'service',
       recovery:

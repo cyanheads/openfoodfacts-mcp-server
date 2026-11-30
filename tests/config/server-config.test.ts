@@ -14,6 +14,7 @@ const CONFIG_ENV_VARS = [
   'OFF_BASE_URL',
   'OFF_RATE_LIMIT_PRODUCT',
   'OFF_RATE_LIMIT_SEARCH',
+  'OFF_RATE_LIMIT_TEXT_SEARCH',
   'OFF_RATE_LIMIT_TAXONOMY',
   'OFF_MIRROR_PATH',
 ] as const;
@@ -57,15 +58,35 @@ describe('getServerConfig rate-limit defaults', () => {
     expect(config.rateLimitTaxonomy).toBe(10);
   });
 
+  it('defaults text search to 10 req/min', async () => {
+    // Text searches call search.openfoodfacts.org, which the published 10 req/min does not name;
+    // the tier takes the taxonomy tier's conservative stand-in.
+    const config = await loadConfig();
+    expect(config.rateLimitTextSearch).toBe(10);
+  });
+
   it('lets an operator lower the product budget for a shared outbound IP', async () => {
     vi.stubEnv('OFF_RATE_LIMIT_PRODUCT', '5');
     const config = await loadConfig();
     expect(config.rateLimitProduct).toBe(5);
   });
 
-  it('rejects a product budget below one request per minute', async () => {
-    vi.stubEnv('OFF_RATE_LIMIT_PRODUCT', '0');
-    await expect(loadConfig()).rejects.toThrow('OFF_RATE_LIMIT_PRODUCT');
+  it('reads each search budget from its own variable', async () => {
+    vi.stubEnv('OFF_RATE_LIMIT_SEARCH', '4');
+    vi.stubEnv('OFF_RATE_LIMIT_TEXT_SEARCH', '3');
+    const config = await loadConfig();
+    expect(config.rateLimitSearch).toBe(4);
+    expect(config.rateLimitTextSearch).toBe(3);
+  });
+
+  it.each([
+    'OFF_RATE_LIMIT_PRODUCT',
+    'OFF_RATE_LIMIT_SEARCH',
+    'OFF_RATE_LIMIT_TEXT_SEARCH',
+    'OFF_RATE_LIMIT_TAXONOMY',
+  ])('rejects %s below one request per minute', async (name) => {
+    vi.stubEnv(name, '0');
+    await expect(loadConfig()).rejects.toThrow(name);
   });
 });
 

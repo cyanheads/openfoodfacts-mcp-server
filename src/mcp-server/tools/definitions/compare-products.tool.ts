@@ -40,11 +40,11 @@ const COMPARE_FIELDS =
 
 /** The `nutriscore_score` output field's description, one for both product tools. */
 export const NUTRISCORE_POINTS_DESCRIPTION =
-  "Nutri-Score points behind nutriscore_grade, Open Food Facts' own ranking: lower is better, and the grade is read off them. They rank products of one kind only: beverages, and fats, oils, nuts, and seeds, are graded on their own thresholds, so the same points can carry different grades across kinds. Absent when Open Food Facts computed none (never derived from the grade), or when mirror_fields_unread names it as not read.";
+  'Nutri-Score points behind nutriscore_grade; lower is better. They rank products of one kind only: beverages, and fats, oils, nuts, and seeds, have their own grade thresholds. Absent when none was computed (points are never derived from the grade) or mirror_fields_unread names it.';
 
 /** The `ecoscore_score` output field's description, one for both product tools. */
 export const GREEN_SCORE_POINTS_DESCRIPTION =
-  'Green-Score points behind ecoscore_grade: the world score, higher meaning lower environmental impact ("a" from 75, "a-plus" from 90), and bonuses can take it past 100. Absent when Open Food Facts computed none (never derived from the grade), or when mirror_fields_unread names it as not read.';
+  'Green-Score points behind ecoscore_grade: the world score, higher meaning lower environmental impact ("a" from 75, "a-plus" from 90); bonuses can take it past 100. Absent when Open Food Facts computed none (it is never derived from the grade) or mirror_fields_unread names it.';
 
 /**
  * A grade as the text shows it, with the points behind it when the read carried them: `b (1)`.
@@ -60,7 +60,7 @@ export function gradeWithPoints(grade: string | undefined, points: number | unde
  * `unprocessed` without being fetched, so one compare never spends more of the per-minute product
  * budget than this.
  */
-const COMPARE_BARCODE_CAP = 10;
+export const COMPARE_BARCODE_CAP = 10;
 
 /** The next step for barcodes left unprocessed, sized to the 2-barcode minimum of a compare. */
 function unprocessedNextStep(count: number): string {
@@ -72,7 +72,8 @@ function unprocessedNextStep(count: number): string {
 /**
  * The nutrition columns of a comparison, in table order. This one list drives the row type, the
  * figures read from the raw map, the output schema, and the text tables. `raw` is the Open Food
- * Facts nutrient name, which a suffix turns into a key of its nutriments map.
+ * Facts nutrient name, which a suffix turns into a key of its nutriments map. `measure` labels the
+ * field on both figure sets; `note`, where a column has one, is stated once, on the as-sold field.
  */
 const NUTRITION_COLUMNS = [
   {
@@ -92,15 +93,15 @@ const NUTRITION_COLUMNS = [
     key: 'carbohydrates_100g',
     raw: 'carbohydrates',
     header: 'Carbohydrates (g)',
-    measure:
-      "Carbohydrates in grams (Open Food Facts' carbohydrates nutrient, which records entered from US labels often fill with the label's total, fiber included; carbohydrates_total_100g is the separate total including fiber)",
+    measure: 'Carbohydrates in grams',
+    note: "Open Food Facts' carbohydrates nutrient, which records entered from US labels often fill with the label's total, fiber included; carbohydrates_total_100g is the separate total.",
   },
   {
     key: 'carbohydrates_total_100g',
     raw: 'carbohydrates-total',
     header: 'Total Carbs incl. Fiber (g)',
-    measure:
-      'Total carbohydrates including fiber, a separate Open Food Facts nutrient from carbohydrates_100g and never derived from it, in grams',
+    measure: 'Total carbohydrates including fiber in grams',
+    note: 'A separate Open Food Facts nutrient from carbohydrates_100g, never derived from it.',
   },
   { key: 'sugars_100g', raw: 'sugars', header: 'Sugars (g)', measure: 'Total sugars in grams' },
   { key: 'salt_100g', raw: 'salt', header: 'Salt (g)', measure: 'Salt in grams' },
@@ -158,11 +159,11 @@ function readFigures(raw: RawNutriments, suffix: string): NutritionFigures {
  * Output fields for a set of figures, one per column. A factory so each use gets its own schema
  * instances. `Object.fromEntries` widens its keys to `string`, so the cast restores the columns.
  */
-const nutritionFields = (describe: (measure: string) => string) =>
+const nutritionFields = (describe: (column: (typeof NUTRITION_COLUMNS)[number]) => string) =>
   Object.fromEntries(
-    NUTRITION_COLUMNS.map(({ key, measure }) => [
-      key,
-      z.number().optional().describe(describe(measure)),
+    NUTRITION_COLUMNS.map((column) => [
+      column.key,
+      z.number().optional().describe(describe(column)),
     ]),
   ) as Record<NutritionKey, z.ZodOptional<z.ZodNumber>>;
 
@@ -294,31 +295,25 @@ export function storedAsSoldSchema(subject: string) {
     .discriminatedUnion('status', [
       z
         .object({
-          status: z
-            .literal('read')
-            .describe('One stored as-sold set was read into the as-sold fields.'),
+          status: z.literal('read').describe('A stored as-sold set was read.'),
         })
         .describe(
-          'The as-sold fields hold one stored set, never merged: per 100 g, or per 100 ml for liquids, when the record stores it so, else a serving of at least 5 g or ml scaled to 100 as Open Food Facts scales it, from the manufacturer, packaging, USDA, or another non-estimate source, in that order. Each nutrient is the entered value, or the one Open Food Facts computed when none was entered; IU and % DV figures are left out.',
+          'The as-sold fields hold one stored set, never merged: the per-100 set (per 100 g, or per 100 ml for liquids) when stored, else a serving of at least 5 g or ml scaled to 100, from the manufacturer, packaging, USDA, or another non-estimate source, in that order. Each nutrient is the entered value, else the computed one; IU and % DV figures are left out.',
         ),
       z
         .object({
-          status: z
-            .literal('none')
-            .describe('The record stores no as-sold set the as-sold fields can be read from.'),
+          status: z.literal('none').describe('No stored set qualifies.'),
         })
         .describe(
-          'Open Food Facts stores no entered as-sold figures for it that can be given per 100 g, or per 100 ml for liquids: the record stores no sets, or only prepared ones, ones estimated from the ingredients, servings under 5 g or ml, or figures in units that do not convert. The as-sold fields stay absent because nothing is entered.',
+          'No entered as-sold figures the record stores can be given per 100 g, or per 100 ml for liquids: it stores no sets, or only prepared, ingredient-estimated, under-5 g or ml serving, or unconvertible ones. The as-sold fields stay absent because nothing is entered.',
         ),
       z
         .object({
-          status: z
-            .literal('unread')
-            .describe('The stored sets could not be read; the call itself succeeded.'),
+          status: z.literal('unread').describe('The read of the stored sets failed.'),
           reason: z
             .string()
             .describe(
-              'Declared failure reason — one of upstream_error, upstream_timeout, upstream_rejected, rate_limited.',
+              'Why the read failed: upstream_error, upstream_timeout, upstream_rejected, or rate_limited.',
             ),
           error: z
             .string()
@@ -328,16 +323,16 @@ export function storedAsSoldSchema(subject: string) {
             .int()
             .optional()
             .describe(
-              "Whole seconds to wait before reading again: the time until this server's own product budget frees a slot, or the Retry-After Open Food Facts sent with a 429. Absent when the failure named no wait.",
+              "Whole seconds to wait before reading again, from this server's product budget or a 429's Retry-After; absent when none was named.",
             ),
         })
         .describe(
-          'The as-sold figures the record can still hold were not read, so the prepared figures are all this call holds. Never a failed call.',
+          'As-sold figures the record can still hold went unread, so the prepared figures are all this call holds. Never a failed call.',
         ),
     ])
     .optional()
     .describe(
-      `How the read of the record's stored as-sold figures went for ${subject}. Present only when its product read returned prepared figures and no as-sold one, which is when that second read of the record's stored nutrition sets runs (Open Food Facts serves one preparation state per product read, and prepared wins).`,
+      `How the follow-up read of ${subject}'s stored as-sold figures went. Present only when its product read returned prepared figures and no as-sold ones, the case that read runs for.`,
     );
 }
 
@@ -383,7 +378,7 @@ function zeroFoundSummary(
       recovery = 'Retry them once Open Food Facts is answering again.';
     } else {
       recovery =
-        'Open Food Facts refused every request as formed, so check the barcode digits before sending them again.';
+        'Open Food Facts refused every request as this server built it, so the same barcodes sent unchanged are refused again.';
     }
     return `No barcode could be checked — every fetch failed, so nothing was learned about these products. ${recovery}`;
   }
@@ -473,7 +468,7 @@ function buildCompareRow(
 export const offCompareProductsTool = tool('off_compare_products', {
   title: 'Compare Food Products Side-by-Side',
   description:
-    'Side-by-side nutrition and scoring comparison for 2–10 products per call by barcode; a repeated barcode is compared once, so two identical barcodes yield one row, and barcodes past the 10th distinct one are listed in unprocessed rather than fetched. Returns a normalized table of energy (kcal), fat, saturated fat, carbohydrates, total carbohydrates including fiber, sugars, salt, protein, and fiber per 100 g, or per 100 ml for liquids, plus Nutri-Score and Green-Score, each with the points behind its grade, and NOVA group. Open Food Facts returns one preparation state per read, so figures for the prepared product arrive in a prepared object on the row, with the same columns and basis, and never fill an as-sold field; a row whose read returned only prepared figures gets one more product read, of the as-sold set its record stores, once the read of every barcode has settled, with stored_as_sold saying how it went. Designed for "which of these cereals is healthiest?" or "compare these pasta brands" workflows. Missing nutrition data for any product is preserved as absent — comparisons are not imputed. A batch is not all-or-nothing: barcodes that resolve are returned even when others fail, with confirmed-missing barcodes listed in not_found and failed fetches listed separately in failed. Scores carry regional formula caveats; Nutri-Score points break a grade tie only between products of one kind. Data under ODbL 1.0 — cite Open Food Facts in downstream use.',
+    'Side-by-side nutrition and scoring comparison for 2–10 products by barcode; two identical barcodes yield one row, and barcodes past the 10th distinct one are listed in unprocessed rather than fetched. Returns energy (kcal), fat, saturated fat, carbohydrates, total carbohydrates including fiber, sugars, salt, protein, and fiber per 100 g, or per 100 ml for liquids, plus Nutri-Score and Green-Score with the points behind each grade, and NOVA group. Open Food Facts returns one preparation state per read, so prepared-product figures arrive in a prepared object on the row and never fill an as-sold field; a row whose read returned only prepared figures gets one more read, of the as-sold set its record stores, reported in stored_as_sold. Missing nutrition stays absent, never imputed. A batch is not all-or-nothing: resolved barcodes are returned even when others fail, confirmed-missing ones are listed in not_found, and failed fetches in failed. Scores carry regional formula caveats; Nutri-Score points break a grade tie only between products of one kind. Data under ODbL 1.0 — cite Open Food Facts in downstream use.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
   input: z.object({
@@ -487,7 +482,7 @@ export const offCompareProductsTool = tool('off_compare_products', {
       .min(2)
       .max(100)
       .describe(
-        `Barcodes to compare, returned as one row each in input order; a repeated barcode is compared once, so two identical barcodes yield one row. One call compares at most ${COMPARE_BARCODE_CAP} distinct barcodes: up to 100 are accepted, and those past the ${COMPARE_BARCODE_CAP}th distinct one are returned in unprocessed without being fetched. Example: ["3017620422003", "7622210100146"].`,
+        `Barcodes to compare, one row each in input order; a repeated barcode is compared once, so two identical barcodes yield one row. One call fetches at most ${COMPARE_BARCODE_CAP} distinct barcodes: up to 100 are accepted, and those past the ${COMPARE_BARCODE_CAP}th distinct one are returned in unprocessed. Example: ["3017620422003", "7622210449283"].`,
       ),
   }),
 
@@ -501,16 +496,13 @@ export const offCompareProductsTool = tool('off_compare_products', {
               .string()
               .optional()
               .describe('Product name. Absent when not yet entered by contributors.'),
-            brands: z
-              .string()
-              .optional()
-              .describe('Brand name(s), comma-separated. Absent when not yet entered.'),
+            brands: z.string().optional().describe('Brand name(s), comma-separated.'),
             found: z.boolean().describe('False if the barcode has no contributor record.'),
             nutriscore_grade: z
               .string()
               .optional()
               .describe(
-                'Nutri-Score grade: "a" through "e", "unknown" when the nutrition data entered is not enough to compute it, or "not-applicable" for product categories the score does not cover. Absent when Open Food Facts sent none.',
+                'Nutri-Score grade "a" through "e"; "unknown" when the nutrition entered cannot compute it, or "not-applicable" for categories the score does not cover.',
               ),
             nutriscore_score: z.number().optional().describe(NUTRISCORE_POINTS_DESCRIPTION),
             nova_group: z
@@ -521,36 +513,30 @@ export const offCompareProductsTool = tool('off_compare_products', {
               .string()
               .optional()
               .describe(
-                'Green-Score (formerly Eco-Score) environmental impact grade: "a-plus" (lowest impact), then "a" through "f"; "unknown" when the data it needs is missing, or "not-applicable" for product categories the score does not cover. Often absent.',
+                'Green-Score (formerly Eco-Score) environmental impact grade: "a-plus" (lowest impact), then "a" through "f"; "unknown" when its data is missing, or "not-applicable" for categories it does not cover. Often absent.',
               ),
             ecoscore_score: z.number().optional().describe(GREEN_SCORE_POINTS_DESCRIPTION),
-            ...nutritionFields(
-              (measure) =>
-                `${measure} per 100 g, or per 100 ml for liquids, as sold. When the product read returned only prepared figures, read from the record's stored as-sold set instead (see stored_as_sold). Absent when not entered, or when that stored set was not read.`,
+            ...nutritionFields((column) =>
+              'note' in column ? `${column.measure}. ${column.note}` : `${column.measure}.`,
             ),
             prepared: z
-              .object(
-                nutritionFields(
-                  (measure) =>
-                    `${measure} per 100 g, or per 100 ml for liquids, as prepared. Absent when this read returned no such figure.`,
-                ),
-              )
+              .object(nutritionFields(({ measure }) => `${measure}.`))
               .optional()
               .describe(
-                "Figures for the prepared product, on the same columns and basis as the as-sold fields, read from Open Food Facts' *_prepared_100g keys and never derived or substituted for an as-sold figure. Open Food Facts returns one preparation state per read, so when the product read returned only prepared figures the record's stored as-sold set is read for the as-sold fields, and stored_as_sold says how that went. Absent when the read carried none of these figures.",
+                "Prepared-product figures per 100 g, or per 100 ml for liquids, on the as-sold columns, read from Open Food Facts' *_prepared_100g keys and never derived or substituted for an as-sold figure; a field is absent when this read returned no such figure. Open Food Facts returns one preparation state per read, so a row holding only prepared figures has its as-sold fields read from the stored set (stored_as_sold). Absent when the read carried none of these figures.",
               ),
             stored_as_sold: storedAsSoldSchema('this row'),
             completeness: z
               .number()
               .optional()
               .describe(
-                'Data completeness score as Open Food Facts reports it: higher means more of the record is filled in, and it can exceed 1 (e.g. 1.0875). Low values mean many fields are missing.',
+                'Data completeness as Open Food Facts reports it: higher is fuller, and it can exceed 1 (e.g. 1.0875).',
               ),
             source: z
               .enum(['off_api', 'off_mirror'])
               .optional()
               .describe(
-                'Where this row was read: "off_api", Open Food Facts itself, or "off_mirror", this server\'s local copy of the Open Food Facts export, which serves a barcode it holds on a deployment that keeps one, so one comparison can mix the two. The stored as-sold read behind stored_as_sold, when one runs, reads the same source. Present on every row whose found is true.',
+                'Where this row was read: "off_api", Open Food Facts itself, or "off_mirror", this server\'s local copy of the Open Food Facts export, which serves the barcodes it holds where a deployment keeps one, so one comparison can mix the two; a stored as-sold read uses the same source. Present on every row whose found is true.',
               ),
             mirror_as_of: z
               .string()
@@ -562,19 +548,21 @@ export const offCompareProductsTool = tool('off_compare_products', {
               .string()
               .optional()
               .describe(
-                'Present only when source is "off_mirror" and the local copy holds this product from before it stored fields a comparison reads, such as nutriscore_score and ecoscore_score. Names the fields this row lacks for that reason, which are not read rather than not entered: a comparison sends no live read for them, and off_get_product reads them for the barcode.',
+                'Present when source is "off_mirror" and the local copy predates fields a comparison reads (such as nutriscore_score); names those fields, which are not read rather than not entered — off_get_product reads them.',
               ),
           })
-          .describe('A single product comparison row.'),
+          .describe(
+            "One product's row. Its nutrient fields are as sold, per 100 g, or per 100 ml for liquids; when the product read returned only prepared figures they come from the record's stored as-sold set (see stored_as_sold), and each is absent when not entered or when that set was not read.",
+          ),
       )
       .describe(
-        'Comparison rows in input order — one per distinct barcode whose fetch completed, whether or not a record exists. Barcodes whose fetch failed have no row here; they appear in failed. Barcodes past the cap appear in unprocessed.',
+        'One row per distinct barcode whose fetch completed, in input order, found or not; failed fetches are in failed, barcodes past the cap in unprocessed.',
       ),
     succeeded: z.number().describe('Number of barcodes that resolved to a found product.'),
     not_found: z
       .array(z.string().describe('Barcode with no contributor record, as provided in input.'))
       .describe(
-        'Barcodes Open Food Facts answered for, confirming no contributor record exists. Not an error — the product may exist but not yet be entered. Never used for a fetch that failed.',
+        'Barcodes Open Food Facts answered for with no contributor record — the product may exist unentered. Never a failed fetch.',
       ),
     failed: z
       .array(
@@ -599,13 +587,13 @@ export const offCompareProductsTool = tool('off_compare_products', {
       )
       .optional()
       .describe(
-        'Barcodes whose fetch failed, with the per-barcode reason. Absent when every fetch completed. A barcode listed here is unknown, not absent from Open Food Facts — retry it with off_get_product before concluding anything about the product. A stored as-sold set that could not be read is not a failed fetch: it stays on its row as stored_as_sold.',
+        'Fetches that failed, each with its reason; absent when every fetch completed. A barcode here is unknown, not absent from Open Food Facts — retry it with off_get_product before concluding anything. An unread stored as-sold set is not listed here; it stays on its row as stored_as_sold.',
       ),
     unprocessed: z
       .array(z.string().describe('Barcode left unprocessed, as provided in input.'))
       .optional()
       .describe(
-        `Distinct barcodes past the ${COMPARE_BARCODE_CAP}th, in input order — never fetched, so nothing is known about them. Absent when the batch held ${COMPARE_BARCODE_CAP} or fewer distinct barcodes. Compare them in another off_compare_products call (2–${COMPARE_BARCODE_CAP} barcodes), or look a single one up with off_get_product.`,
+        `Distinct barcodes past the ${COMPARE_BARCODE_CAP}th, in input order, never fetched; absent at ${COMPARE_BARCODE_CAP} or fewer. Compare them in another call, or look one up with off_get_product.`,
       ),
   }),
 
@@ -614,7 +602,7 @@ export const offCompareProductsTool = tool('off_compare_products', {
       .string()
       .optional()
       .describe(
-        "Present only when a row's source is \"off_mirror\". States that those rows come from the local copy, which reflects contributor edits through their mirror_as_of, so a later one is not; that computed values (grades, nutrient levels, estimated nutrients, parsed ingredients and their analysis, additives, allergens and traces, completeness, data-quality tags) are as of the record's last edit or the copy's last full reload (about every 30 days), whichever is later; and that a product removed since that reload can still be shown.",
+        'Freshness caveats for the rows read from the local copy; present only when a row\'s source is "off_mirror".',
       ),
   },
 
@@ -626,7 +614,7 @@ export const offCompareProductsTool = tool('off_compare_products', {
     {
       reason: 'upstream_error',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: "Open Food Facts returns a 5xx other than 501 or 504, serves an HTML error page with a 2xx or 5xx status, answers 2xx with a malformed envelope, closes the connection before finishing its answer, or is unreachable for a barcode — reported in that barcode's failed entry rather than failing the call",
+      when: 'For a barcode, Open Food Facts answers a 5xx other than 501 or 504, an HTML error page, or a malformed envelope, drops the connection, or is unreachable; listed in failed, not failing the call',
       retryable: true,
       thrownBy: 'service',
       recovery:
@@ -635,7 +623,7 @@ export const offCompareProductsTool = tool('off_compare_products', {
     {
       reason: 'upstream_timeout',
       code: JsonRpcErrorCode.Timeout,
-      when: "Open Food Facts did not answer a barcode within the request or retry deadline, or answered 408, 425, or 504 — reported in that barcode's failed entry rather than failing the call",
+      when: 'Open Food Facts misses the request or retry deadline for a barcode, or answers 408, 425, or 504; listed in failed',
       retryable: true,
       thrownBy: 'service',
       recovery:
@@ -643,17 +631,17 @@ export const offCompareProductsTool = tool('off_compare_products', {
     },
     {
       reason: 'upstream_rejected',
-      code: JsonRpcErrorCode.InvalidParams,
-      when: "Open Food Facts refuses a barcode with a 4xx other than 404, 408, 425, or 429, or with 501 Not Implemented — reported in that barcode's failed entry rather than failing the call",
+      code: JsonRpcErrorCode.InternalError,
+      when: 'Open Food Facts refuses the request built for a barcode, or this client, with a 4xx other than 404, 408, 425, or 429, a 501, or a redirect this server cannot follow; listed in failed',
       retryable: false,
       thrownBy: 'service',
       recovery:
-        'Do not retry unchanged. Check the digits of the barcodes listed in failed, then look them up individually with off_get_product.',
+        'Do not resend these barcodes unchanged — Open Food Facts refused the request this server built for them, or refused this client, not the barcodes themselves. Read the upstream explanation in each failed entry and report it; rows that resolved are kept.',
     },
     {
       reason: 'rate_limited',
       code: JsonRpcErrorCode.RateLimited,
-      when: "This server's own per-minute product budget is spent, or Open Food Facts answers 429 — reported in that barcode's failed entry rather than failing the call",
+      when: "This server's per-minute product budget is spent, or Open Food Facts answers 429; listed in failed",
       retryable: true,
       thrownBy: 'service',
       recovery:

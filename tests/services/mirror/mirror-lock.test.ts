@@ -3,7 +3,8 @@
  * with the holder named, a holder whose heartbeat lapsed or whose process died is reclaimed, a
  * reclaimed holder learns it lost the lease from its heartbeat or, before its heartbeat has run,
  * from `assertHeld`, release never deletes another holder's row, and a `mirror:*` script that meets
- * a sync's held write lock reports the sync holding it rather than the lock error.
+ * a sync's held write lock reports the sync holding it rather than the lock error, while
+ * `mirror:status` on a store at its schema version reads past that lock.
  * @module tests/services/mirror/mirror-lock.test
  */
 
@@ -16,6 +17,7 @@ import type { MirrorStore, SqliteHandle } from '@cyanheads/mcp-ts-core/mirror';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { acquireMirrorLock, LOCK_TTL_MS, readMirrorLock } from '@/services/mirror/mirror-lock.js';
 import { openMirrorStore } from '@/services/mirror/mirror-store.js';
+import { PRE_MIGRATION_2_SQL } from '../../fixtures/mirror/pre-migration-2.js';
 
 let dir: string;
 let path: string;
@@ -214,32 +216,39 @@ describe('a mirror script that meets a held lock', () => {
 });
 
 describe("a mirror script that meets a sync's held write lock", () => {
+  interface ScriptRun {
+    code: number | null;
+    stderr: string;
+    stdout: string;
+  }
+
   /** Runs `scripts/<script>` on the test store, as `bun run mirror:*` does. */
-  async function runScript(
-    script: string,
-    ...args: string[]
-  ): Promise<{ code: number | null; stderr: string }> {
+  async function runScript(script: string, ...args: string[]): Promise<ScriptRun> {
     const bun = process.versions.bun ? process.execPath : 'bun';
     const child = spawn(bun, ['run', `scripts/${script}`, ...args], {
       env: { ...process.env, OFF_MIRROR_PATH: path },
-      stdio: ['ignore', 'ignore', 'pipe'],
+      stdio: ['ignore', 'pipe', 'pipe'],
     });
+    let stdout = '';
     let stderr = '';
+    child.stdout.on('data', (chunk: Buffer) => {
+      stdout += chunk.toString('utf8');
+    });
     child.stderr.on('data', (chunk: Buffer) => {
       stderr += chunk.toString('utf8');
     });
     const [code] = (await once(child, 'close')) as [number | null];
-    return { code, stderr };
+    return { code, stdout, stderr };
   }
 
   /**
    * Holds the write lock on `handle`, as a sort index build does for minutes, until every run of
-   * `scripts` has exited: each waits out its 5 s busy timeout and gives up.
+   * `scripts` has exited: each that must write waits out its 5 s busy timeout and gives up.
    */
   async function whileWriting(
     handle: SqliteHandle,
     scripts: [string, ...string[]][],
-  ): Promise<{ code: number | null; stderr: string }[]> {
+  ): Promise<ScriptRun[]> {
     handle.exec('BEGIN IMMEDIATE');
     try {
       return await Promise.all(scripts.map((script) => runScript(...script)));
@@ -248,14 +257,49 @@ describe("a mirror script that meets a sync's held write lock", () => {
     }
   }
 
-  it('names the sync holding it, read from its lease row, and exits non-zero', {
+  it('reads a store at its schema version past it, naming the sync, while mirror:refresh reports it busy', {
     timeout: 60_000,
   }, async () => {
     const handle = await connect();
     const lock = acquireMirrorLock(handle);
     const holder = readMirrorLock(handle);
     if (holder === undefined) throw new Error('The lease row was not written.');
-    let runs: { code: number | null; stderr: string }[];
+    let runs: ScriptRun[];
+    try {
+      runs = await whileWriting(handle, [
+        ['mirror-status.ts'],
+        ['mirror-status.ts', '--verify'],
+        ['mirror-refresh.ts'],
+      ]);
+    } finally {
+      lock.release();
+    }
+    const [status, verify, refresh] = runs as [ScriptRun, ScriptRun, ScriptRun];
+
+    for (const { code, stdout, stderr } of [status, verify]) {
+      expect(code).toBe(1);
+      expect(stdout).toContain(
+        `sync lock      held by pid ${process.pid} on ${hostname()} since ${holder.acquiredAt}, heartbeat ${holder.heartbeatAt}\n`,
+      );
+      expect(stderr).toContain('Not ready: no sync has completed. Run `bun run mirror:init`.\n');
+      expect(stderr).not.toContain('busy');
+    }
+    expect(verify.stdout).toMatch(/^integrity {6}ok$/m);
+    expect(refresh.code).toBe(1);
+    expect(refresh.stderr).toContain(
+      `error: The mirror store is busy: the sync run by pid ${process.pid} on host ${hostname()} since ${holder.acquiredAt} (last heartbeat ${holder.heartbeatAt}) holds its write lock. Try again once that write finishes.\n`,
+    );
+  });
+
+  it('names the sync holding it, read from its lease row, and exits non-zero on a store its open must migrate', {
+    timeout: 60_000,
+  }, async () => {
+    const handle = await connect();
+    for (const sql of PRE_MIGRATION_2_SQL) handle.exec(sql);
+    const lock = acquireMirrorLock(handle);
+    const holder = readMirrorLock(handle);
+    if (holder === undefined) throw new Error('The lease row was not written.');
+    let runs: ScriptRun[];
     try {
       runs = await whileWriting(handle, [
         ['mirror-status.ts'],
@@ -276,7 +320,9 @@ describe("a mirror script that meets a sync's held write lock", () => {
   });
 
   it('reports the lock alone when no live sync holds the lease', { timeout: 60_000 }, async () => {
-    const [run] = await whileWriting(await connect(), [['mirror-status.ts']]);
+    const handle = await connect();
+    for (const sql of PRE_MIGRATION_2_SQL) handle.exec(sql);
+    const [run] = await whileWriting(handle, [['mirror-status.ts']]);
 
     expect(run?.code).toBe(1);
     expect(run?.stderr).toContain(

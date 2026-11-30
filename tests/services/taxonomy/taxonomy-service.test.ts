@@ -11,10 +11,11 @@
  */
 
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
+import { createMockContext, type MockContextLogger } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { OpenFoodFactsService } from '@/services/openfoodfacts/openfoodfacts-service.js';
-import { brandKeys } from '@/services/taxonomy/brand-keys.js';
+import { brandKey, brandKeys } from '@/services/taxonomy/brand-keys.js';
+import { tagIdOf } from '@/services/taxonomy/tag-id.js';
 import {
   brandLiveIds,
   brandTextIds,
@@ -22,7 +23,11 @@ import {
   TaxonomyService,
   taxonomyTextIds,
 } from '@/services/taxonomy/taxonomy-service.js';
-import { AUTOCOMPLETE_TIMED_OUT } from '../../fixtures/upstream-envelopes.js';
+import {
+  AUTOCOMPLETE_CREME,
+  AUTOCOMPLETE_PLANT_BASED,
+  AUTOCOMPLETE_TIMED_OUT,
+} from '../../fixtures/upstream-envelopes.js';
 
 /** Wrap a body + status in a minimal Response-like mock, as a real fetch would resolve. */
 function mockResponse(body: unknown, status = 200): Response {
@@ -35,14 +40,57 @@ function mockResponse(body: unknown, status = 200): Response {
   } as unknown as Response;
 }
 
-/** Stub the autocomplete endpoint with a fixed option list. */
-function stubOptions(options: { id: string; text: string }[]): void {
-  global.fetch = vi.fn(async () => mockResponse({ took: 1, timed_out: false, options }));
+/**
+ * The term the known-present check asks each live facet's vocabulary for, keyed by the taxonomy
+ * name it is sent under, live 2026-11-30 one option each.
+ */
+const KNOWN_TERMS: Record<string, string> = {
+  categories: 'skyr',
+  labels: 'demeter',
+  allergens: 'kiwi',
+  additives: 'e171',
+  countries: 'kenya',
+  ingredients: 'inulin',
+};
+
+/** Whether a stubbed request asks for the known-present check's term. */
+function asksKnownTerm(input: unknown): boolean {
+  const url = new URL(String(input));
+  return KNOWN_TERMS[url.searchParams.get('taxonomy_names') ?? ''] === url.searchParams.get('q');
+}
+
+/**
+ * Stub the autocomplete endpoint with a fixed option list, from a vocabulary that answers: an
+ * empty list is a genuine miss, so the check that follows it is answered with the known tag.
+ */
+function stubOptions(options: { id: string; text: string; name?: string }[]): void {
+  global.fetch = vi.fn(async (input: unknown) =>
+    mockResponse({
+      took: 1,
+      timed_out: false,
+      options:
+        options.length === 0 && asksKnownTerm(input)
+          ? [{ id: 'en:known', text: 'Known', name: 'Known' }]
+          : options,
+    }),
+  );
+}
+
+/** Stub the autocomplete endpoint as a vocabulary that answers nothing, its known term included. */
+function stubSilentVocabulary(): void {
+  global.fetch = vi.fn(async () => mockResponse({ took: 1, timed_out: false, options: [] }));
 }
 
 /** The autocomplete URL the stubbed fetch received on a given call. */
 function lookupUrl(call = 0): URL {
   return new URL(String(vi.mocked(global.fetch).mock.calls[call]?.[0]));
+}
+
+/** The autocomplete `q` of every lookup sent, in order. */
+function sentTerms(): (string | null)[] {
+  return vi
+    .mocked(global.fetch)
+    .mock.calls.map(([url]) => new URL(String(url)).searchParams.get('q'));
 }
 
 /** Run a call to settlement with the retry backoff collapsed onto fake timers. */
@@ -65,6 +113,7 @@ function makeTaxonomy(rateLimitTaxonomy = 100): TaxonomyService {
       baseUrl: 'https://world.openfoodfacts.org',
       rateLimitProduct: 100,
       rateLimitSearch: 100,
+      rateLimitTextSearch: 100,
       rateLimitTaxonomy,
     }),
   );
@@ -114,7 +163,8 @@ describe('TaxonomyService.canonicalizeTag', () => {
         resolution: 'normalized',
         reason: 'no_match',
       });
-      expect(global.fetch).toHaveBeenCalledOnce();
+      // The empty answer is a miss once the vocabulary answers its known term.
+      expect(sentTerms()).toEqual(['shellfish', 'kiwi']);
     });
   });
 
@@ -131,7 +181,7 @@ describe('TaxonomyService.canonicalizeTag', () => {
       });
       const url = lookupUrl();
       expect(url.pathname).toBe('/autocomplete');
-      expect(url.searchParams.get('taxonomy_names')).toBe('country');
+      expect(url.searchParams.get('taxonomy_names')).toBe('countries');
       expect(url.searchParams.get('q')).toBe('US');
     });
 
@@ -142,7 +192,7 @@ describe('TaxonomyService.canonicalizeTag', () => {
         value: 'en:peanuts',
         resolution: 'vocabulary',
       });
-      expect(lookupUrl().searchParams.get('taxonomy_names')).toBe('allergen');
+      expect(lookupUrl().searchParams.get('taxonomy_names')).toBe('allergens');
       expect(lookupUrl().searchParams.get('q')).toBe('peanut');
     });
 
@@ -237,7 +287,8 @@ describe('TaxonomyService.canonicalizeTag', () => {
     });
 
     it('confirms a tag past the first 200 suggestions, sharing the whole-answer size (#70)', async () => {
-      // Live 2026-10-30: `en:e314` is the 229th of the 650 suggestions an E-number term answers.
+      // Synthetic: a 650-suggestion answer with the tag 229th, as search-a-licious 1.x answered an
+      // E-number term with the whole additive vocabulary.
       const vocabulary = Array.from({ length: 650 }, (_, i) =>
         i === 228 ? { id: 'en:e314', text: 'E 314' } : { id: `en:zz-${i}`, text: `Filler ${i}` },
       );
@@ -357,8 +408,8 @@ describe('TaxonomyService.canonicalizeTag', () => {
 
   describe('ingredients (#88)', () => {
     it.each([
-      // Live 2026-11-08, taxonomy_names=ingredient. ID equality confirms the first two; the third
-      // is the name rule, on the synonym text the live answer gives en:egg.
+      // Live 2026-11-08, from the ingredients taxonomy. ID equality confirms the first two; the
+      // third is the name rule, on the synonym text the live answer gives en:egg.
       ['inulin', 'en:inulin', [{ id: 'en:inulin', text: 'inulin' }]],
       [
         'oat',
@@ -395,13 +446,13 @@ describe('TaxonomyService.canonicalizeTag', () => {
           resolution: 'vocabulary',
         });
         expect(global.fetch).toHaveBeenCalledOnce();
-        expect(lookupUrl().searchParams.get('taxonomy_names')).toBe('ingredient');
+        expect(lookupUrl().searchParams.get('taxonomy_names')).toBe('ingredients');
         expect(lookupUrl().searchParams.get('q')).toBe(term);
       },
     );
 
     it('leaves the plural "oats" unconfirmed: the live answer is empty and no singular is tried', async () => {
-      // Live 2026-11-08: the autocomplete answers `oats` with no options, and the text index counts
+      // Live 2026-11-30: the autocomplete answers `oats` with no options, and the text index counts
       // ingredients_tags:"en:oats" as 0 where en:oat matches thousands.
       stubOptions([]);
 
@@ -410,7 +461,8 @@ describe('TaxonomyService.canonicalizeTag', () => {
         resolution: 'normalized',
         reason: 'no_match',
       });
-      expect(global.fetch).toHaveBeenCalledOnce();
+      // The second request is the known-present check, not a singular.
+      expect(sentTerms()).toEqual(['oats', 'inulin']);
     });
 
     it('checks no offline sample, so a value the allergen sample holds is still looked up', async () => {
@@ -427,7 +479,7 @@ describe('TaxonomyService.canonicalizeTag', () => {
         resolution: 'vocabulary',
       });
       expect(global.fetch).toHaveBeenCalledOnce();
-      expect(lookupUrl().searchParams.get('taxonomy_names')).toBe('ingredient');
+      expect(lookupUrl().searchParams.get('taxonomy_names')).toBe('ingredients');
     });
   });
 
@@ -610,7 +662,8 @@ describe('TaxonomyService.canonicalizeTag', () => {
       await taxonomy.canonicalizeTag('countries', 'Never Land', ctx);
       await taxonomy.canonicalizeTag('countries', 'Never Land', ctx);
 
-      expect(global.fetch).toHaveBeenCalledOnce();
+      // The lookup and its known-present check, and nothing for the repeat.
+      expect(sentTerms()).toEqual(['Never Land', 'kenya']);
     });
 
     it('shares one lookup between concurrent calls for the same value', async () => {
@@ -650,8 +703,9 @@ describe('TaxonomyService.canonicalizeTag', () => {
       await taxonomy.canonicalizeTag('countries', 'Never Land', ctx);
       await taxonomy.canonicalizeTag('labels', 'Never Land', ctx);
 
-      expect(global.fetch).toHaveBeenCalledTimes(2);
-      expect(lookupUrl(1).searchParams.get('taxonomy_names')).toBe('label');
+      // Each facet checks its own vocabulary too.
+      expect(sentTerms()).toEqual(['Never Land', 'kenya', 'Never Land', 'demeter']);
+      expect(lookupUrl(2).searchParams.get('taxonomy_names')).toBe('labels');
     });
 
     /**
@@ -664,12 +718,6 @@ describe('TaxonomyService.canonicalizeTag', () => {
       const typed = 'el:σαλατεσ';
       const confirmed = { value: 'el:σαλατες', resolution: 'vocabulary' };
       const unconfirmed = { value: 'el:σαλατεσ', resolution: 'normalized', reason: 'no_match' };
-
-      /** The autocomplete `q` of every lookup sent, in order. */
-      const lookupTerms = () =>
-        vi
-          .mocked(global.fetch)
-          .mock.calls.map(([url]) => new URL(String(url)).searchParams.get('q'));
 
       beforeEach(() => stubOptions([{ id: 'el:σαλατες', text: 'Salads' }]));
 
@@ -687,7 +735,7 @@ describe('TaxonomyService.canonicalizeTag', () => {
           }
 
           expect(results).toEqual(expected);
-          expect(lookupTerms()).toEqual(terms);
+          expect(sentTerms()).toEqual(terms);
         },
       );
 
@@ -723,13 +771,14 @@ describe('TaxonomyService.canonicalizeTag', () => {
     it('stays bounded, evicting the oldest entry first', async () => {
       taxonomy = makeTaxonomy(10_000);
       for (let i = 0; i <= 500; i++) await taxonomy.canonicalizeTag('countries', `place ${i}`, ctx);
-      expect(global.fetch).toHaveBeenCalledTimes(501);
+      // 501 lookups, and one known-present check whose verdict stands for the rest.
+      expect(global.fetch).toHaveBeenCalledTimes(502);
 
       // The newest entry is still cached; the first one was evicted and is looked up again.
       await taxonomy.canonicalizeTag('countries', 'place 500', ctx);
-      expect(global.fetch).toHaveBeenCalledTimes(501);
-      await taxonomy.canonicalizeTag('countries', 'place 0', ctx);
       expect(global.fetch).toHaveBeenCalledTimes(502);
+      await taxonomy.canonicalizeTag('countries', 'place 0', ctx);
+      expect(global.fetch).toHaveBeenCalledTimes(503);
     });
   });
 });
@@ -812,6 +861,40 @@ describe('TaxonomyService.search — fallback notice by cause (#77)', () => {
     );
   });
 
+  it('answers from the sample, saying the vocabulary answered nothing for a term it holds, when the known term is empty too (#105)', async () => {
+    const taxonomy = makeTaxonomy();
+    const ctx = createMockContext();
+    stubSilentVocabulary();
+
+    const result = await taxonomy.search('categories', 'cheese', 20, ctx);
+
+    expect(result.tags.map((tag) => tag.id)).toEqual(['en:cheeses', 'en:fresh-cheeses']);
+    expect(result.notice).toBe(
+      `The live Open Food Facts categories vocabulary could not be reached or gave no usable answer (it answered nothing, even for "skyr", a term it holds). ${SAMPLE} Retry for an authoritative answer.`,
+    );
+    expect(sentTerms()).toEqual(['cheese', 'skyr']);
+    const logged = (ctx.log as MockContextLogger).calls.filter(({ level }) => level === 'error');
+    expect(logged).toHaveLength(1);
+    expect(logged[0]?.msg).toContain('answered nothing, even for a term it holds');
+  });
+
+  it('says what went unchecked when the budget refuses the check after an empty answer (#105)', async () => {
+    const taxonomy = makeTaxonomy(1);
+    stubOptions([]);
+    vi.useFakeTimers();
+    let notice: string | undefined;
+    try {
+      ({ notice } = await taxonomy.search('categories', 'zork', 20, createMockContext()));
+    } finally {
+      vi.useRealTimers();
+    }
+
+    expect(notice).toBe(
+      "This server's own per-minute taxonomy budget is spent, so the live categories vocabulary, which answered nothing for this term, could not be checked against a term it holds. These 0 result(s) come from this server's offline sample of 73 entries, so a term the sample does not cover reads as no match here even when the tag exists upstream. A lookup slot frees in about 60 s; retry then for an authoritative answer.",
+    );
+    expect(sentTerms()).toEqual(['zork']);
+  });
+
   describe('for ingredients, which has no offline sample (#88)', () => {
     /** What every ingredients fallback says in place of the sample sentence. */
     const LIVE_ONLY =
@@ -877,18 +960,40 @@ describe('TaxonomyService.search — the no-term and no-match notices', () => {
     expect(global.fetch).not.toHaveBeenCalled();
   });
 
-  it('closes the no-match notice of a sampled facet with the plural-category hint', async () => {
-    const taxonomy = makeTaxonomy();
-    stubOptions([]);
+  /** The no-match notice's matching advice, which every live facet carries. */
+  const ADVICE =
+    'in the Open Food Facts vocabulary, which completes a term from the start of a tag\'s name or one of its synonyms: try fewer words, from the start of the name you mean ("hummus" rather than "hummus dip")';
 
-    await expect(taxonomy.search('labels', 'zork', 20, createMockContext())).resolves.toEqual({
-      facet: 'labels',
-      tags: [],
-      matched_in_facet: 0,
-      notice:
-        'No labels tag matched "zork" in the Open Food Facts vocabulary. Matching is on whole words in the tag name, so try a single simpler word (e.g. "hummus" rather than "hummus dip"); note also that many category tags are plural upstream ("kombucha" resolves to en:kombuchas).',
-    });
-  });
+  it.each([
+    [
+      'categories',
+      '; note also that many category tags are plural ("kombucha" resolves to en:kombuchas)',
+    ],
+    ['labels', ''],
+    ['allergens', ''],
+    ['additives', '; note also that additives are listed by E-number ("e171" resolves to en:e171)'],
+    ['countries', ''],
+    [
+      'ingredients',
+      '; note also that ingredient IDs are singular ("oats" finds nothing, "oat" resolves to en:oat)',
+    ],
+  ] as const)(
+    'gives the %s no-match notice its own hint, and no whole-word rule (#105)',
+    async (facet, hint) => {
+      const taxonomy = makeTaxonomy();
+      stubOptions([]);
+
+      const result = await taxonomy.search(facet, 'zork', 20, createMockContext());
+
+      expect(result).toEqual({
+        facet,
+        tags: [],
+        matched_in_facet: 0,
+        notice: `No ${facet} tag matched "zork" ${ADVICE}${hint}.`,
+      });
+      expect(result.notice).not.toContain('whole words');
+    },
+  );
 
   describe('for ingredients, which has no offline sample (#88)', () => {
     const NO_TERM =
@@ -922,10 +1027,9 @@ describe('TaxonomyService.search — the no-term and no-match notices', () => {
         facet: 'ingredients',
         tags: [],
         matched_in_facet: 0,
-        notice:
-          'No ingredients tag matched "oats" in the Open Food Facts vocabulary. Matching is on whole words in the tag name, so try a single simpler word (e.g. "hummus" rather than "hummus dip"); note also that ingredient IDs are singular ("oats" finds nothing, "oat" resolves to en:oat).',
+        notice: `No ingredients tag matched "oats" ${ADVICE}; note also that ingredient IDs are singular ("oats" finds nothing, "oat" resolves to en:oat).`,
       });
-      expect(lookupUrl().searchParams.get('taxonomy_names')).toBe('ingredient');
+      expect(lookupUrl().searchParams.get('taxonomy_names')).toBe('ingredients');
     });
 
     it('leads with the tag the live answer names, lifting en:egg from third, the rest in upstream order', async () => {
@@ -961,11 +1065,12 @@ describe('TaxonomyService.search — the no-term and no-match notices', () => {
     });
 
     it('adds and counts the tag the live answer confirms where the substring gate drops it', async () => {
-      // Synthetic: the term spells with spaces what the ID and the name spell with hyphens, so the
-      // gate drops the one option, which the accept rule confirms by its ID. With no sample to take
-      // the entry from, it is listed as the live answer gave it.
+      // Synthetic: the tag ID drops the fraction sign as a separator, while the gate keeps it as a
+      // digit the ID and the text lack, so the gate drops the one option, which the accept rule
+      // confirms by its ID. With no sample to take the entry from, it is listed as the live answer
+      // gave it.
       const taxonomy = makeTaxonomy();
-      const term = 'semi skimmed milk';
+      const term = '½ semi skimmed milk';
       stubOptions([{ id: 'en:semi-skimmed-milk', text: 'semi-skimmed milk' }]);
 
       await expect(taxonomy.search('ingredients', term, 20, createMockContext())).resolves.toEqual({
@@ -979,6 +1084,458 @@ describe('TaxonomyService.search — the no-term and no-match notices', () => {
         taxonomy.canonicalizeTag('ingredients', term, createMockContext()),
       ).resolves.toEqual({ value: 'en:semi-skimmed-milk', resolution: 'vocabulary' });
     });
+  });
+});
+
+describe('TaxonomyService.search — accents and separators folded as 2.x folds them (#105)', () => {
+  const globalFetch = global.fetch;
+
+  afterEach(() => {
+    global.fetch = globalFetch;
+    vi.restoreAllMocks();
+  });
+
+  /** Every `creme` completion, as browsing lists each: its ID and display name. */
+  const CREME_TAGS = [
+    { id: 'en:creme-brulee', name: 'Crème brûlée' },
+    { id: 'en:cremes-fraiches', name: 'Crèmes fraîches' },
+    { id: 'en:chestnut-spreads', name: 'Chestnut spreads' },
+    { id: 'en:creme-fraiche-substitutes', name: 'Crème fraîche substitutes' },
+    { id: 'en:light-custard-cream-with-vanilla', name: 'Light custard cream with vanilla' },
+  ];
+
+  it.each([
+    // "crème anglaise" carries the term only with its accent folded.
+    ['creme', 'the completions whose text spells it with an accent'],
+    // "Creme de marrons" carries the term only with the term's accent folded.
+    ['crème', 'the completions whose text spells it without one'],
+  ])('keeps every completion of %j, %s', async (term) => {
+    const taxonomy = makeTaxonomy();
+    stubOptions(AUTOCOMPLETE_CREME.options);
+
+    await expect(taxonomy.search('categories', term, 20, createMockContext())).resolves.toEqual({
+      facet: 'categories',
+      tags: CREME_TAGS,
+      matched_in_facet: 5,
+    });
+  });
+
+  /** The `plant based` completions after the sample's matches, in upstream order. */
+  const PLANT_BASED_LIVE = [
+    { id: 'en:vegan-pizzas', name: 'Vegan pizzas' },
+    { id: 'en:vegetable-oils', name: 'Vegetable oils' },
+    { id: 'en:plant-based-pates', name: 'Plant-based pâtés' },
+    { id: 'en:plant-based-skagenroror', name: 'Plant-based skagenröror' },
+    { id: 'en:vegan-sausages-from-tofu', name: 'Vegan sausages from tofu' },
+  ];
+  /** The sample's two entries a `plant based` term matches, in the sample's order. */
+  const PLANT_BASED_SAMPLE = [
+    { id: 'en:plant-based-milk-alternatives', name: 'Plant-based milk alternatives' },
+    { id: 'en:plant-based-foods', name: 'Plant-based foods' },
+  ];
+
+  it('keeps the hyphenated completions of "plant based", and matches the sample the same way', async () => {
+    const taxonomy = makeTaxonomy();
+    stubOptions(AUTOCOMPLETE_PLANT_BASED.options);
+
+    await expect(
+      taxonomy.search('categories', 'plant based', 20, createMockContext()),
+    ).resolves.toEqual({
+      facet: 'categories',
+      // en:plant-based is the tag the term names, so it leads.
+      tags: [
+        { id: 'en:plant-based', name: 'plant-based' },
+        ...PLANT_BASED_SAMPLE,
+        ...PLANT_BASED_LIVE,
+      ],
+      matched_in_facet: 8,
+    });
+  });
+
+  it('reads "plantbased" as 2.x does, with the separator dropped, from the start of a word', async () => {
+    // Live 2026-11-30 `plantbased` answered the same 55 options `plant based` did.
+    const taxonomy = makeTaxonomy();
+    stubOptions(AUTOCOMPLETE_PLANT_BASED.options);
+
+    const result = await taxonomy.search('categories', 'plantbased', 20, createMockContext());
+
+    expect(result).toEqual({
+      facet: 'categories',
+      // No tag is named by the term, so the sample block leads and the live answer follows.
+      tags: [
+        ...PLANT_BASED_SAMPLE,
+        { id: 'en:plant-based', name: 'plant-based' },
+        ...PLANT_BASED_LIVE,
+      ],
+      matched_in_facet: 8,
+    });
+  });
+
+  it('joins no words the term does not span: "sand" finds en:sandwiches, not "Fruits and …"', async () => {
+    const taxonomy = makeTaxonomy();
+    stubOptions([]);
+
+    const result = await taxonomy.search('categories', 'sand', 20, createMockContext());
+
+    expect(result.tags).toEqual([{ id: 'en:sandwiches', name: 'Sandwiches' }]);
+  });
+
+  it('lists a match that only folding finds, without confirming it as the canonical tag', async () => {
+    // The accept rule stays exact: the term names the tag only with the accent its synonym carries.
+    const anglaise = AUTOCOMPLETE_CREME.options.filter(
+      (option) => option.id === 'en:light-custard-cream-with-vanilla',
+    );
+    const taxonomy = makeTaxonomy();
+    stubOptions(anglaise);
+
+    await expect(
+      taxonomy.search('categories', 'creme anglaise', 20, createMockContext()),
+    ).resolves.toEqual({
+      facet: 'categories',
+      tags: [
+        { id: 'en:light-custard-cream-with-vanilla', name: 'Light custard cream with vanilla' },
+      ],
+      matched_in_facet: 1,
+    });
+    await expect(
+      taxonomy.canonicalizeTag('categories', 'creme anglaise', createMockContext()),
+    ).resolves.toEqual({
+      value: 'en:creme-anglaise',
+      resolution: 'normalized',
+      reason: 'no_match',
+    });
+    await expect(
+      taxonomy.canonicalizeTag('categories', 'crème anglaise', createMockContext()),
+    ).resolves.toEqual({ value: 'en:light-custard-cream-with-vanilla', resolution: 'vocabulary' });
+  });
+
+  it('matches nothing with a term that folds to no letter or digit', async () => {
+    // Every NOVA group's name carries the dash; read as a separator, it leaves no term to match.
+    const taxonomy = makeTaxonomy();
+
+    await expect(taxonomy.search('nova_groups', '—', 20, createMockContext())).resolves.toEqual({
+      facet: 'nova_groups',
+      tags: [],
+      total_in_facet: 4,
+      matched_in_facet: 0,
+    });
+  });
+
+  it('matches a closed facet across the separators it reads alike ("nova-1")', async () => {
+    const taxonomy = makeTaxonomy();
+
+    const result = await taxonomy.search('nova_groups', 'nova-1', 20, createMockContext());
+
+    expect(result.tags.map((tag) => tag.id)).toEqual(['1']);
+  });
+});
+
+describe('TaxonomyService — the known-present check after an empty answer (#105)', () => {
+  const globalFetch = global.fetch;
+  const VERDICT_TTL_MS = 5 * 60_000;
+  const noMatch = (value: string) => ({ value, resolution: 'normalized', reason: 'no_match' });
+  const unavailable = (value: string) => ({
+    value,
+    resolution: 'normalized',
+    reason: 'lookup_failed',
+    cause: 'unavailable',
+  });
+  /** How many of the requests sent were the countries vocabulary's known-present check. */
+  const checksSent = () => sentTerms().filter((term) => term === 'kenya').length;
+
+  /**
+   * Stubs the autocomplete: every term's own lookup answers nothing after `lookupDelayMs[term]`
+   * (at once when unlisted), and each known-present check stays in flight until `answerCheck`
+   * releases it or its signal aborts. `checkEntered` resolves when a check is in flight.
+   */
+  function stubPendingCheck(lookupDelayMs: Record<string, number> = {}) {
+    const releases: ((options: unknown[]) => void)[] = [];
+    let entered: () => void = () => undefined;
+    const checkEntered = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    global.fetch = vi.fn((input: unknown, init?: RequestInit) => {
+      const term = new URL(String(input)).searchParams.get('q') ?? '';
+      if (!asksKnownTerm(input)) {
+        const answer = mockResponse({ took: 1, timed_out: false, options: [] });
+        const delayMs = lookupDelayMs[term];
+        return delayMs === undefined
+          ? Promise.resolve(answer)
+          : new Promise<Response>((resolve) => setTimeout(() => resolve(answer), delayMs));
+      }
+      entered();
+      return new Promise<Response>((resolve, reject) => {
+        const release = (options: unknown[]) =>
+          resolve(mockResponse({ took: 1, timed_out: false, options }));
+        releases.push(release);
+        init?.signal?.addEventListener('abort', () => {
+          releases.splice(releases.indexOf(release), 1);
+          reject(new DOMException('The operation was aborted.', 'AbortError'));
+        });
+      });
+    }) as typeof fetch;
+    return {
+      checkEntered,
+      /** Answers the oldest check still in flight. */
+      answerCheck: (options: unknown[] = [{ id: 'en:kenya', text: 'Kenya' }]) =>
+        releases.shift()?.(options),
+    };
+  }
+
+  afterEach(() => {
+    global.fetch = globalFetch;
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it.each([
+    ['categories', 'skyr'],
+    ['labels', 'demeter'],
+    ['allergens', 'kiwi'],
+    ['additives', 'e171'],
+    ['countries', 'kenya'],
+    ['ingredients', 'inulin'],
+  ] as const)(
+    'looks %s up under its plural 2.x name, and checks it with %j',
+    async (facet, known) => {
+      stubOptions([]);
+
+      await expect(
+        makeTaxonomy().canonicalizeTag(facet, 'zzqx', createMockContext()),
+      ).resolves.toEqual(noMatch('en:zzqx'));
+
+      const names = vi
+        .mocked(global.fetch)
+        .mock.calls.map(([url]) => new URL(String(url)).searchParams.get('taxonomy_names'));
+      expect(names).toEqual([facet, facet]);
+      expect(sentTerms()).toEqual(['zzqx', known]);
+    },
+  );
+
+  it('reads an empty answer as lookup_failed / unavailable when the known term answers nothing too, caching nothing and logging an error', async () => {
+    const taxonomy = makeTaxonomy();
+    const ctx = createMockContext();
+    stubSilentVocabulary();
+
+    await expect(taxonomy.canonicalizeTag('allergens', 'en:mango', ctx)).resolves.toEqual(
+      unavailable('en:mango'),
+    );
+    expect(sentTerms()).toEqual(['mango', 'kiwi']);
+    const logged = (ctx.log as MockContextLogger).calls.filter(({ level }) => level === 'error');
+    expect(logged).toHaveLength(1);
+    expect(logged[0]?.data).toMatchObject({
+      facet: 'allergens',
+      value: 'en:mango',
+      cause: 'unavailable',
+    });
+
+    // Not cached: the next call asks the vocabulary again.
+    stubOptions([{ id: 'en:mango', text: 'Mango' }]);
+    await expect(taxonomy.canonicalizeTag('allergens', 'en:mango', ctx)).resolves.toEqual({
+      value: 'en:mango',
+      resolution: 'vocabulary',
+    });
+    expect(global.fetch).toHaveBeenCalledOnce();
+  });
+
+  it('keeps a silent verdict for its period: a later empty lookup reads unavailable with no second check', async () => {
+    const taxonomy = makeTaxonomy();
+    stubSilentVocabulary();
+    vi.useFakeTimers();
+
+    await expect(
+      taxonomy.canonicalizeTag('countries', 'Never Land', createMockContext()),
+    ).resolves.toEqual(unavailable('en:never-land'));
+    await vi.advanceTimersByTimeAsync(VERDICT_TTL_MS - 1);
+    await expect(
+      taxonomy.canonicalizeTag('countries', 'Atlantis', createMockContext()),
+    ).resolves.toEqual(unavailable('en:atlantis'));
+
+    expect(sentTerms()).toEqual(['Never Land', 'kenya', 'Atlantis']);
+  });
+
+  it('leaves the empty answer no_match, cached, when the check answers, and checks again only once the verdict expires', async () => {
+    const taxonomy = makeTaxonomy();
+    const ctx = createMockContext();
+    stubOptions([]);
+    vi.useFakeTimers();
+
+    await expect(taxonomy.canonicalizeTag('countries', 'Never Land', ctx)).resolves.toEqual(
+      noMatch('en:never-land'),
+    );
+    await taxonomy.canonicalizeTag('countries', 'Never Land', ctx);
+    await vi.advanceTimersByTimeAsync(VERDICT_TTL_MS - 1);
+    await expect(taxonomy.canonicalizeTag('countries', 'Atlantis', ctx)).resolves.toEqual(
+      noMatch('en:atlantis'),
+    );
+    expect(sentTerms()).toEqual(['Never Land', 'kenya', 'Atlantis']);
+
+    await vi.advanceTimersByTimeAsync(1);
+    await taxonomy.canonicalizeTag('countries', 'El Dorado', ctx);
+    expect(sentTerms()).toEqual(['Never Land', 'kenya', 'Atlantis', 'El Dorado', 'kenya']);
+  });
+
+  it('takes an answer with suggestions as the verdict, until it expires', async () => {
+    const taxonomy = makeTaxonomy();
+    const ctx = createMockContext();
+    // A vocabulary that answers `US` and nothing else, its known term included: a check sent
+    // here would read as silent.
+    global.fetch = vi.fn(async (input: unknown) =>
+      mockResponse({
+        took: 1,
+        timed_out: false,
+        options:
+          new URL(String(input)).searchParams.get('q') === 'US'
+            ? [{ id: 'en:united-states', text: 'US' }]
+            : [],
+      }),
+    );
+    vi.useFakeTimers();
+
+    await taxonomy.canonicalizeTag('countries', 'US', ctx);
+    await expect(taxonomy.canonicalizeTag('countries', 'Never Land', ctx)).resolves.toEqual(
+      noMatch('en:never-land'),
+    );
+    expect(sentTerms()).toEqual(['US', 'Never Land']);
+
+    await vi.advanceTimersByTimeAsync(VERDICT_TTL_MS);
+    await expect(taxonomy.canonicalizeTag('countries', 'Atlantis', ctx)).resolves.toEqual(
+      unavailable('en:atlantis'),
+    );
+    expect(sentTerms()).toEqual(['US', 'Never Land', 'Atlantis', 'kenya']);
+  });
+
+  it('leaves the value lookup_failed / budget_spent when the budget refuses the check, caching nothing', async () => {
+    const taxonomy = makeTaxonomy(1);
+    const ctx = createMockContext();
+    stubOptions([]);
+    vi.useFakeTimers();
+
+    await expect(taxonomy.canonicalizeTag('countries', 'Never Land', ctx)).resolves.toEqual({
+      value: 'en:never-land',
+      resolution: 'normalized',
+      reason: 'lookup_failed',
+      cause: 'budget_spent',
+      retryAfter: 60,
+    });
+    // The check was refused before anything was sent.
+    expect(sentTerms()).toEqual(['Never Land']);
+
+    // Nothing cached and no verdict settled: once the slot frees, the value is looked up again.
+    await vi.advanceTimersByTimeAsync(60_001);
+    await taxonomy.canonicalizeTag('countries', 'Never Land', ctx);
+    expect(sentTerms()).toEqual(['Never Land', 'Never Land']);
+  });
+
+  it('ends the call as cancelled when the caller aborts during the check, caching nothing', async () => {
+    const taxonomy = makeTaxonomy();
+    const { checkEntered, answerCheck } = stubPendingCheck();
+    const controller = new AbortController();
+
+    const pending = taxonomy.canonicalizeTag(
+      'countries',
+      'Never Land',
+      createMockContext({ signal: controller.signal }),
+    );
+    pending.catch(() => undefined);
+    await checkEntered;
+    controller.abort();
+
+    await expect(pending).rejects.toMatchObject({ code: JsonRpcErrorCode.RequestCancelled });
+
+    // No verdict and no answer were kept: the next caller looks the value up and checks again.
+    const next = taxonomy.canonicalizeTag('countries', 'Never Land', createMockContext());
+    await vi.waitFor(() => expect(checksSent()).toBe(2));
+    answerCheck();
+    await expect(next).resolves.toEqual(noMatch('en:never-land'));
+    expect(sentTerms()).toEqual(['Never Land', 'kenya', 'Never Land', 'kenya']);
+  });
+
+  it('shares one check between concurrent empty lookups on one facet', async () => {
+    const taxonomy = makeTaxonomy();
+    const { checkEntered, answerCheck } = stubPendingCheck();
+    const ctx = createMockContext();
+
+    const first = taxonomy.canonicalizeTag('countries', 'Never Land', ctx);
+    await checkEntered;
+    const second = taxonomy.canonicalizeTag('countries', 'Atlantis', ctx);
+    await vi.waitFor(() => expect(sentTerms()).toContain('Atlantis'));
+    answerCheck();
+
+    await expect(Promise.all([first, second])).resolves.toEqual([
+      noMatch('en:never-land'),
+      noMatch('en:atlantis'),
+    ]);
+    expect(checksSent()).toBe(1);
+  });
+
+  it('keeps the cancellation of the caller that started a check from the one sharing it, which checks again', async () => {
+    const taxonomy = makeTaxonomy();
+    const { checkEntered, answerCheck } = stubPendingCheck();
+    const controller = new AbortController();
+
+    const starter = taxonomy.canonicalizeTag(
+      'countries',
+      'Never Land',
+      createMockContext({ signal: controller.signal }),
+    );
+    starter.catch(() => undefined);
+    await checkEntered;
+    const sharer = taxonomy.canonicalizeTag('countries', 'Atlantis', createMockContext());
+    await vi.waitFor(() => expect(sentTerms()).toContain('Atlantis'));
+    controller.abort();
+
+    await expect(starter).rejects.toMatchObject({ code: JsonRpcErrorCode.RequestCancelled });
+    await vi.waitFor(() => expect(checksSent()).toBe(2));
+    answerCheck();
+    await expect(sharer).resolves.toEqual(noMatch('en:atlantis'));
+  });
+
+  it("sends the check within what is left of the caller's lookup deadline", async () => {
+    const taxonomy = makeTaxonomy();
+    stubPendingCheck({ 'Never Land': 15_000 });
+    vi.useFakeTimers();
+    let settledAtMs = -1;
+    const start = Date.now();
+    const pending = taxonomy
+      .canonicalizeTag('countries', 'Never Land', createMockContext())
+      .then((result) => {
+        settledAtMs = Date.now() - start;
+        return result;
+      });
+
+    await vi.advanceTimersByTimeAsync(120_000);
+
+    await expect(pending).resolves.toEqual(unavailable('en:never-land'));
+    expect(settledAtMs).toBe(20_000);
+  });
+
+  it("stops a caller waiting on another caller's check at its own deadline, leaving the check to its starter", async () => {
+    const taxonomy = makeTaxonomy();
+    // `Atlantis` is looked up first and answers just before its deadline; `Never Land`, looked up
+    // 18 s later, answers at once and starts the check, under its own later deadline.
+    const { answerCheck } = stubPendingCheck({ Atlantis: 19_000 });
+    vi.useFakeTimers();
+    const start = Date.now();
+    const settledAt: Record<string, number> = {};
+    const track = (value: string) =>
+      taxonomy.canonicalizeTag('countries', value, createMockContext()).then((result) => {
+        settledAt[value] = Date.now() - start;
+        return result;
+      });
+
+    const late = track('Atlantis');
+    await vi.advanceTimersByTimeAsync(18_000);
+    const early = track('Never Land');
+    await vi.advanceTimersByTimeAsync(2_000);
+
+    await expect(late).resolves.toEqual(unavailable('en:atlantis'));
+    expect(settledAt.Atlantis).toBe(20_000);
+    expect(settledAt).not.toHaveProperty('Never Land');
+
+    answerCheck();
+    await expect(early).resolves.toEqual(noMatch('en:never-land'));
+    expect(checksSent()).toBe(1);
   });
 });
 
@@ -1642,6 +2199,104 @@ describe('brand slug timing', () => {
         expect(largest).toBeLessThan(5 + n * 0.002);
       }
       // 64× the input: linear stays near 64×, quadratic would reach 4,096×.
+      expect(largest / Math.max(...baselines)).toBeLessThan(256);
+    },
+    0,
+  );
+});
+
+describe('browse term folding timing (#105)', () => {
+  /**
+   * A browse term reaches the fold with no length bound but the transport's. It is folded once per
+   * call and matched against short vocabulary texts, so a closed facet, which sends nothing, times
+   * the fold alone. Same doubling, bounds, and baseline pairing as the brand slug timing above.
+   */
+  it.each([
+    ['one long line ending in a break', (n: number) => `${'§1 x'.repeat(n / 4)}\ny`],
+    ['breaks throughout', (n: number) => '  \r\n'.repeat(n / 4)],
+    ['a long dash run', (n: number) => '-'.repeat(n)],
+    ['words a separator apart', (n: number) => 'nova-1 '.repeat(n / 7)],
+    ['precomposed accents', (n: number) => 'é'.repeat(n)],
+    ['decomposed accents', (n: number) => 'é'.repeat(n / 2)],
+    ['combining marks only', (n: number) => '́'.repeat(n)],
+    ['folded letters that expand', (n: number) => 'ßœæ'.repeat(n / 3)],
+  ])(
+    'folds %s in linear time',
+    (_shape, build) => {
+      const taxonomy = makeTaxonomy();
+      const ctx = createMockContext();
+      // A closed facet settles synchronously: the call's whole cost is spent before it returns.
+      const browse = (term: string) => void taxonomy.search('nova_groups', term, 20, ctx);
+      const baseline = build(5_000);
+      const baselines: number[] = [];
+      let largest = 0;
+      for (let n = 10_000; n <= 320_000; n *= 2) {
+        const input = build(n);
+        baselines.push(cpuMsPerCall(() => browse(baseline)));
+        largest = cpuMsPerCall(() => browse(input));
+        expect(largest).toBeLessThan(5 + n * 0.002);
+      }
+      expect(largest / Math.max(...baselines)).toBeLessThan(256);
+    },
+    0,
+  );
+});
+
+describe('normalization under the stream-safe bound (UAX #15)', () => {
+  /**
+   * Combining-mark runs are capped at 30 before normalizing (UAX #15 Stream-Safe Text Format), so
+   * text whose runs stay under the cap — all real text — keeps the tag ID and brand key it had.
+   */
+  it.each([
+    ['Crème Brûlée', 'crème-brûlée', ['en:crème-brûlée'], 'creme-brulee'],
+    ['Pâtes à tartiner', 'pâtes-à-tartiner', ['en:pâtes-à-tartiner'], 'pates-a-tartiner'],
+    ['ΌΛΥΜΠΟΣ', 'όλυμποσ', ['en:όλυμποσ', 'en:όλυμπος'], 'όλυμποσ'],
+    ['EL:ΣΑΛΑΤΕΣ', 'el-σαλατεσ', ['el:σαλατεσ', 'el:σαλατες'], 'σαλατεσ'],
+    ['Σαλάτες', 'σαλάτες', ['en:σαλάτες'], 'σαλάτεσ'],
+    ['Phở Bò Tái', 'phở-bò-tái', ['en:phở-bò-tái'], 'phở-bo-tai'],
+    ['Nước mắm', 'nước-mắm', ['en:nước-mắm'], 'nước-mắm'],
+    // Decomposed input, its stacked marks out of canonical order: NFC composes them.
+    ['Việt Nam', 'việt-nam', ['en:việt-nam'], 'việt-nam'],
+    ['नमस्ते', 'नमस्ते', ['en:नमस्ते'], 'नमस्ते'],
+    ['น้ำปลา', 'น้ำปลา', ['en:น้ำปลา'], 'น้ำปลา'],
+    ['Nestlé', 'nestlé', ['en:nestlé'], 'nestle'],
+    ['Häagen-Dazs', 'häagen-dazs', ['en:häagen-dazs'], 'haagen-dazs'],
+    ['Źabka', 'źabka', ['en:źabka'], 'źabka'],
+    ['Lögismose', 'lögismose', ['en:lögismose'], 'logismose'],
+  ])('keeps %j its tag ID, text IDs, and brand key', (text, id, textIds, key) => {
+    expect(tagIdOf(text, false)).toBe(id);
+    expect(taxonomyTextIds(text)).toEqual(textIds);
+    expect(brandKey(text)).toBe(key);
+  });
+
+  /**
+   * Every whole-string normalization caller-sized text reaches: a brand's keys and the IDs each
+   * search path sends it under, and a taxonomy value's text IDs and slug. Same doubling, bounds,
+   * and baseline pairing as the brand slug timing above.
+   */
+  it.each([
+    ['one long line ending in a break', (n: number) => `${'§1 x'.repeat(n / 4)}\ny`],
+    ['breaks throughout', (n: number) => '  \r\n'.repeat(n / 4)],
+    ['text held to the stream-safe bound', (n: number) => `a${'̖́'.repeat(n / 2)}`],
+  ])(
+    'normalizes %s in linear time',
+    (_shape, build) => {
+      const normalizeAll = (text: string) => {
+        brandKeys(text);
+        brandLiveIds(text);
+        brandTextIds(text);
+        taxonomyTextIds(text);
+        slugTagValue(text);
+      };
+      const baseline = build(5_000);
+      const baselines: number[] = [];
+      let largest = 0;
+      for (let n = 10_000; n <= 320_000; n *= 2) {
+        const input = build(n);
+        baselines.push(cpuMsPerCall(() => normalizeAll(baseline)));
+        largest = cpuMsPerCall(() => normalizeAll(input));
+        expect(largest).toBeLessThan(5 + n * 0.002);
+      }
       expect(largest / Math.max(...baselines)).toBeLessThan(256);
     },
     0,

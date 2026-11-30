@@ -1,7 +1,7 @@
 /**
- * @fileoverview The mirror's read queries — barcode lookup, tag-only search, and which tags are
- * held — over the store
- * `mirror-store.ts` defines. The one module that turns caller values into the store's keys and SQL:
+ * @fileoverview The mirror's read queries — barcode lookup, tag search with an optional names match
+ * and nutrient bounds, and which tags are held — over the store `mirror-store.ts` defines. The one
+ * module that turns caller values into the store's keys and SQL:
  * a barcode through `normalizeCodeZeroes`, a tag filter through `toStoredTag` and `mirrorTagKey`.
  *
  * A tag search reads its matches as a stream of codes in code order: the rarest include's postings,
@@ -22,8 +22,21 @@
  */
 
 import type { MirrorStore, SqliteHandle, SqlValue } from '@cyanheads/mcp-ts-core/mirror';
-import type { SearchParams } from '@/services/openfoodfacts/types.js';
-import { SORT_KEYS_INDEX, type SortColumn, sortIndexName } from './mirror-store.js';
+import {
+  indexedNutrientKey,
+  type NutrientField,
+  type NutrientFilter,
+  type NutrientOperator,
+  type SearchParams,
+} from '@/services/openfoodfacts/types.js';
+import {
+  NAMES_FTS,
+  nutrientIndexName,
+  SORT_KEYS_INDEX,
+  type SortColumn,
+  sortIndexName,
+} from './mirror-store.js';
+import type { MirrorTextMatch } from './mirror-text-query.js';
 import {
   type MIRROR_TAG_FACETS,
   type MirrorRecord,
@@ -80,20 +93,30 @@ const MATCH_COST = { indexed: 1.5, row: 10 } as const;
  */
 const POSTINGS_PER_SEEK = 5;
 
-/** A tag-only search. */
+/**
+ * A search by tag filters, and optionally by a text match and nutrient constraints. A store serves
+ * `text`, `nutrients`, or a `states` filter only once `indexesTextSearch` holds for it.
+ */
 export interface MirrorTagSearch {
   /** Filters a product must match none of. */
   exclude: readonly MirrorTagFilter[];
   /** Filters a product must all match. */
   include: readonly MirrorTagFilter[];
+  /**
+   * Per-100 values a product must meet, every one, each compared as given against the value the
+   * row stores; a product storing no value for a constrained nutrient does not match.
+   */
+  nutrients?: readonly NutrientFilter[] | undefined;
   /** 1-based. */
   page: number;
   pageSize: number;
   /** Defaults to `popularity_key`, the `sort_by` Product Opener applies when given none. */
   sortBy?: MirrorSortKey | undefined;
+  /** Names a product must match (`mirrorTextMatch`). */
+  text?: MirrorTextMatch | undefined;
 }
 
-/** One page of a tag-only search. */
+/** One page of a search. */
 export interface MirrorTagPage {
   /** The page's products, each dated from its row (`datedDoc`), in sort order; empty on a page past the last. */
   docs: MirrorDoc[];
@@ -163,8 +186,9 @@ export async function getByCodes(
 }
 
 /**
- * Serves one page of a tag-only search: products matching every `include` filter (a list: any of
- * its values) and no `exclude` filter (a list: none of its values), ordered by `sortBy` descending,
+ * Serves one page of a search: products matching every `include` filter (a list: any of its
+ * values), no `exclude` filter (a list: none of its values), the `text` match, and every
+ * `nutrients` bound, ordered by `sortBy` descending,
  * products lacking it last as a live search places them, `code` ascending breaking ties.
  * `total` is exact and every page is servable; a page past the last returns no products and the
  * same total. An include none of whose values a stored product carries matches nothing, so the
@@ -212,9 +236,19 @@ export async function searchByTags(
 
     // Rarest include first: it drives the stream, and a walk checks it first.
     const ranked = included.map(withPostings).sort((a, b) => a.postings - b.postings);
-    const [driver, ...others] = ranked;
-    const matches = driver === undefined ? undefined : matchStream([driver], others, excluded);
-    const total = countMatches(handle, ranked, excluded, matches);
+    const extra = { text: search.text, nutrients: search.nutrients ?? [] };
+    let matches: MatchStream | undefined;
+    let total: number;
+    if (extra.text === undefined && extra.nutrients.length === 0) {
+      const [driver, ...others] = ranked;
+      matches = driver === undefined ? undefined : matchStream([driver], others, excluded);
+      total = countMatches(handle, ranked, excluded, matches);
+    } else {
+      const planned = constrainedStream(handle, ranked, excluded, extra);
+      if (planned === undefined) return { total: 0, docs: [] };
+      matches = planned;
+      total = streamCount(handle, matches);
+    }
     if (offset >= total) return { total, docs: [] };
 
     // A page nearer the end is cut from the end of the order, where fewer matches precede it.
@@ -231,10 +265,13 @@ export async function searchByTags(
         ? { from: plan.from, clauses: plan.matches.clauses, params: plan.matches.params }
         : {
             from: plan.from,
-            ...checks(
-              'w.code',
-              ranked.map(({ ids }) => ids),
-              excluded.flatMap(({ ids }) => ids),
+            ...joinChecks(
+              checks(
+                'w.code',
+                ranked.map(({ ids }) => ids),
+                excluded.flatMap(({ ids }) => ids),
+              ),
+              extraChecks('w.rowid', undefined, extra),
             ),
           };
 
@@ -412,6 +449,194 @@ function checks(
   };
 }
 
+/** A search's constraints beyond its tags: a names match and per-100 nutrient bounds. */
+interface ExtraConstraints {
+  nutrients: readonly NutrientFilter[];
+  text: MirrorTextMatch | undefined;
+}
+
+/** The SQL comparison each nutrient operator names: the whitelist interpolated into `WHERE`. */
+const NUTRIENT_COMPARISONS = {
+  lt: '<',
+  lte: '<=',
+  gt: '>',
+  gte: '>=',
+} as const satisfies Record<NutrientOperator, string>;
+
+/** The partial index over the `product_search` column of `nutrient`. */
+function nutrientIndexOf(nutrient: NutrientField): string {
+  return nutrientIndexName(indexedNutrientKey(nutrient));
+}
+
+/** `<source>.<column> <op> ?` for one nutrient bound, its value compared as given. */
+function nutrientClause(source: string, { nutrient, operator }: NutrientFilter): string {
+  return `${source}.${indexedNutrientKey(nutrient)} ${NUTRIENT_COMPARISONS[operator]} ?`;
+}
+
+/**
+ * The names match and nutrient bounds as checks on the product whose `products.rowid` is `rid`:
+ * the match as membership in its rowids, which SQLite reads once per statement into a temporary
+ * index, and the bounds against that product's `product_search` row, or against `source`'s
+ * columns when `source` is that row already. Neither reads a `products` row.
+ */
+function extraChecks(
+  rid: string,
+  source: string | undefined,
+  { text, nutrients }: ExtraConstraints,
+): Omit<MatchSource, 'from'> {
+  const clauses: string[] = [];
+  const params: SqlValue[] = [];
+  if (nutrients.length > 0) {
+    if (source === undefined) {
+      clauses.push(
+        `EXISTS (SELECT 1 FROM product_search n WHERE n.rid = ${rid} AND ${nutrients.map((filter) => nutrientClause('n', filter)).join(' AND ')})`,
+      );
+    } else {
+      clauses.push(...nutrients.map((filter) => nutrientClause(source, filter)));
+    }
+    params.push(...nutrients.map(({ value }) => value));
+  }
+  if (text !== undefined) {
+    clauses.push(`${rid} IN (SELECT rowid FROM ${NAMES_FTS} WHERE ${NAMES_FTS} MATCH ?)`);
+    params.push(text);
+  }
+  return { clauses, params };
+}
+
+/** Two sets of clauses, the first's before the second's, and their parameters in that order. */
+function joinChecks(
+  first: Omit<MatchSource, 'from'>,
+  second: Omit<MatchSource, 'from'>,
+): Omit<MatchSource, 'from'> {
+  return {
+    clauses: [...first.clauses, ...second.clauses],
+    params: [...first.params, ...second.params],
+  };
+}
+
+/**
+ * The match stream of a search carrying a names match or nutrient bounds, driven by whichever of
+ * its constraints selects the fewest products: the rarest include's postings, the names match (its
+ * rowids, each mapped to its code by `product_search`), or a nutrient bound read from its partial
+ * index; every other constraint is a check on each product the driver yields. With none of those
+ * (no include, and no nutrient index to read a bound from), it reads every `product_search` row.
+ * `undefined` when the driver selects nothing, so the search matches nothing.
+ *
+ * A bound is sized by counting its index range only up to the smallest other driver, so an
+ * unselective bound costs no more than the driver chosen instead. The stream's codes arrive in
+ * code order from postings and in rowid order otherwise; a postings cut orders them by sort key
+ * either way.
+ */
+function constrainedStream(
+  handle: SqliteHandle,
+  ranked: readonly PostingList[],
+  excluded: readonly PostingList[],
+  extra: ExtraConstraints,
+): MatchStream | undefined {
+  const tagChecks = (code: string) =>
+    checks(
+      code,
+      ranked.map(({ ids }) => ids),
+      excluded.flatMap(({ ids }) => ids),
+    );
+  const [rarest, ...others] = ranked;
+  let best:
+    | { kind: 'tags' | 'text' | 'scan'; size: number }
+    | { kind: 'nutrient'; size: number; at: number } =
+    rarest === undefined
+      ? { kind: 'scan', size: Number.POSITIVE_INFINITY }
+      : { kind: 'tags', size: rarest.postings };
+  if (extra.text !== undefined) {
+    const textCount = countOf(
+      handle,
+      `SELECT COUNT(*) AS n FROM ${NAMES_FTS} WHERE ${NAMES_FTS} MATCH ?`,
+      [extra.text],
+    );
+    if (textCount === 0) return;
+    if (textCount < best.size) best = { kind: 'text', size: textCount };
+  }
+  const indexed = presentIndexes(
+    handle,
+    extra.nutrients.map(({ nutrient }) => nutrientIndexOf(nutrient)),
+  );
+  for (const [at, filter] of extra.nutrients.entries()) {
+    const index = nutrientIndexOf(filter.nutrient);
+    if (!indexed.has(index)) continue;
+    const cap = Number.isFinite(best.size) ? best.size : -1;
+    const size = countOf(
+      handle,
+      `SELECT COUNT(*) AS n FROM (SELECT 1 FROM product_search d INDEXED BY ${index} WHERE ${nutrientClause('d', filter)} LIMIT ?)`,
+      [filter.value, cap],
+    );
+    if (size === 0) return;
+    if (size < best.size) best = { kind: 'nutrient', size, at };
+  }
+
+  switch (best.kind) {
+    case 'tags': {
+      const base = matchStream([rarest as PostingList], others, excluded);
+      const checked = extraChecks('r.rowid', undefined, extra);
+      return {
+        // The covering primary-key index gives each code's rowid without its row.
+        from: `${base.from} CROSS JOIN products r ON r.code = d.code`,
+        clauses: [...base.clauses, ...checked.clauses],
+        params: [...base.params, ...checked.params],
+        cost: base.cost + best.size,
+      };
+    }
+    case 'text': {
+      const checked = joinChecks(
+        tagChecks('d.code'),
+        extraChecks('d.rid', 'd', { ...extra, text: undefined }),
+      );
+      return {
+        from: `${NAMES_FTS} f CROSS JOIN product_search d ON d.rid = f.rowid`,
+        clauses: [`${NAMES_FTS} MATCH ?`, ...checked.clauses],
+        params: [extra.text as MirrorTextMatch, ...checked.params],
+        cost: best.size * (checked.clauses.length > 0 ? 2 : 1),
+        ...(checked.clauses.length === 0 && { count: best.size }),
+      };
+    }
+    case 'nutrient': {
+      const driver = extra.nutrients[best.at] as NutrientFilter;
+      const rest = extra.nutrients.filter((_, at) => at !== best.at);
+      const checked = joinChecks(
+        tagChecks('d.code'),
+        extraChecks('d.rid', 'd', { text: extra.text, nutrients: rest }),
+      );
+      return {
+        from: `product_search d INDEXED BY ${nutrientIndexOf(driver.nutrient)}`,
+        clauses: [nutrientClause('d', driver), ...checked.clauses],
+        params: [driver.value, ...checked.params],
+        cost: best.size * (checked.clauses.length > 0 ? 2 : 1),
+        ...(checked.clauses.length === 0 && { count: best.size }),
+      };
+    }
+    case 'scan': {
+      const checked = joinChecks(tagChecks('d.code'), extraChecks('d.rid', 'd', extra));
+      return {
+        from: 'product_search d',
+        clauses: checked.clauses,
+        params: checked.params,
+        cost: productCount(handle) * 2,
+      };
+    }
+  }
+}
+
+/** Which of `names` the store holds as indexes. */
+function presentIndexes(handle: SqliteHandle, names: readonly string[]): Set<string> {
+  if (names.length === 0) return new Set();
+  return new Set(
+    handle
+      .prepare<{ name: string }>(
+        "SELECT name FROM sqlite_schema WHERE type = 'index' AND name IN (SELECT value FROM json_each(?))",
+      )
+      .all(JSON.stringify(names))
+      .map(({ name }) => name),
+  );
+}
+
 /**
  * How a page is cut, with the `FROM` source it reads. `walk` reads the sort key's index in search
  * order (or from its end), seeking every filter's postings for each product it passes, until it
@@ -442,14 +667,7 @@ interface CutShape {
  */
 function planCut(handle: SqliteHandle, shape: CutShape): CutPlan {
   const sortIndex = sortIndexName(shape.column);
-  const present = new Set(
-    handle
-      .prepare<{ name: string }>(
-        "SELECT name FROM sqlite_schema WHERE type = 'index' AND name IN (?, ?)",
-      )
-      .all(sortIndex, SORT_KEYS_INDEX)
-      .map(({ name }) => name),
-  );
+  const present = presentIndexes(handle, [sortIndex, SORT_KEYS_INDEX]);
   const walk: CutPlan = { kind: 'walk', from: `products w INDEXED BY ${sortIndex}` };
   const { matches } = shape;
   if (matches === undefined) {

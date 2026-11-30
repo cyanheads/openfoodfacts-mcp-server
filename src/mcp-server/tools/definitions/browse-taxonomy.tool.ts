@@ -16,7 +16,7 @@ const TAXONOMY_LIMIT_CAP = 200;
 export const offBrowseTaxonomyTool = tool('off_browse_taxonomy', {
   title: 'Browse Food Facts Taxonomy',
   description:
-    'Resolve a human term to the canonical Open Food Facts tag ID that off_search_products filters on. Covers categories, labels/certifications, allergens, additives, countries, ingredients, NOVA groups, and Nutri-Score grades. Pass a search term to resolve against the Open Food Facts vocabulary, which holds tens of thousands of tags; omitting it returns only a small reference list for each facet except NOVA groups and Nutri-Score grades, which are complete, and ingredients, which has no reference list and returns nothing. Most tag IDs use the "en:" prefix (e.g. "en:organic", "en:no-gluten", "en:crustaceans"); NOVA groups return bare digits "1"-"4" and Nutri-Score grades bare letters "a"-"e". Pass the id through to off_search_products exactly as returned. Category tags are frequently plural ("kombucha" resolves to "en:kombuchas") and ingredient tags singular ("oat" resolves to "en:oat", "oats" to nothing), so use the returned id rather than constructing one.',
+    'Resolve a human term to the canonical Open Food Facts tag ID that off_search_products filters on. Covers categories, labels/certifications, allergens, additives, countries, ingredients, NOVA groups, and Nutri-Score grades. Pass a search term to resolve against the Open Food Facts vocabulary, which holds tens of thousands of tags; omitting it returns only a small reference list for each facet except NOVA groups and Nutri-Score grades, which are complete, and ingredients, which has no reference list and returns nothing. Most tag IDs use the "en:" prefix (e.g. "en:organic", "en:no-gluten"); NOVA groups return bare digits "1"-"4" and Nutri-Score grades bare letters "a"-"e". Category tags are frequently plural ("kombucha" resolves to "en:kombuchas") and ingredient tags singular ("oat" resolves to "en:oat", "oats" to nothing), so pass the returned id to off_search_products exactly as returned rather than constructing one.',
   annotations: {
     readOnlyHint: true,
     idempotentHint: true,
@@ -42,7 +42,7 @@ export const offBrowseTaxonomyTool = tool('off_browse_taxonomy', {
       .string()
       .optional()
       .describe(
-        'Term to resolve. Matched case-insensitively as a substring of the tag ID, the display name, or a common synonym of either ("shellfish" resolves to en:crustaceans, "gluten free" to en:no-gluten); the tag the term itself names leads the list even when neither its ID nor its name contains the term as typed ("plant based milk alternatives" → en:plant-based-milk-alternatives). A single word works best ("hummus", not "hummus dip"). Omit only to see a small reference list (none for ingredients) — Open Food Facts cannot list the full vocabulary without a term, so an unfiltered call is not a view of the full facet.',
+        'Term to resolve. Open Food Facts completes it from the start of a tag\'s name or one of its synonyms, ignoring case, accents, and spacing or punctuation, so a word from inside a longer name does not find that tag ("milk" finds en:dairies through its synonym "Milk products"). A suggestion is kept when the term, compared the same way, appears in its tag ID or in the name or synonym it matched, a term typed without a space or hyphen counting from the start of a word ("creme" keeps "Crème brûlée", "plantbased" keeps "Plant-based foods"); the reference list matches the same way on the tag ID, display name, or a common synonym ("shellfish" resolves to en:crustaceans, "gluten free" to en:no-gluten). Fewer words, from the start of a name, work best ("hummus", not "hummus dip"). Omit only to see a small reference list (none for ingredients): Open Food Facts cannot list the full vocabulary without a term.',
       ),
     // `.int()` would advertise a `maximum` of 2^53 - 1 for a value the handler clamps to the cap.
     limit: z
@@ -57,7 +57,7 @@ export const offBrowseTaxonomyTool = tool('off_browse_taxonomy', {
       .min(1)
       .default(20)
       .describe(
-        `Maximum entries to return (default 20). One call returns at most ${TAXONOMY_LIMIT_CAP}: a larger value returns the first ${TAXONOMY_LIMIT_CAP} and, when more matched, says how many did. There is no offset or page input: Open Food Facts offers no cursor for this lookup, so narrow the search term rather than paging. The tag the term itself names (e.g. "lentil" → en:lentils, "US" → en:united-states) is listed first, so it is not the one a small limit cuts.`,
+        `Maximum entries to return (default 20). One call returns at most ${TAXONOMY_LIMIT_CAP}: a larger value returns the first ${TAXONOMY_LIMIT_CAP} and, when more matched, says how many did. There is no offset: Open Food Facts offers no cursor for this lookup, so narrow the term rather than paging. The tag the term itself names (e.g. "lentil" → en:lentils, "US" → en:united-states) is listed first, so a small limit never cuts it.`,
       ),
   }),
 
@@ -70,7 +70,7 @@ export const offBrowseTaxonomyTool = tool('off_browse_taxonomy', {
             id: z
               .string()
               .describe(
-                'Canonical tag ID (e.g. "en:organic"; bare "1"–"4" for NOVA groups, bare "a"–"e" for Nutri-Score grades). Pass this value through to the matching off_search_products filter parameter unchanged.',
+                'Canonical tag ID, passed unchanged to the matching off_search_products filter.',
               ),
             name: z.string().describe('Human-readable display name (e.g. "Organic").'),
           })
@@ -81,7 +81,7 @@ export const offBrowseTaxonomyTool = tool('off_browse_taxonomy', {
       .number()
       .optional()
       .describe(
-        'Total entries in this facet. Present only for nova_groups and nutrition_grades, whose vocabularies are closed and complete. Absent for the other facets: Open Food Facts reports no match total and cannot enumerate them, so no figure would be a real one.',
+        'Total entries in this facet, present only for the closed nova_groups and nutrition_grades vocabularies; Open Food Facts reports no total for the others.',
       ),
   }),
 
@@ -90,7 +90,7 @@ export const offBrowseTaxonomyTool = tool('off_browse_taxonomy', {
       .string()
       .optional()
       .describe(
-        `Caveat about the answer — that the listing is a limited reference list rather than the full vocabulary, or that ingredients, which has none, needs a search term, that the live vocabulary went unchecked and why (unreachable or no usable answer, Open Food Facts rate-limiting this server, or this server's own taxonomy budget spent, with the wait in seconds when one is known), that nothing matched and why, or that the limit cut matches, naming how many matched and the next call: a larger limit while one would list more, otherwise a narrower term, which is the only route past the first ${TAXONOMY_LIMIT_CAP} (a limit above ${TAXONOMY_LIMIT_CAP} is named too).`,
+        `Caveats on the answer: a reference list rather than the full vocabulary, a live vocabulary left unchecked and why, why nothing matched, or a limit that cut matches and the next call — a larger limit, else a narrower term, the only route past the first ${TAXONOMY_LIMIT_CAP}.`,
       ),
     truncated: z.boolean().optional().describe('True when more tags exist beyond the limit.'),
     shown: z.number().optional().describe('Number of tags returned.'),

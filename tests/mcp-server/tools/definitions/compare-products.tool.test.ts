@@ -4,7 +4,7 @@
  */
 
 import {
-  invalidParams,
+  internalError,
   JsonRpcErrorCode,
   McpError,
   rateLimited,
@@ -263,6 +263,7 @@ async function useRealService(rateLimitProduct = 100): Promise<void> {
       baseUrl: 'https://world.openfoodfacts.org',
       rateLimitProduct,
       rateLimitSearch: 100,
+      rateLimitTextSearch: 100,
       rateLimitTaxonomy: 100,
     }),
   );
@@ -572,7 +573,7 @@ describe('off_compare_products', () => {
     mockGetProductFields
       .mockResolvedValueOnce(liveRead({ product_name: 'Good Product', nutriments: {} }))
       .mockRejectedValueOnce(
-        serviceUnavailable('Open Food Facts refused the request (HTTP 400): page too deep', {
+        internalError('Open Food Facts refused the request (HTTP 400): page too deep', {
           reason: 'upstream_rejected',
         }),
       );
@@ -585,6 +586,33 @@ describe('off_compare_products', () => {
     expect(result.failed?.[0]?.error).toBe(
       `Open Food Facts refused the request (HTTP 400): page too deep. ${declaredRecovery('upstream_rejected')}`,
     );
+  });
+
+  it('lists a barcode the real service saw refused with a hint that blames no barcode (#102)', async () => {
+    await useRealService();
+    global.fetch = vi.fn(async (input: unknown) =>
+      String(input).includes('/api/v2/product/3017620422003.json')
+        ? jsonResponse(PRODUCT_FOUND)
+        : jsonResponse({ detail: 'fields must name <= 50 fields' }, 400),
+    );
+
+    const result = await runToolContract(offCompareProductsTool, {
+      barcodes: ['3017620422003', '7622210100146'],
+    });
+
+    const declared = offCompareProductsTool.errors?.find((e) => e.reason === 'upstream_rejected');
+    expect(declared).toMatchObject({ code: JsonRpcErrorCode.InternalError, retryable: false });
+    expect(declared?.recovery).not.toMatch(/digit|correct/i);
+    expect((result.structuredContent as { failed: unknown }).failed).toEqual([
+      {
+        barcode: '7622210100146',
+        reason: 'upstream_rejected',
+        error: `Open Food Facts refused the request (HTTP 400): fields must name <= 50 fields. ${declaredRecovery('upstream_rejected')}`,
+      },
+    ]);
+    expect(contractText(result)).toContain('- 7622210100146 (upstream_rejected): ');
+    // One request per barcode: the refusal was not retried.
+    expect(global.fetch).toHaveBeenCalledTimes(2);
   });
 
   it('keeps a rate-limited barcode out of not_found and out of the comparison rows', async () => {
@@ -938,6 +966,8 @@ describe('off_compare_products', () => {
     expect(text).not.toContain('No products found');
     expect(text).not.toMatch(/\bRetry\b/i);
     expect(text).toContain('No barcode could be checked');
+    // The barcodes passed this server's checks; the refusal names none of them (#102).
+    expect(text).not.toMatch(/digit/i);
   });
 
   it('states the absence of a contributor record when every barcode is not_found', () => {
@@ -1374,10 +1404,13 @@ describe('off_compare_products', () => {
   describe('per-100 basis (#51)', () => {
     const BASIS = 'per 100 g, or per 100 ml for liquids';
 
-    it('states the basis on the tool description and every per-100 field description', () => {
-      const row = offCompareProductsTool.output.shape.products.element.shape;
+    it('states the basis once, on the tool, each row, and its prepared object (#108)', () => {
+      const products = offCompareProductsTool.output.shape.products;
+      const row = products.element.shape;
       expect(offCompareProductsTool.description).toContain(BASIS);
       expect(offCompareProductsTool.description).not.toMatch(/kcal\/100 ?g/);
+      expect(products.element.description).toContain(BASIS);
+      expect(row.prepared.description).toContain(BASIS);
       for (const key of [
         'energy_kcal_100g',
         'fat_100g',
@@ -1388,8 +1421,7 @@ describe('off_compare_products', () => {
         'proteins_100g',
         'fiber_100g',
       ] as const) {
-        expect(row[key].description, key).toContain(BASIS);
-        expect(row[key].description, key).not.toMatch(/per 100g/);
+        expect(row[key].description, key).not.toMatch(/per 100/);
       }
     });
 
@@ -1815,9 +1847,10 @@ describe('off_compare_products', () => {
       const prepared = row.prepared.unwrap().shape;
       for (const figures of [row, prepared]) {
         expect(figures.carbohydrates_100g.description).not.toMatch(/total carbohydrates/i);
-        expect(figures.carbohydrates_100g.description).toContain('carbohydrates_total_100g');
         expect(figures.carbohydrates_total_100g.description).toMatch(/including fiber/);
       }
+      // The note is stated once, on the as-sold column the prepared object shares (#108).
+      expect(row.carbohydrates_100g.description).toContain('carbohydrates_total_100g');
     });
   });
 
@@ -2233,20 +2266,21 @@ describe('off_compare_products', () => {
 
       expect(Object.keys(ROW).filter((key) => key.endsWith('_100g'))).toEqual(columns);
       expect(Object.keys(prepared)).toEqual(columns);
-      for (const key of columns) {
-        expect(prepared[key].description, key).toContain('per 100 g, or per 100 ml for liquids');
-        expect(prepared[key].description, key).toMatch(/prepared/);
-      }
+      // The basis and the preparation state are stated once, on the prepared object (#108).
+      expect(ROW.prepared.description).toContain(
+        'Prepared-product figures per 100 g, or per 100 ml for liquids, on the as-sold columns',
+      );
+      for (const key of columns) expect(prepared[key].description, key).not.toMatch(/per 100/);
     });
 
     it('states on the schema and the tool that an as-sold absence is about the read', () => {
-      for (const key of ['energy_kcal_100g', 'carbohydrates_100g', 'fiber_100g'] as const) {
-        // Since #73 a prepared-only read's as-sold fields come from the record's stored set.
-        expect(ROW[key].description, key).toContain(
-          "When the product read returned only prepared figures, read from the record's stored as-sold set instead (see stored_as_sold).",
-        );
-        expect(ROW[key].description, key).toContain('or when that stored set was not read');
-      }
+      // Since #73 a prepared-only read's as-sold fields come from the record's stored set; the row
+      // states it once for every as-sold column (#108).
+      const row = offCompareProductsTool.output.shape.products.element.description ?? '';
+      expect(row).toContain(
+        "when the product read returned only prepared figures they come from the record's stored as-sold set (see stored_as_sold)",
+      );
+      expect(row).toContain('or when that set was not read');
       expect(ROW.prepared.description).toContain('*_prepared_100g');
       expect(ROW.prepared.description).toContain('one preparation state per read');
       expect(offCompareProductsTool.description).toContain('prepared object');
@@ -2384,7 +2418,7 @@ describe('off_compare_products', () => {
           'Open Food Facts did not respond within the 20 s retry deadline. Read the barcode again with off_get_product to fetch its stored as-sold figures.',
         ],
         [
-          invalidParams('Open Food Facts refused the request (HTTP 400)', {
+          internalError('Open Food Facts refused the request (HTTP 400)', {
             reason: 'upstream_rejected',
           }),
           'upstream_rejected',
@@ -3039,8 +3073,9 @@ describe('off_compare_products', () => {
       expect(mirror_as_of.description).toBe(
         'ISO 8601 time up to which the local copy reflects every product contributed or edited on Open Food Facts. Present only when source is "off_mirror".',
       );
+      // The note carries its own terms, so its description says only when it appears (#108).
       expect(offCompareProductsTool.enrichment?.mirror_snapshot?.description).toBe(
-        "Present only when a row's source is \"off_mirror\". States that those rows come from the local copy, which reflects contributor edits through their mirror_as_of, so a later one is not; that computed values (grades, nutrient levels, estimated nutrients, parsed ingredients and their analysis, additives, allergens and traces, completeness, data-quality tags) are as of the record's last edit or the copy's last full reload (about every 30 days), whichever is later; and that a product removed since that reload can still be shown.",
+        'Freshness caveats for the rows read from the local copy; present only when a row\'s source is "off_mirror".',
       );
     });
   });

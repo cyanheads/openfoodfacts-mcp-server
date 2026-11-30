@@ -4,8 +4,9 @@
  * readiness (a completed sync AND products), whether Green-Score and brand keys are indexed (the
  * last full load's record version), the as-of time, the checkpoint encoding, the status
  * report and `mirror:verify`'s exit code, that an unset `OFF_MIRROR_PATH`, or one naming no file
- * (one that disappears after an open gave up included), builds no store, and how long the serving
- * store waits on a sync's write lock.
+ * (one that disappears after an open gave up included), builds no store, that the serving store
+ * opens past a sync's write lock at its schema version, and how long its open waits on one when it
+ * must migrate the store.
  * @module tests/services/mirror/mirror-store.test
  */
 
@@ -27,11 +28,15 @@ import {
 import {
   decodeCheckpoint,
   encodeCheckpoint,
+  ensureNutrientIndexes,
   ensureSortIndexes,
   indexesBrandKeys,
   indexesGreenScore,
+  indexesTextSearch,
   isMirrorReady,
   mirrorAsOf,
+  NUTRIENT_COLUMNS,
+  nutrientIndexName,
   openMirrorStore,
   readMirrorReport,
   SORT_COLUMNS,
@@ -39,6 +44,8 @@ import {
   sortIndexName,
   writeMirrorLoad,
 } from '@/services/mirror/mirror-store.js';
+import { PRE_MIGRATION_2_SQL } from '../../fixtures/mirror/pre-migration-2.js';
+import { PRE_MIGRATION_3_SQL } from '../../fixtures/mirror/pre-migration-3.js';
 
 let dir: string;
 let path: string;
@@ -82,6 +89,9 @@ function queryPlan(handle: SqliteHandle, sql: string, params: SqlValue[] = []): 
 const TRIGGER_COLUMN_VALUES: ReadonlyMap<string, SqlValue> = new Map([
   ['code', 'A'],
   ['tag_ids', '[1,2]'],
+  ['rowid', 1],
+  ['names', 'Oat milk'],
+  ...NUTRIENT_COLUMNS.map((column): [string, SqlValue] => [column, 1.5]),
 ]);
 
 /**
@@ -149,14 +159,22 @@ describe('tag postings', () => {
     const plans = triggerPlans(await store.raw());
 
     const deletes = plans.filter(({ statement }) => /^DELETE\b/.test(statement));
-    expect(deletes.map(({ name }) => name)).toEqual(['products_tags_ad', 'products_tags_au']);
-    for (const { plan } of deletes) {
-      expect(plan.join(' | ')).toMatch(/SEARCH product_tags USING PRIMARY KEY/);
+    expect(deletes.map(({ name }) => name)).toEqual([
+      'product_search_ad',
+      'products_tags_ad',
+      'products_tags_au',
+    ]);
+    for (const { name, plan } of deletes) {
+      expect(plan.join(' | ')).toMatch(
+        name === 'product_search_ad'
+          ? /SEARCH product_search USING INTEGER PRIMARY KEY/
+          : /SEARCH product_tags USING PRIMARY KEY/,
+      );
     }
     for (const { name, plan } of plans) {
       expect({
         name,
-        scans: plan.filter((d) => /^SCAN (products|product_tags)\b/.test(d)),
+        scans: plan.filter((d) => /^SCAN (products|product_tags|product_search)\b/.test(d)),
       }).toEqual({ name, scans: [] });
     }
   });
@@ -551,7 +569,26 @@ describe('getMirrorStore', () => {
     expect(busyTimeout(await store.raw())).toBe(5_000);
   });
 
-  it('waits at most 250 ms on a sync write lock, retrying the open on the next call', async () => {
+  it('opens a store at its schema version while a sync holds the write lock, writing nothing', async () => {
+    const writer = await store.raw();
+    vi.stubEnv('OFF_MIRROR_PATH', path);
+    vi.resetModules();
+    const {
+      closeMirrorStore,
+      getMirrorStore,
+      isMirrorReady: ready,
+    } = await import('@/services/mirror/mirror-store.js');
+
+    writer.exec('BEGIN IMMEDIATE');
+    try {
+      await expect(ready(getMirrorStore() as MirrorStore)).resolves.toBe(false);
+    } finally {
+      writer.exec('ROLLBACK');
+    }
+    await closeMirrorStore();
+  });
+
+  it('waits at most 250 ms on a sync write lock its open must write past, retrying the open on the next call', async () => {
     const writer = await store.raw();
     vi.stubEnv('OFF_MIRROR_PATH', path);
     vi.resetModules();
@@ -566,7 +603,9 @@ describe('getMirrorStore', () => {
     expect(busyTimeout(await (getMirrorStore() as MirrorStore).raw())).toBe(250);
     await closeMirrorStore();
 
-    // A sync's page transaction, held: the serving open gives up on it rather than waiting it out.
+    // A store built before migration 2, whose open must migrate it, meets a sync's page
+    // transaction, held: the serving open gives up on it rather than waiting it out.
+    for (const sql of PRE_MIGRATION_2_SQL) writer.exec(sql);
     writer.exec('BEGIN IMMEDIATE');
     const serving = getMirrorStore() as MirrorStore;
     try {
@@ -579,6 +618,11 @@ describe('getMirrorStore', () => {
     }
     expect(getMirrorStore()).toBe(serving);
     await expect(ready(serving)).resolves.toBe(false);
+    expect(
+      (await serving.raw())
+        .prepare<{ version: number }>('SELECT version FROM schema_version')
+        .get(),
+    ).toEqual({ version: 3 });
     await closeMirrorStore();
   });
 
@@ -595,7 +639,9 @@ describe('getMirrorStore', () => {
       isMirrorReady: ready,
     } = await import('@/services/mirror/mirror-store.js');
 
-    // The first serving open gives up on a sync's held write lock, so the store never opens.
+    // The first serving open, which must migrate a store built before migration 2, gives up on a
+    // sync's held write lock, so the store never opens.
+    for (const sql of PRE_MIGRATION_2_SQL) writer.exec(sql);
     writer.exec('BEGIN IMMEDIATE');
     const serving = getMirrorStore() as MirrorStore;
     try {
@@ -611,5 +657,105 @@ describe('getMirrorStore', () => {
     expect(getMirrorStore()).toBeUndefined();
     expect(existsSync(volume)).toBe(false);
     await closeMirrorStore();
+  });
+});
+
+describe('the names index and product_search (#97)', () => {
+  const nutrients = (sugars: number | null) =>
+    Object.fromEntries(
+      NUTRIENT_COLUMNS.map((column) => [column, column === 'sugars_100g' ? sugars : null]),
+    );
+  const named = (code: string, names: string | null, sugars: number | null = null) =>
+    row(code, [], { names, ...nutrients(sugars) });
+
+  async function ftsDataBytes(handle: SqliteHandle): Promise<number> {
+    return (
+      handle
+        .prepare<{ bytes: number }>(
+          'SELECT COALESCE(SUM(length(block)), 0) AS bytes FROM products_fts_data',
+        )
+        .get()?.bytes ?? 0
+    );
+  }
+  const integrity = (handle: SqliteHandle) =>
+    handle.exec("INSERT INTO products_fts(products_fts) VALUES ('integrity-check')");
+  const matches = (handle: SqliteHandle, match: string) =>
+    handle
+      .prepare<{ code: string }>(
+        'SELECT s.code FROM products_fts f JOIN product_search s ON s.rid = f.rowid WHERE products_fts MATCH ? ORDER BY s.code',
+      )
+      .all(match)
+      .map(({ code }) => code);
+
+  it('upgrades a populated store built before migration 3 with DDL alone, then fills both from the reload', async () => {
+    await store.applyBatch([row('A', []), row('B', [])], []);
+    const old = await store.raw();
+    for (const sql of PRE_MIGRATION_3_SQL) old.exec(sql);
+    await store.close();
+
+    store = openMirrorStore(path);
+    const handle = await store.raw();
+    expect(handle.prepare('SELECT version FROM schema_version').get()).toEqual({ version: 3 });
+    // Nothing indexed and no product_search row until the reload rewrites each row.
+    expect(matches(handle, 'oat')).toEqual([]);
+    expect(handle.prepare('SELECT COUNT(*) AS n FROM product_search').get()).toEqual({ n: 0 });
+    // B's rewrite carries no name and no nutrient: it still gains its product_search row.
+    await store.applyBatch([named('A', 'Oat milk\nAvoine', 3.6), named('B', null)], []);
+    integrity(handle);
+    expect(matches(handle, '"oats"')).toEqual(['A']);
+    expect(
+      handle.prepare('SELECT code, sugars_100g FROM product_search ORDER BY code').all(),
+    ).toEqual([
+      { code: 'A', sugars_100g: 3.6 },
+      { code: 'B', sugars_100g: null },
+    ]);
+  });
+
+  it('leaves the index bytes unchanged on an unchanged rewrite, follows a changed name, and drops a deleted product', async () => {
+    const handle = await store.raw();
+    await store.applyBatch(
+      Array.from({ length: 50 }, (_, i) => named(`P${i}`, `Chocolate bar ${i}\nCookies`, i / 10)),
+      [],
+    );
+    const before = await ftsDataBytes(handle);
+    await store.applyBatch(
+      Array.from({ length: 50 }, (_, i) => named(`P${i}`, `Chocolate bar ${i}\nCookies`, i / 10)),
+      [],
+    );
+    expect(await ftsDataBytes(handle)).toBe(before);
+    await store.applyBatch([named('P1', 'Peanut butter', 0.1), named('P2', null, 9)], ['P3']);
+    integrity(handle);
+    expect(matches(handle, '"cookie"')).toHaveLength(47);
+    expect(matches(handle, '"peanut" AND "butter"')).toEqual(['P1']);
+    expect(
+      handle.prepare("SELECT sugars_100g FROM product_search WHERE code = 'P2'").get(),
+    ).toEqual({ sugars_100g: 9 });
+    expect(handle.prepare("SELECT 1 FROM product_search WHERE code = 'P3'").get()).toBeFalsy();
+  });
+
+  it('builds the nine partial nutrient indexes once each, which answer a bound without a scan', async () => {
+    const handle = await store.raw();
+    const names = NUTRIENT_COLUMNS.map(nutrientIndexName);
+    expect(await ensureNutrientIndexes(handle)).toEqual(names);
+    expect(await ensureNutrientIndexes(handle)).toEqual([]);
+    expect(
+      queryPlan(
+        handle,
+        'SELECT COUNT(*) FROM product_search d INDEXED BY product_search_sugars_100g WHERE d.sugars_100g > ?',
+        [3.5],
+      ),
+    ).toEqual(['SEARCH d USING COVERING INDEX product_search_sugars_100g (sugars_100g>?)']);
+  });
+
+  it('serves text search only once a full load at record version 5 or later has completed', async () => {
+    expect(await indexesTextSearch(store)).toBe(false);
+    const handle = await store.raw();
+    const load = { generation: 1, loadedAt: '2026-11-30T00:00:00.000Z', skippedLines: 0 };
+    writeMirrorLoad(handle, { ...load, recordVersion: 4 });
+    expect(await indexesTextSearch(store)).toBe(false);
+    writeMirrorLoad(handle, { ...load, recordVersion: 5 });
+    expect(await indexesTextSearch(store)).toBe(true);
+    writeMirrorLoad(handle, { ...load, recordVersion: 6 });
+    expect(await indexesTextSearch(store)).toBe(true);
   });
 });

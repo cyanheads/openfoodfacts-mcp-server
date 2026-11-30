@@ -6,6 +6,8 @@
  * @module services/taxonomy/tag-id
  */
 
+import { streamSafeNfc } from './stream-safe.js';
+
 /**
  * Characters Product Opener turns into `-` when it builds a tag ID from text
  * (`get_string_id_for_lang` in `lib/ProductOpener/Store.pm`): whitespace, control characters, the
@@ -45,14 +47,15 @@ const XX_LETTER_FOLDS: ReadonlyMap<string, string> = new Map([
 const XX_FOLDED_LETTER = new RegExp(`[${[...XX_LETTER_FOLDS.keys()].join('')}]`, 'g');
 
 /**
- * A tag ID as `get_string_id_for_lang` builds one from text: Unicode NFC, then lowercase one
- * character at a time as Perl's `lc` does, so a final capital sigma becomes `σ` rather than the
- * `ς` a whole-string `toLowerCase()` gives it (`ΟΛΥΜΠΟΣ` → `ολυμποσ`); `.` to `-`; under `xx`
- * (`foldLetters`) the letters `XX_LETTER_FOLDS` names folded; then every separator to `-`, dash
- * runs collapsed, and leading and trailing dashes dropped.
+ * A tag ID as `get_string_id_for_lang` builds one from text: Unicode NFC (`streamSafeNfc`, with
+ * combining-mark runs capped at 30), then lowercase one character at a time as Perl's `lc` does,
+ * so a final capital sigma becomes `σ` rather than the `ς` a whole-string `toLowerCase()` gives it
+ * (`ΟΛΥΜΠΟΣ` → `ολυμποσ`); `.` to `-`; under `xx` (`foldLetters`) the letters `XX_LETTER_FOLDS`
+ * names folded; then every separator to `-`, dash runs collapsed, and leading and trailing dashes
+ * dropped.
  */
 export function tagIdOf(text: string, foldLetters: boolean): string {
-  const lowered = Array.from(text.normalize('NFC'), (char) => char.toLowerCase())
+  const lowered = Array.from(streamSafeNfc(text), (char) => char.toLowerCase())
     .join('')
     .replace(/\./g, '-');
   return (

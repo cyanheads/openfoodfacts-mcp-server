@@ -15,6 +15,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { openSqliteHandle } from '@cyanheads/mcp-ts-core/mirror';
 import {
   createMockContext,
   type MockContextLogger,
@@ -30,6 +31,7 @@ vi.mock('@/config/server-config.js', () => ({
     baseUrl: 'https://world.openfoodfacts.org',
     rateLimitProduct: 100,
     rateLimitSearch: 10,
+    rateLimitTextSearch: 10,
     rateLimitTaxonomy: 100,
     mirrorPath: mirrorConfig.mirrorPath,
   })),
@@ -78,6 +80,7 @@ import {
   initTaxonomyService,
 } from '@/services/taxonomy/taxonomy-service.js';
 import { v2Capture, v35Capture } from '../../fixtures/as-sold-captures.js';
+import { PRE_MIGRATION_2_SQL } from '../../fixtures/mirror/pre-migration-2.js';
 import {
   AUTOCOMPLETE_EMPTY,
   AUTOCOMPLETE_HITS,
@@ -246,6 +249,7 @@ function makeService(): OpenFoodFactsService {
     baseUrl: 'https://world.openfoodfacts.org',
     rateLimitProduct: 100,
     rateLimitSearch: 100,
+    rateLimitTextSearch: 100,
     rateLimitTaxonomy: 100,
   });
 }
@@ -2023,6 +2027,7 @@ describe('OpenFoodFactsService', () => {
         baseUrl: 'https://world.openfoodfacts.org',
         rateLimitProduct: 1,
         rateLimitSearch: 1,
+        rateLimitTextSearch: 1,
         rateLimitTaxonomy: 1,
       });
       const ctx = createMockContext({ errors: offGetProductTool.errors });
@@ -2052,9 +2057,36 @@ describe('OpenFoodFactsService', () => {
         baseUrl: 'https://world.openfoodfacts.org',
         rateLimitProduct,
         rateLimitSearch: 100,
+        rateLimitTextSearch: 100,
         rateLimitTaxonomy: 100,
       });
     }
+
+    /** A service with the two search budgets given and the others out of the way. */
+    function withSearchBudgets(rateLimitSearch: number, rateLimitTextSearch: number) {
+      return new OpenFoodFactsService({
+        baseUrl: 'https://world.openfoodfacts.org',
+        rateLimitProduct: 100,
+        rateLimitSearch,
+        rateLimitTextSearch,
+        rateLimitTaxonomy: 100,
+      });
+    }
+
+    /** Answers a text search with hits and a tag search with rows, the date probe empty. */
+    function answerBothSearches(): void {
+      global.fetch = besideProbe(async (input: unknown) =>
+        mockResponse(String(input) === TEXT_SEARCH_URL ? TEXT_SEARCH_HITS : TAG_SEARCH_HITS),
+      );
+    }
+
+    /** The two backends a search reads, in the order the stubbed fetch received them. */
+    function searchHosts(): string[] {
+      return callsBesideProbe().map(([input]) => new URL(String(input)).host);
+    }
+
+    const TEXT_SEARCH: ProductSearch = { query: 'chicken breast', page_size: 1 };
+    const TAG_SEARCH: ProductSearch = { categories_tag: 'en:ketchup', page_size: 1 };
 
     it('charges one slot per upstream request, retries included', async () => {
       // #25: the check sat outside the retry boundary, so one charged slot funded four requests —
@@ -2154,22 +2186,111 @@ describe('OpenFoodFactsService', () => {
       expect(error.data?.retryAfter).toBeGreaterThan(55);
     });
 
-    it('charges the search budget per attempt', async () => {
-      const limited = new OpenFoodFactsService({
-        baseUrl: 'https://world.openfoodfacts.org',
-        rateLimitProduct: 100,
-        rateLimitSearch: 2,
-        rateLimitTaxonomy: 100,
-      });
+    it('charges the text-search budget per attempt, retries included, and names it on refusal', async () => {
+      // The search budget is out of the way, so only the text budget can stop the retries.
+      const limited = withSearchBudgets(100, 2);
       const ctx = createMockContext({ errors: offSearchProductsTool.errors });
       global.fetch = vi.fn().mockResolvedValue(mockResponse('Service Unavailable', 503));
 
-      const error = await captureError(
+      const error = await settle(() =>
         limited.searchProducts({ query: 'chocolate', page: 1, page_size: 20 }, ctx),
+      );
+
+      // Two attempts, and no date probe: the first attempt left one slot, and the probe never
+      // takes the last one.
+      expect(global.fetch).toHaveBeenCalledTimes(2);
+      expect(error.code).toBe(JsonRpcErrorCode.RateLimited);
+      expect(error.data).toMatchObject({ reason: 'rate_limited', retryable: true, limit: 2 });
+      expect(error.data?.retryAfter).toBeGreaterThan(0);
+      expect(error.message).toBe(
+        `openfoodfacts-mcp-server declined this text search request: its own client-side budget of 2 text search requests/min is spent, so nothing was sent to Open Food Facts. A slot frees in about ${error.data?.retryAfter}s.`,
+      );
+    });
+
+    it('charges the search budget per attempt on a tag-only search, and names it on refusal', async () => {
+      const limited = withSearchBudgets(2, 100);
+      const ctx = createMockContext({ errors: offSearchProductsTool.errors });
+      global.fetch = vi.fn().mockResolvedValue(mockResponse('Service Unavailable', 503));
+
+      const error = await settle(() =>
+        limited.searchProducts({ categories_tag: 'en:pizzas', page: 1, page_size: 20 }, ctx),
       );
 
       expect(global.fetch).toHaveBeenCalledTimes(2);
       expect(error.code).toBe(JsonRpcErrorCode.RateLimited);
+      expect(error.message).toBe(
+        `openfoodfacts-mcp-server declined this search request: its own client-side budget of 2 search requests/min is spent, so nothing was sent to Open Food Facts. A slot frees in about ${error.data?.retryAfter}s.`,
+      );
+    });
+
+    it('sends a tag-only search after a text search spent its own budget of one', async () => {
+      // #104: both used to draw on the search budget, so the text search refused the tag search.
+      const limited = withSearchBudgets(1, 1);
+      answerBothSearches();
+      const ctx = createMockContext({ errors: offSearchProductsTool.errors });
+
+      served(await limited.searchProducts(TEXT_SEARCH, ctx));
+      served(await limited.searchProducts(TAG_SEARCH, ctx));
+
+      expect(searchHosts()).toEqual(['search.openfoodfacts.org', 'world.openfoodfacts.org']);
+    });
+
+    it('sends a text search after a tag-only search spent its own budget of one', async () => {
+      const limited = withSearchBudgets(1, 1);
+      answerBothSearches();
+      const ctx = createMockContext({ errors: offSearchProductsTool.errors });
+
+      served(await limited.searchProducts(TAG_SEARCH, ctx));
+      served(await limited.searchProducts(TEXT_SEARCH, ctx));
+
+      expect(searchHosts()).toEqual(['world.openfoodfacts.org', 'search.openfoodfacts.org']);
+    });
+
+    it('refuses a second text search in the minute locally, the tag budget untouched', async () => {
+      const limited = withSearchBudgets(1, 1);
+      answerBothSearches();
+      const ctx = createMockContext({ errors: offSearchProductsTool.errors });
+
+      served(await limited.searchProducts(TEXT_SEARCH, ctx));
+      const refused = await captureError(limited.searchProducts(TEXT_SEARCH, ctx));
+
+      expect(refused.code).toBe(JsonRpcErrorCode.RateLimited);
+      expect(refused.data).toMatchObject({ reason: 'rate_limited', retryable: true });
+      expect(refused.data?.retryAfter).toBeGreaterThan(0);
+      expect(refused.message).toContain('declined this text search request');
+      expect(refused.message).toContain('budget of 1 text search requests/min');
+      expect(callsBesideProbe()).toHaveLength(1);
+
+      // The tag budget's one slot is still there, and its own refusal names it.
+      served(await limited.searchProducts(TAG_SEARCH, ctx));
+      const tagRefused = await captureError(limited.searchProducts(TAG_SEARCH, ctx));
+      expect(tagRefused.message).toContain('declined this search request');
+      expect(tagRefused.message).toContain('budget of 1 search requests/min');
+      expect(callsBesideProbe()).toHaveLength(2);
+    });
+
+    it('leaves the product and taxonomy budgets untouched by searches of either kind', async () => {
+      const limited = new OpenFoodFactsService({
+        baseUrl: 'https://world.openfoodfacts.org',
+        rateLimitProduct: 1,
+        rateLimitSearch: 1,
+        rateLimitTextSearch: 1,
+        rateLimitTaxonomy: 1,
+      });
+      const ctx = createMockContext({ errors: offSearchProductsTool.errors });
+      global.fetch = besideProbe(async (input: unknown) => {
+        const url = new URL(String(input));
+        if (url.pathname === '/autocomplete') return mockResponse(AUTOCOMPLETE_HITS);
+        if (url.pathname.startsWith('/api/v2/product/')) return mockResponse(PRODUCT_FOUND);
+        return mockResponse(String(input) === TEXT_SEARCH_URL ? TEXT_SEARCH_HITS : TAG_SEARCH_HITS);
+      });
+
+      served(await limited.searchProducts(TEXT_SEARCH, ctx));
+      served(await limited.searchProducts(TAG_SEARCH, ctx));
+
+      expect(await limited.getProduct('3017620422003', ctx)).not.toBeNull();
+      await limited.suggestTaxonomy('category', 'hummus', ctx);
+      expect(callsBesideProbe()).toHaveLength(4);
     });
 
     it('charges the taxonomy budget per attempt', async () => {
@@ -2177,6 +2298,7 @@ describe('OpenFoodFactsService', () => {
         baseUrl: 'https://world.openfoodfacts.org',
         rateLimitProduct: 100,
         rateLimitSearch: 100,
+        rateLimitTextSearch: 100,
         rateLimitTaxonomy: 2,
       });
       const ctx = createMockContext();
@@ -2196,6 +2318,7 @@ describe('OpenFoodFactsService', () => {
           baseUrl: 'https://world.openfoodfacts.org',
           rateLimitProduct: 4,
           rateLimitSearch: 100,
+          rateLimitTextSearch: 100,
           rateLimitTaxonomy: 100,
         })),
       }));
@@ -2247,7 +2370,7 @@ describe('OpenFoodFactsService', () => {
       expect(callsBesideProbe()).toHaveLength(1);
       // No backoff sequence — the first retry alone would cost about a second.
       expect(elapsedMs).toBeLessThan(500);
-      expect(error.code).toBe(JsonRpcErrorCode.InvalidParams);
+      expect(error.code).toBe(JsonRpcErrorCode.InternalError);
       expect(error.data?.reason).toBe('upstream_rejected');
       expect(error.data?.retryable).toBe(false);
       expect(error.message).toContain('Maximum number of returned results is 10 000');
@@ -2269,7 +2392,7 @@ describe('OpenFoodFactsService', () => {
       );
 
       expect(callsBesideProbe()).toHaveLength(1);
-      expect(error.code).toBe(JsonRpcErrorCode.InvalidParams);
+      expect(error.code).toBe(JsonRpcErrorCode.InternalError);
       expect(error.data).toMatchObject({
         reason: 'upstream_rejected',
         status: 400,
@@ -2324,13 +2447,42 @@ describe('OpenFoodFactsService', () => {
     });
 
     it('drops markup from a plain-text body, leaving its text', () => {
-      // A tag spans no other `<`, so a stray one before it is dropped as a bare bracket.
-      expect(plainTextDetail('<p>Bad <b>gateway</b></p> <<retry> 5 < 6')).toBe('Bad gateway 5 6');
+      expect(plainTextDetail('<p>Bad <b>gateway</b></p>')).toBe('Bad gateway');
       expect(plainTextDetail('<br/><hr>')).toBeUndefined();
+      expect(plainTextDetail('<!-- note --><?xml?>ok')).toBe('ok');
+      // A tag spans no other `<`, so a stray one before it is text.
+      expect(plainTextDetail('<p>Bad <b>gateway</b></p> <<retry> 5 < 6')).toBe(
+        'Bad gateway < 5 < 6',
+      );
+    });
+
+    it('keeps the angle brackets of an explanation that is not markup (#102)', () => {
+      expect(plainTextDetail('page_size * page must be <= 10000')).toBe(
+        'page_size * page must be <= 10000',
+      );
+      expect(plainTextDetail('3 < 4 and 5 > 4')).toBe('3 < 4 and 5 > 4');
+      expect(plainTextDetail('a <= b, c >= d, e <> f, -> g, <1>, < h >')).toBe(
+        'a <= b, c >= d, e <> f, -> g, <1>, < h >',
+      );
+      expect(plainTextDetail('<')).toBe('<');
+    });
+
+    it('carries an explanation’s angle brackets into the failure a 400 raises (#102)', async () => {
+      const ctx = createMockContext({ errors: offGetProductTool.errors });
+      global.fetch = vi
+        .fn()
+        .mockResolvedValue(mockResponse({ detail: 'page_size * page must be <= 10000' }, 400));
+
+      const error = await captureError(svc.getProduct('3017620422003', ctx));
+
+      expect(error.message).toBe(
+        'Open Food Facts refused the request (HTTP 400): page_size * page must be <= 10000',
+      );
     });
 
     it.each([
       ['openers with no closer', (n: number) => '<'.repeat(n)],
+      ['tag openers with no closer', (n: number) => '<a'.repeat(n / 2)],
       ['nested openers', (n: number) => '<a'.repeat(n / 4) + '>'.repeat(n / 2)],
       ['one opener before a long word', (n: number) => `<${'a'.repeat(n)}`],
       ['one opener before a long digit run', (n: number) => `<${'1'.repeat(n)}`],
@@ -2386,7 +2538,7 @@ describe('OpenFoodFactsService', () => {
       const error = await settle(() => svc.getProduct('3017620422003', ctx));
 
       expect(global.fetch).toHaveBeenCalledOnce();
-      expect(error.code).toBe(JsonRpcErrorCode.InvalidParams);
+      expect(error.code).toBe(JsonRpcErrorCode.InternalError);
       expect(error.data?.reason).toBe('upstream_rejected');
       expect(error.data?.retryable).toBe(false);
       expect(error.data?.status).toBe(501);
@@ -2396,9 +2548,79 @@ describe('OpenFoodFactsService', () => {
       // The tool's declared hint for the reason reaches the wire, filled by the framework.
       initOpenFoodFactsService();
       const wire = await runToolContract(offGetProductTool, { barcode: '3017620422003' });
-      expect((wire.structuredContent as { error: McpErrorish }).error.data?.recovery?.hint).toBe(
+      const wireError = (wire.structuredContent as { error: McpErrorish }).error;
+      expect(wireError.code).toBe(JsonRpcErrorCode.InternalError);
+      expect(wireError.data?.retryable).toBe(false);
+      expect(wireError.data?.recovery?.hint).toBe(
         offGetProductTool.errors?.find((e) => e.reason === 'upstream_rejected')?.recovery,
       );
+    });
+
+    /**
+     * Every upstream read the service makes, driven through its real retry boundary: the product
+     * read, the field-subset read, the stored as-sold read, both search backends, and the taxonomy
+     * lookup. `requests` counts what reached Open Food Facts, the text index date probe left out.
+     */
+    const UPSTREAM_PATHS: [string, (svc: OpenFoodFactsService) => Promise<unknown>][] = [
+      ['product read', (s) => s.getProduct('3017620422003', createMockContext())],
+      [
+        'field-subset read',
+        (s) => s.getProductFields('3017620422003', 'product_name', createMockContext()),
+      ],
+      [
+        'stored as-sold read',
+        async (s) => {
+          const read = await s.readStoredAsSold('3017620422003', createMockContext(), LIVE_READ);
+          if (read.status !== 'unread') throw new Error(`The read settled as ${read.status}`);
+          throw read.error;
+        },
+      ],
+      [
+        'tag search',
+        (s) => s.searchProducts({ categories_tag: 'en:pizzas', page: 1 }, createMockContext()),
+      ],
+      ['text search', (s) => s.searchProducts({ query: 'pizza', page: 1 }, createMockContext())],
+      ['taxonomy lookup', (s) => s.suggestTaxonomy('category', 'pizza', createMockContext())],
+    ];
+
+    describe.each(UPSTREAM_PATHS)('a refusal on the %s (#102)', (_path, run) => {
+      it.each([
+        [400, { detail: 'page_size * page must be <= 10000' }],
+        [501, 'Not Implemented'],
+      ])(
+        'raises a %i as upstream_rejected on InternalError, sent once and never retried',
+        async (status, body) => {
+          global.fetch = besideProbe(async () => mockResponse(body, status));
+
+          const error = await settle(() => run(svc));
+
+          expect(callsBesideProbe()).toHaveLength(1);
+          expect(error.code).toBe(JsonRpcErrorCode.InternalError);
+          expect(error.data).toMatchObject({
+            reason: 'upstream_rejected',
+            retryable: false,
+            status,
+          });
+          expect(error.message).toContain(`refused the request (HTTP ${status})`);
+        },
+      );
+
+      it.each([
+        [408, 'upstream_timeout', JsonRpcErrorCode.Timeout],
+        [425, 'upstream_timeout', JsonRpcErrorCode.Timeout],
+        [429, 'rate_limited', JsonRpcErrorCode.RateLimited],
+        [500, 'upstream_error', JsonRpcErrorCode.ServiceUnavailable],
+        [503, 'upstream_error', JsonRpcErrorCode.ServiceUnavailable],
+        [504, 'upstream_timeout', JsonRpcErrorCode.Timeout],
+      ])('keeps a %i a retryable %s, retried for the full budget', async (status, reason, code) => {
+        global.fetch = besideProbe(async () => mockResponse('Upstream failure', status));
+
+        const error = await settle(() => run(svc));
+
+        expect(callsBesideProbe()).toHaveLength(4);
+        expect(error.code).toBe(code);
+        expect(error.data).toMatchObject({ reason, retryable: true, status });
+      });
     });
 
     it('rejects a 501 once on the search and taxonomy paths too', async () => {
@@ -2431,7 +2653,7 @@ describe('OpenFoodFactsService', () => {
         );
 
         expect(global.fetch).toHaveBeenCalledOnce();
-        expect(error.code).toBe(JsonRpcErrorCode.InvalidParams);
+        expect(error.code).toBe(JsonRpcErrorCode.InternalError);
         expect(error.data?.reason).toBe('upstream_rejected');
         expect(error.data?.retryable).toBe(false);
         expect(error.data?.status).toBe(status);
@@ -2560,6 +2782,85 @@ describe('OpenFoodFactsService', () => {
       expect(error.data?.retryable).toBe(false);
       expect(error.data?.status).toBe(501);
     });
+  });
+
+  // ── Redirects fetchWithTimeout follows itself: a chain it cannot finish is a refusal, sent once ──
+  //
+  // fetchWithTimeout follows each hop itself, so these run through the real redirect loop, retry
+  // boundary, and classifier against a stubbed global fetch answering with real `Response`s.
+
+  describe('redirect failures', () => {
+    const PRODUCT = '3017620422003';
+
+    it("rejects a redirect loop as upstream_rejected after one chain, carrying the tool's own recovery hint", async () => {
+      const loop = vi.fn(
+        async (input: unknown) =>
+          new Response(null, { status: 302, headers: { location: String(input) } }),
+      );
+      global.fetch = loop as typeof fetch;
+
+      const error = await settle(() =>
+        svc.getProduct(PRODUCT, createMockContext({ errors: offGetProductTool.errors })),
+      );
+
+      // The first request and 127 followed hops: one chain, never retried.
+      expect(loop).toHaveBeenCalledTimes(128);
+      expect(error.code).toBe(JsonRpcErrorCode.InternalError);
+      expect(error.data?.reason).toBe('upstream_rejected');
+      expect(error.data?.retryable).toBe(false);
+      expect(error.data?.recovery).toBeUndefined();
+      expect(error.message).toBe('Open Food Facts refused the request.');
+
+      initOpenFoodFactsService();
+      const wire = await runToolContract(offGetProductTool, { barcode: PRODUCT });
+      const wireError = (wire.structuredContent as { error: McpErrorish }).error;
+      expect(wireError.code).toBe(JsonRpcErrorCode.InternalError);
+      expect(wireError.data?.recovery?.hint).toBe(
+        offGetProductTool.errors?.find((e) => e.reason === 'upstream_rejected')?.recovery,
+      );
+    });
+
+    it('rejects a redirect to a target that is not http(s) as upstream_rejected after one request', async () => {
+      global.fetch = vi.fn(
+        async () =>
+          new Response(null, {
+            status: 302,
+            headers: { location: 'ftp://static.openfoodfacts.org/x' },
+          }),
+      ) as typeof fetch;
+
+      const error = await settle(() =>
+        svc.getProduct(PRODUCT, createMockContext({ errors: offGetProductTool.errors })),
+      );
+
+      expect(global.fetch).toHaveBeenCalledOnce();
+      expect(error.code).toBe(JsonRpcErrorCode.InternalError);
+      expect(error.data?.reason).toBe('upstream_rejected');
+      expect(error.data?.retryable).toBe(false);
+      expect(error.data?.recovery).toBeUndefined();
+    });
+
+    it.each<[string, number, Record<string, string>]>([
+      ['a 300', 300, { location: 'https://world.openfoodfacts.org/elsewhere' }],
+      ['a 304', 304, {}],
+      ['a 302 without Location', 302, {}],
+    ])(
+      'rejects %s, which is not followed, as upstream_rejected after one request',
+      async (_label, status, headers) => {
+        global.fetch = vi.fn(async () => new Response(null, { status, headers })) as typeof fetch;
+
+        const error = await settle(() =>
+          svc.getProduct(PRODUCT, createMockContext({ errors: offGetProductTool.errors })),
+        );
+
+        expect(global.fetch).toHaveBeenCalledOnce();
+        expect(error.code).toBe(JsonRpcErrorCode.InternalError);
+        expect(error.data?.reason).toBe('upstream_rejected');
+        expect(error.data?.retryable).toBe(false);
+        expect(error.data?.status).toBe(status);
+        expect(error.message).toBe(`Open Food Facts refused the request (HTTP ${status}).`);
+      },
+    );
   });
 
   // ── #54: a 2xx body missing its result fields is a failure, not an answer ──
@@ -2872,7 +3173,7 @@ describe('OpenFoodFactsService', () => {
         const entry = offSearchProductsTool.errors?.find(
           ({ reason }) => reason === 'unrecognized_exclusion',
         );
-        expect(entry?.when).toContain('could not be reached or gave no usable answer');
+        expect(entry?.when).toContain('vocabulary unreachable or unusable');
       });
     });
 
@@ -3673,6 +3974,107 @@ describe('OpenFoodFactsService', () => {
     });
   });
 
+  // ── #106: the ingredients-completed filter on the tag and text paths ──────
+
+  describe('the ingredients-completed filter on the tag and text paths (#106)', () => {
+    /** The issue's free-from search: hummus, with sesame excluded. */
+    const HUMMUS: ProductSearch = {
+      categories_tag: 'en:hummus',
+      exclude_allergens: ['en:sesame-seeds'],
+      page: 1,
+      page_size: 20,
+    };
+    const FAT_BELOW_10: ProductSearch['nutrient_filters'] = [
+      { nutrient: 'fat', operator: 'lt', value: 10 },
+    ];
+    const HUMMUS_URL = `https://world.openfoodfacts.org/api/v2/search?${SEARCH_FIELDS_PARAM}&categories_tags=en%3Ahummus&allergens_tags=-en%3Asesame-seeds&page=1&page_size=20`;
+    const HUMMUS_Q = 'categories:"en:hummus" -allergens:"en:sesame-seeds"';
+
+    /** The URL the one request of a tag-only search carried. */
+    async function tagUrl(params: ProductSearch): Promise<string> {
+      global.fetch = vi.fn().mockResolvedValue(mockResponse(TAG_SEARCH_EMPTY));
+      await svc.searchProducts(params, createMockContext());
+      expect(callsBesideProbe()).toHaveLength(1);
+      return sentRequest().url;
+    }
+
+    /** The JSON body the one request of a text search carried, the date probe left out. */
+    async function textBody(params: ProductSearch): Promise<Record<string, unknown> | undefined> {
+      global.fetch = besideProbe(async () => textHits([]));
+      await svc.searchProducts(params, createMockContext());
+      expect(callsBesideProbe()).toHaveLength(1);
+      return sentRequest().body;
+    }
+
+    it('sends the hummus search without the filter as it always has, on both paths', async () => {
+      // Characterization, pinned before the filter existed: the requests it must leave alone.
+      expect(await tagUrl(HUMMUS)).toBe(HUMMUS_URL);
+      expect(await textBody({ ...HUMMUS, query: 'classic' })).toEqual({
+        q: `${HUMMUS_Q} classic`,
+        langs: TEXT_LANGS,
+        fields: TEXT_FIELD_LIST,
+        page: 1,
+        page_size: 20,
+      });
+      expect(await textBody({ ...HUMMUS, nutrient_filters: FAT_BELOW_10 })).toEqual({
+        q: `${HUMMUS_Q} nutriments.fat_100g:{* TO 10}`,
+        langs: TEXT_LANGS,
+        fields: [...TEXT_FIELD_LIST, 'nutriments'],
+        page: 1,
+        page_size: 20,
+      });
+    });
+
+    it('sends exactly the same requests with ingredients_entered false', async () => {
+      const off = { ...HUMMUS, ingredients_entered: false };
+
+      expect(await tagUrl(off)).toBe(await tagUrl(HUMMUS));
+      expect(await textBody({ ...off, query: 'classic' })).toEqual(
+        await textBody({ ...HUMMUS, query: 'classic' }),
+      );
+      expect(await textBody({ ...off, nutrient_filters: FAT_BELOW_10 })).toEqual(
+        await textBody({ ...HUMMUS, nutrient_filters: FAT_BELOW_10 }),
+      );
+      expect(buildTextSearchQuery({ ingredients_entered: false })).toBe('');
+    });
+
+    it('adds states_tags to the live URL of the hummus search', async () => {
+      expect(await tagUrl({ ...HUMMUS, ingredients_entered: true })).toBe(
+        `https://world.openfoodfacts.org/api/v2/search?${SEARCH_FIELDS_PARAM}&categories_tags=en%3Ahummus&allergens_tags=-en%3Asesame-seeds&states_tags=en%3Aingredients-completed&page=1&page_size=20`,
+      );
+    });
+
+    it('adds a states clause among the tag clauses of its text query, with a query or nutrients', async () => {
+      const STATES = 'states:"en:ingredients-completed"';
+
+      expect(await textBody({ ...HUMMUS, query: 'classic', ingredients_entered: true })).toEqual({
+        q: `categories:"en:hummus" ${STATES} -allergens:"en:sesame-seeds" classic`,
+        langs: TEXT_LANGS,
+        fields: TEXT_FIELD_LIST,
+        page: 1,
+        page_size: 20,
+      });
+      expect(
+        await textBody({ ...HUMMUS, nutrient_filters: FAT_BELOW_10, ingredients_entered: true }),
+      ).toEqual({
+        q: `categories:"en:hummus" ${STATES} -allergens:"en:sesame-seeds" nutriments.fat_100g:{* TO 10}`,
+        langs: TEXT_LANGS,
+        fields: [...TEXT_FIELD_LIST, 'nutriments'],
+        page: 1,
+        page_size: 20,
+      });
+    });
+
+    it('sends the filter alone as a tag-only search, never a text search', async () => {
+      expect(await tagUrl({ ingredients_entered: true, page: 1, page_size: 20 })).toBe(
+        `https://world.openfoodfacts.org/api/v2/search?${SEARCH_FIELDS_PARAM}&states_tags=en%3Aingredients-completed&page=1&page_size=20`,
+      );
+      expect(buildTextSearchQuery({ ingredients_entered: true })).toBe(
+        'states:"en:ingredients-completed"',
+      );
+    });
+  });
+
   // ── #35: a search row without a barcode is dropped, not carried as "" ─────
 
   describe('rows without a barcode (#35)', () => {
@@ -3877,11 +4279,11 @@ describe('OpenFoodFactsService', () => {
 
     it('sends a brand under its keys, and quotes the canonical value for a country synonym, a singular, and a case variant', async () => {
       routeFetch({
-        country: [
+        countries: [
           { id: 'en:united-states', text: 'US' },
           { id: 'en:soviet-union', text: 'USSR' },
         ],
-        allergen: [{ id: 'en:peanuts', text: 'peanut' }],
+        allergens: [{ id: 'en:peanuts', text: 'peanut' }],
       });
 
       await offSearchProductsTool.handler(
@@ -3906,7 +4308,7 @@ describe('OpenFoodFactsService', () => {
       // The brand is keyed locally and the label resolves from the offline sample; only the two
       // values the sample cannot confirm cost a live lookup.
       expect(requestLog().sort()).toEqual(
-        ['/search', 'autocomplete:allergen:peanut', 'autocomplete:country:US'].sort(),
+        ['/search', 'autocomplete:allergens:peanut', 'autocomplete:countries:US'].sort(),
       );
     });
 
@@ -3984,6 +4386,33 @@ describe('OpenFoodFactsService', () => {
   describe('exclusion, trace, verdict, and multi-label filters (#41)', () => {
     /** The tag-path URL prefix every search carries: endpoint plus the summary field list. */
     const TAG_SEARCH_PREFIX = `https://world.openfoodfacts.org/api/v2/search?${SEARCH_FIELDS_PARAM}`;
+
+    /**
+     * The term the taxonomy service's known-present check asks each vocabulary for after an empty
+     * answer, keyed by taxonomy name (#105).
+     */
+    const KNOWN_TERMS: Record<string, string> = {
+      categories: 'skyr',
+      labels: 'demeter',
+      allergens: 'kiwi',
+      additives: 'e171',
+      countries: 'kenya',
+      ingredients: 'inulin',
+    };
+
+    /**
+     * An autocomplete answer from a vocabulary that answers: `options` for a term's own lookup,
+     * and for the known-present check that follows an empty one, the known tag.
+     */
+    function answering(url: URL, options: { id: string; text: string }[] = []): Response {
+      const taxonomy = url.searchParams.get('taxonomy_names') ?? '';
+      const checked = options.length === 0 && KNOWN_TERMS[taxonomy] === url.searchParams.get('q');
+      return mockResponse({
+        took: 1,
+        timed_out: false,
+        options: checked ? [{ id: 'en:known', text: 'Known' }] : options,
+      });
+    }
 
     /** Run a tag-only search with the given parameters and return the URL it fetched. */
     async function tagUrlFor(params: Record<string, unknown>): Promise<string> {
@@ -4090,8 +4519,7 @@ describe('OpenFoodFactsService', () => {
           if (url.pathname === '/autocomplete') {
             if (lookupStatus !== undefined)
               return mockResponse({ detail: 'refused' }, lookupStatus);
-            const taxonomy = url.searchParams.get('taxonomy_names') ?? '';
-            return mockResponse({ took: 1, timed_out: false, options: options[taxonomy] ?? [] });
+            return answering(url, options[url.searchParams.get('taxonomy_names') ?? '']);
           }
           if (url.pathname === '/search') return textHits([{ code: '3017620422003' }], 1);
           return mockResponse({
@@ -4137,7 +4565,11 @@ describe('OpenFoodFactsService', () => {
         expect(error.data?.retryable).toBe(false);
         expect(error.data?.recovery?.hint).toContain('off_browse_taxonomy');
         expect(error.message).toContain('en:nutz');
-        expect(requestLog()).toEqual(['autocomplete:allergen:nutz']);
+        // The empty answer, then the known-present check that settles it as a miss.
+        expect(requestLog()).toEqual([
+          'autocomplete:allergens:nutz',
+          'autocomplete:allergens:kiwi',
+        ]);
       });
 
       it('refuses it on the text path too', async () => {
@@ -4146,7 +4578,10 @@ describe('OpenFoodFactsService', () => {
         const error = await rejectionOf({ query: 'chocolate', exclude_traces: ['Nutz'] });
 
         expect(error.data?.reason).toBe('unrecognized_exclusion');
-        expect(requestLog()).toEqual(['autocomplete:allergen:Nutz']);
+        expect(requestLog()).toEqual([
+          'autocomplete:allergens:Nutz',
+          'autocomplete:allergens:kiwi',
+        ]);
       });
 
       it('refuses an exclusion the vocabulary could not be reached to check, as retryable', async () => {
@@ -4157,7 +4592,7 @@ describe('OpenFoodFactsService', () => {
         expect(error.data?.reason).toBe('unrecognized_exclusion');
         expect(error.data?.retryable).toBe(true);
         expect(error.message).toMatch(/could not be checked/i);
-        expect(requestLog()).toEqual(['autocomplete:allergen:Lupine']);
+        expect(requestLog()).toEqual(['autocomplete:allergens:Lupine']);
       });
 
       it('sends an offline-confirmed exclusion canonical, with no lookup, on both paths', async () => {
@@ -4182,7 +4617,7 @@ describe('OpenFoodFactsService', () => {
       });
 
       it('resolves trace values against the allergen vocabulary', async () => {
-        routeFetch({ allergen: [{ id: 'en:peanuts', text: 'peanut' }] });
+        routeFetch({ allergens: [{ id: 'en:peanuts', text: 'peanut' }] });
 
         await offSearchProductsTool.handler(
           {
@@ -4195,26 +4630,26 @@ describe('OpenFoodFactsService', () => {
           createMockContext({ errors: offSearchProductsTool.errors }),
         );
 
-        expect(requestLog()).toEqual(['autocomplete:allergen:peanut', '/search']);
+        expect(requestLog()).toEqual(['autocomplete:allergens:peanut', '/search']);
         expect(sentQ(1)).toBe('traces:"en:peanuts" -traces:"en:milk" butter');
       });
 
       it('accepts a singular exclusion whose plural is the tag (live response for "nut")', async () => {
-        routeFetch({ allergen: [{ id: 'en:nuts', text: 'Nuts' }] });
+        routeFetch({ allergens: [{ id: 'en:nuts', text: 'Nuts' }] });
 
         await offSearchProductsTool.handler(
           { exclude_allergens: ['en:nut'], page: 1, page_size: 20 },
           createMockContext({ errors: offSearchProductsTool.errors }),
         );
 
-        expect(requestLog()).toEqual(['autocomplete:allergen:nut', '/api/v2/search']);
+        expect(requestLog()).toEqual(['autocomplete:allergens:nut', '/api/v2/search']);
         expect(sentRequest(1).url).toBe(
           `${TAG_SEARCH_PREFIX}&allergens_tags=-en%3Anuts&page=1&page_size=20`,
         );
       });
 
       it('shares one lookup between an inclusion and an exclusion of the same value', async () => {
-        routeFetch({ allergen: [{ id: 'en:peanuts', text: 'peanut' }] });
+        routeFetch({ allergens: [{ id: 'en:peanuts', text: 'peanut' }] });
 
         await offSearchProductsTool.handler(
           {
@@ -4227,7 +4662,7 @@ describe('OpenFoodFactsService', () => {
           createMockContext({ errors: offSearchProductsTool.errors }),
         );
 
-        expect(requestLog()).toEqual(['autocomplete:allergen:peanut', '/search']);
+        expect(requestLog()).toEqual(['autocomplete:allergens:peanut', '/search']);
         expect(sentQ(1)).toBe('traces:"en:peanuts" -allergens:"en:peanuts" butter');
       });
 
@@ -4337,7 +4772,7 @@ describe('OpenFoodFactsService', () => {
       describe('the ingredient filter (#88)', () => {
         it('resolves each value against the ingredient taxonomy and ANDs one text clause per value beside grade groups', async () => {
           routeFetch({
-            ingredient: [
+            ingredients: [
               { id: 'en:inulin', text: 'inulin' },
               { id: 'en:oat', text: 'Oat' },
             ],
@@ -4353,8 +4788,8 @@ describe('OpenFoodFactsService', () => {
           );
 
           expect(requestLog()).toEqual([
-            'autocomplete:ingredient:inulin',
-            'autocomplete:ingredient:oat',
+            'autocomplete:ingredients:inulin',
+            'autocomplete:ingredients:oat',
             '/search',
           ]);
           expect(sentQ(2)).toBe(
@@ -4365,16 +4800,15 @@ describe('OpenFoodFactsService', () => {
         it('sends a value nothing confirms normalized, and names it on the empty result', async () => {
           global.fetch = vi.fn(async (input: unknown) => {
             const url = new URL(String(input));
-            return url.pathname === '/autocomplete'
-              ? mockResponse({ took: 1, timed_out: false, options: [] })
-              : textHits([]);
+            return url.pathname === '/autocomplete' ? answering(url) : textHits([]);
           });
 
           const result = await runToolContract(offSearchProductsTool, {
             ingredients_tag: 'oats',
           });
 
-          expect(sentQ(1)).toBe('ingredients_tags:"en:oats"');
+          // The lookup and its known-present check, then the search.
+          expect(sentQ(2)).toBe('ingredients_tags:"en:oats"');
           expect((result.structuredContent as { notice?: string }).notice).toContain(
             'ingredient="oats" was sent as "en:oats" (no matching Open Food Facts tag was found)',
           );
@@ -5495,6 +5929,7 @@ describe('OpenFoodFactsService', () => {
           baseUrl: 'https://world.openfoodfacts.org',
           rateLimitProduct: 1,
           rateLimitSearch: 100,
+          rateLimitTextSearch: 100,
           rateLimitTaxonomy: 100,
         });
         scriptFetch({ status: 429 });
@@ -6193,7 +6628,7 @@ describe('OpenFoodFactsService', () => {
         {
           answer: { status: 401, body: { detail: 'login required' } },
           reason: 'upstream_rejected',
-          code: JsonRpcErrorCode.InvalidParams,
+          code: JsonRpcErrorCode.InternalError,
           requests: 1,
           settledAtMs: 0,
           message: 'Open Food Facts refused the request (HTTP 401): login required',
@@ -6201,7 +6636,7 @@ describe('OpenFoodFactsService', () => {
         {
           answer: { status: 403, body: { detail: 'forbidden' } },
           reason: 'upstream_rejected',
-          code: JsonRpcErrorCode.InvalidParams,
+          code: JsonRpcErrorCode.InternalError,
           requests: 1,
           settledAtMs: 0,
           message: 'Open Food Facts refused the request (HTTP 403): forbidden',
@@ -6209,7 +6644,7 @@ describe('OpenFoodFactsService', () => {
         {
           answer: { status: 403, body: REFUSAL_PAGE, html: true },
           reason: 'upstream_rejected',
-          code: JsonRpcErrorCode.InvalidParams,
+          code: JsonRpcErrorCode.InternalError,
           requests: 1,
           settledAtMs: 0,
           message:
@@ -6218,7 +6653,7 @@ describe('OpenFoodFactsService', () => {
         {
           answer: { status: 422, body: { detail: 'unknown field' } },
           reason: 'upstream_rejected',
-          code: JsonRpcErrorCode.InvalidParams,
+          code: JsonRpcErrorCode.InternalError,
           requests: 1,
           settledAtMs: 0,
           message: 'Open Food Facts refused the request (HTTP 422): unknown field',
@@ -6226,7 +6661,7 @@ describe('OpenFoodFactsService', () => {
         {
           answer: { status: 501, body: { detail: 'not implemented' } },
           reason: 'upstream_rejected',
-          code: JsonRpcErrorCode.InvalidParams,
+          code: JsonRpcErrorCode.InternalError,
           requests: 1,
           settledAtMs: 0,
           message: 'Open Food Facts refused the request (HTTP 501): not implemented',
@@ -6326,6 +6761,7 @@ describe('OpenFoodFactsService', () => {
           baseUrl: 'https://world.openfoodfacts.org',
           rateLimitProduct: 1,
           rateLimitSearch: 100,
+          rateLimitTextSearch: 100,
           rateLimitTaxonomy: 100,
         });
         const sent = routeFetch({ v2: { [NESQUIK]: [{ status: 200, body: v2Capture(NESQUIK) }] } });
@@ -6862,6 +7298,7 @@ describe('OpenFoodFactsService', () => {
           baseUrl: 'https://world.openfoodfacts.org',
           rateLimitProduct: 1,
           rateLimitSearch: 100,
+          rateLimitTextSearch: 100,
           rateLimitTaxonomy: 100,
         });
         forbidFetch();
@@ -7176,11 +7613,33 @@ describe('OpenFoodFactsService', () => {
         ]);
       });
 
-      it('reads live past a sync write lock its store open meets, logging it, and opens the store on the next read', async () => {
+      it('serves a store at its schema version from the mirror while a sync holds its write lock, logging nothing', async () => {
         await writeMirror([mirrorFixture(OATS).line]);
         // A sync process mid-transaction, as a page upsert or a sort index build holds it.
         const sync = openMirrorStore(storePath());
         const syncHandle = await sync.raw();
+        syncHandle.exec('BEGIN IMMEDIATE');
+        forbidFetch();
+        const ctx = createMockContext();
+
+        try {
+          await expect(svc.getProduct(OATS, ctx)).resolves.toMatchObject({
+            source: 'off_mirror',
+            mirrorAsOf: AS_OF,
+          });
+        } finally {
+          syncHandle.exec('ROLLBACK');
+          await sync.close();
+        }
+        expect(warnings(ctx)).toEqual([]);
+      });
+
+      it('reads live past a sync write lock its store open meets, logging it, and opens the store on the next read', async () => {
+        // A store built before migration 2: its open must migrate it, so it queues behind a writer.
+        await writeMirror([mirrorFixture(OATS).line], { sql: [...PRE_MIGRATION_2_SQL] });
+        // A connection mid-transaction, as a sync's page upsert or sort index build holds it; a bare
+        // handle runs no migration of its own, so the store stays at version 1.
+        const syncHandle = await openSqliteHandle(storePath());
         syncHandle.exec('BEGIN IMMEDIATE');
         const requests = stubLive([mirrorFixture(OATS)]);
         const ctx = createMockContext();
@@ -7189,7 +7648,7 @@ describe('OpenFoodFactsService', () => {
           await expect(svc.getProduct(OATS, ctx)).resolves.toMatchObject({ source: 'off_api' });
         } finally {
           syncHandle.exec('ROLLBACK');
-          await sync.close();
+          syncHandle.close();
         }
 
         expect(requests).toEqual([`/api/v2/product/${OATS}.json`]);
@@ -7213,9 +7672,8 @@ describe('OpenFoodFactsService', () => {
       });
 
       it('reads live, creating no store or directory, once the store disappears after its open gave up on a sync write lock', async () => {
-        await writeMirror([mirrorFixture(OATS).line]);
-        const sync = openMirrorStore(storePath());
-        const syncHandle = await sync.raw();
+        await writeMirror([mirrorFixture(OATS).line], { sql: [...PRE_MIGRATION_2_SQL] });
+        const syncHandle = await openSqliteHandle(storePath());
         syncHandle.exec('BEGIN IMMEDIATE');
         const requests = stubLive([mirrorFixture(OATS)]);
         try {
@@ -7224,7 +7682,7 @@ describe('OpenFoodFactsService', () => {
           });
         } finally {
           syncHandle.exec('ROLLBACK');
-          await sync.close();
+          syncHandle.close();
         }
         // The store's directory goes away before any open succeeded, as an unmount leaves it.
         await rm(dir, { recursive: true, force: true });
@@ -8018,6 +8476,272 @@ describe('OpenFoodFactsService', () => {
         );
 
         expect(outcome).toMatchObject({ count: 2, page: 11, products: [], source: 'off_mirror' });
+      });
+    });
+
+    describe('the ingredients-completed filter (#106)', () => {
+      /** A synthetic schema 1004 export line of a product in `category`. */
+      function line(code: string, popularity: number, category: string, fields: Line = {}): Line {
+        return {
+          code,
+          schema_version: 1004,
+          lc: 'en',
+          product_name: `Product ${code}`,
+          popularity_key: popularity,
+          categories_tags: [category],
+          ...fields,
+        };
+      }
+      const COMPLETED = {
+        states_tags: ['en:ingredients-completed', 'en:nutrition-facts-completed'],
+      };
+      const TO_BE_COMPLETED = { states_tags: ['en:ingredients-to-be-completed'] };
+
+      /**
+       * Hummus with an ingredient list entered, with one to be completed, with sesame declared,
+       * with no states at all, and crackers with a list entered.
+       */
+      const CORPUS: Line[] = [
+        line('50000001', 90, 'en:hummus', COMPLETED),
+        line('50000002', 80, 'en:hummus', TO_BE_COMPLETED),
+        line('50000003', 70, 'en:hummus', { ...COMPLETED, allergens_tags: ['en:sesame-seeds'] }),
+        line('50000004', 60, 'en:hummus'),
+        line('50000005', 50, 'en:hummus', COMPLETED),
+        line('50000006', 100, 'en:crackers', COMPLETED),
+      ];
+
+      /** Records a completed full load built at record version `version`. */
+      const loadAt = (version: number) =>
+        `INSERT INTO mirror_load(id, generation, loaded_at, record_version) VALUES (1, 1, '2026-11-01T06:00:00.000Z', ${version})`;
+
+      /** The issue's free-from search, every value confirmed. */
+      const HUMMUS: ProductSearch = {
+        categories_tag: 'en:hummus',
+        exclude_allergens: ['en:sesame-seeds'],
+        tags_confirmed: true,
+      };
+      const FAT_BELOW_10: ProductSearch['nutrient_filters'] = [
+        { nutrient: 'fat', operator: 'lt', value: 10 },
+      ];
+      /** What the store is asked for the hummus search, before anything a search adds. */
+      const HUMMUS_SEARCH = {
+        include: [{ facet: 'categories', value: 'en:hummus' }],
+        exclude: [{ facet: 'allergens', value: 'en:sesame-seeds' }],
+        page: 1,
+        pageSize: 20,
+      };
+
+      /** The searches `run` asked the store for, in order. */
+      async function storeSearches(run: () => Promise<unknown>) {
+        vi.mocked(searchByTags).mockClear();
+        await run();
+        return vi.mocked(searchByTags).mock.calls.map(([, search]) => search);
+      }
+
+      describe('on a version-5 store', () => {
+        beforeEach(async () => {
+          await writeMirror(CORPUS, { sql: [loadAt(5)] });
+          forbidFetch();
+        });
+
+        it('asks the store the hummus search it always asked without the filter, by tags, query, and nutrients', async () => {
+          // Characterization, pinned before the filter existed.
+          const ctx = createMockContext();
+
+          expect(await storeSearches(() => svc.searchProducts(HUMMUS, ctx))).toEqual([
+            HUMMUS_SEARCH,
+          ]);
+          expect(
+            await storeSearches(() => svc.searchProducts({ ...HUMMUS, query: 'classic' }, ctx)),
+          ).toEqual([{ ...HUMMUS_SEARCH, text: '"classic"' }]);
+          expect(
+            await storeSearches(() =>
+              svc.searchProducts({ ...HUMMUS, nutrient_filters: FAT_BELOW_10 }, ctx),
+            ),
+          ).toEqual([{ ...HUMMUS_SEARCH, nutrients: FAT_BELOW_10 }]);
+        });
+
+        it('asks the store exactly the same searches with ingredients_entered false', async () => {
+          const ctx = createMockContext();
+          const off: ProductSearch = { ...HUMMUS, ingredients_entered: false };
+
+          expect(await storeSearches(() => svc.searchProducts(off, ctx))).toEqual([HUMMUS_SEARCH]);
+          expect(
+            await storeSearches(() => svc.searchProducts({ ...off, query: 'classic' }, ctx)),
+          ).toEqual([{ ...HUMMUS_SEARCH, text: '"classic"' }]);
+          expect(
+            await storeSearches(() =>
+              svc.searchProducts({ ...off, nutrient_filters: FAT_BELOW_10 }, ctx),
+            ),
+          ).toEqual([{ ...HUMMUS_SEARCH, nutrients: FAT_BELOW_10 }]);
+        });
+
+        it('adds the ingredients-completed state to the include list of a tag, query, and nutrient search', async () => {
+          const ctx = createMockContext();
+          const on: ProductSearch = { ...HUMMUS, ingredients_entered: true };
+          const include = [
+            ...HUMMUS_SEARCH.include,
+            { facet: 'states', value: 'en:ingredients-completed' },
+          ];
+
+          expect(await storeSearches(() => svc.searchProducts(on, ctx))).toEqual([
+            { ...HUMMUS_SEARCH, include },
+          ]);
+          expect(
+            await storeSearches(() => svc.searchProducts({ ...on, query: 'classic' }, ctx)),
+          ).toEqual([{ ...HUMMUS_SEARCH, include, text: '"classic"' }]);
+          expect(
+            await storeSearches(() =>
+              svc.searchProducts({ ...on, nutrient_filters: FAT_BELOW_10 }, ctx),
+            ),
+          ).toEqual([{ ...HUMMUS_SEARCH, include, nutrients: FAT_BELOW_10 }]);
+        });
+
+        it('serves only the records Open Food Facts marks ingredients-completed, with the exact total', async () => {
+          const ctx = createMockContext();
+          const codes = (outcome: SearchOutcome) => served(outcome).products.map((row) => row.code);
+
+          const without = served(await svc.searchProducts(HUMMUS, ctx));
+          const withFilter = served(
+            await svc.searchProducts({ ...HUMMUS, ingredients_entered: true }, ctx),
+          );
+          const alone = served(
+            await svc.searchProducts({ ingredients_entered: true, tags_confirmed: true }, ctx),
+          );
+
+          expect(codes(without)).toEqual(['50000001', '50000002', '50000004', '50000005']);
+          expect(withFilter).toMatchObject({
+            count: 2,
+            count_is_exact: true,
+            source: 'off_mirror',
+          });
+          expect(codes(withFilter)).toEqual(['50000001', '50000005']);
+          expect(codes(alone)).toEqual(['50000006', '50000001', '50000003', '50000005']);
+          expect(global.fetch).not.toHaveBeenCalled();
+        });
+
+        it('refuses a page past the window by the window once the store indexes the state', async () => {
+          vi.mocked(searchByTags).mockClear();
+
+          await expect(
+            svc.searchProducts(
+              { ...HUMMUS, ingredients_entered: true, page: 201, page_size: 50 },
+              createMockContext(),
+            ),
+          ).resolves.toEqual({ status: 'page_out_of_range', bound: 'mirror_window' });
+          expect(searchByTags).not.toHaveBeenCalled();
+        });
+      });
+
+      it.each<[string, Parameters<typeof writeMirror>[1], boolean]>([
+        ['no full load recorded', {}, false],
+        ['a load built at record version 4', { sql: [loadAt(4)], recordVersion: 4 }, false],
+        [
+          'a version-4 load whose rows a reload has rewritten part-way at 5',
+          { sql: [loadAt(4)], recordVersion: 5 },
+          false,
+        ],
+        [
+          'a version-5 load on a store not ready to serve',
+          { sql: [loadAt(5)], firstLoadRunning: true },
+          false,
+        ],
+        ['a load built at record version 5', { sql: [loadAt(5)] }, true],
+        [
+          'a version-5 load whose rows a later reload has rewritten part-way',
+          { sql: [loadAt(5)], recordVersion: 4 },
+          true,
+        ],
+      ])('answers mirrorIndexesIngredientsState for %s', async (_label, options, expected) => {
+        await writeMirror(CORPUS, options);
+        forbidFetch();
+
+        await expect(svc.mirrorIndexesIngredientsState(createMockContext())).resolves.toBe(
+          expected,
+        );
+      });
+
+      it('answers mirrorIndexesIngredientsState false with no mirror configured', async () => {
+        forbidFetch();
+
+        await expect(svc.mirrorIndexesIngredientsState(createMockContext())).resolves.toBe(false);
+      });
+
+      describe('on a store whose last full load predates the state', () => {
+        beforeEach(async () => {
+          await writeMirror(CORPUS, { sql: [loadAt(4)], recordVersion: 4 });
+          vi.mocked(searchByTags).mockClear();
+        });
+
+        it('reads the filter live, running no store search, while the same search without it is the store’s', async () => {
+          forbidFetch();
+          const without = served(await svc.searchProducts(HUMMUS, createMockContext()));
+          expect(without.source).toBe('off_mirror');
+          global.fetch = vi.fn().mockResolvedValue(mockResponse(TAG_SEARCH_HITS));
+          vi.mocked(searchByTags).mockClear();
+          const ctx = createMockContext();
+
+          const outcome = served(
+            await svc.searchProducts({ ...HUMMUS, ingredients_entered: true, page: 3 }, ctx),
+          );
+
+          expect(outcome.source).toBe('off_api');
+          expect(searchByTags).not.toHaveBeenCalled();
+          expect(global.fetch).toHaveBeenCalledOnce();
+          const url = new URL(sentRequest().url);
+          expect(url.pathname).toBe('/api/v2/search');
+          expect(url.searchParams.get('states_tags')).toBe('en:ingredients-completed');
+          expect(warnings(ctx)).toEqual([]);
+        });
+
+        it('refuses page 11, and a page past the window, by the live bound', async () => {
+          forbidFetch();
+          const ctx = createMockContext();
+
+          for (const paging of [{ page: 11 }, { page: 201, page_size: 50 }]) {
+            await expect(
+              svc.searchProducts({ ...HUMMUS, ingredients_entered: true, ...paging }, ctx),
+            ).resolves.toEqual({ status: 'page_out_of_range', bound: 'live_max_page' });
+          }
+          expect(searchByTags).not.toHaveBeenCalled();
+          expect(global.fetch).not.toHaveBeenCalled();
+        });
+
+        it('reads a query search carrying the filter from the text index, as without it', async () => {
+          global.fetch = besideProbe(async () => textHits([]));
+
+          const outcome = served(
+            await svc.searchProducts(
+              { ...HUMMUS, query: 'classic', ingredients_entered: true },
+              createMockContext(),
+            ),
+          );
+
+          expect(outcome.source).toBe('off_api');
+          expect(sentQ()).toBe(
+            'categories:"en:hummus" states:"en:ingredients-completed" -allergens:"en:sesame-seeds" classic',
+          );
+          expect(searchByTags).not.toHaveBeenCalled();
+        });
+      });
+
+      it('logs a store error on a tag-only search carrying the filter as a tag search, and reads live', async () => {
+        await writeGarbageStore();
+        global.fetch = vi.fn().mockResolvedValue(mockResponse(TAG_SEARCH_HITS));
+        const ctx = createMockContext();
+
+        const outcome = served(
+          await svc.searchProducts({ ingredients_entered: true, tags_confirmed: true }, ctx),
+        );
+
+        expect(outcome.source).toBe('off_api');
+        expect(warnings(ctx)).toEqual([
+          {
+            level: 'warning',
+            msg: FAILED_READ,
+            data: expect.objectContaining({ operation: 'tag search' }),
+          },
+        ]);
       });
     });
 
@@ -9108,12 +9832,16 @@ describe('text index date (#95)', () => {
     });
   }
 
-  /** A service with its own probe state and a search budget of `rateLimitSearch` a minute. */
-  function service(rateLimitSearch = 100): OpenFoodFactsService {
+  /**
+   * A service with its own probe state, a text-search budget of `rateLimitTextSearch` a minute, and
+   * a tag-search budget of `rateLimitSearch`.
+   */
+  function service(rateLimitTextSearch = 100, rateLimitSearch = 100): OpenFoodFactsService {
     return new OpenFoodFactsService({
       baseUrl: 'https://world.openfoodfacts.org',
       rateLimitProduct: 100,
       rateLimitSearch,
+      rateLimitTextSearch,
       rateLimitTaxonomy: 100,
     });
   }
@@ -9321,57 +10049,83 @@ describe('text index date (#95)', () => {
     expect(reread.textIndexAsOf).toBe('2024-12-19T04:27:01.000Z');
   });
 
-  it('probes only while two search slots are free beside the search, never taking the last one', async () => {
+  it('probes only while two text-search slots are free beside the search, never taking the last one', async () => {
     route(async () => mockResponse(PROBE_ANSWER));
-    const svc = service(3);
     const ctx = createMockContext();
+    const crowdedSvc = service(2);
 
-    // A tag search takes one of three slots; the text search takes a second, leaving one free.
-    await svc.searchProducts({ categories_tag: 'en:spreads', page: 1, page_size: 2 }, ctx);
-    const crowded = served(await svc.searchProducts(TEXT, ctx));
+    // The text search takes one of two slots, leaving one free: too few for the probe.
+    const crowded = served(await crowdedSvc.searchProducts(TEXT, ctx));
     expect(crowded).not.toHaveProperty('textIndexAsOf');
     expect(probes).toHaveLength(0);
     // That last slot is still there for the next caller.
-    served(await svc.searchProducts(TEXT, ctx));
+    served(await crowdedSvc.searchProducts(TEXT, ctx));
+    expect(probes).toHaveLength(0);
 
-    // Once the window has passed, a text search leaves two free, so it sends the probe.
-    await vi.advanceTimersByTimeAsync(60_001);
-    const roomy = served(await svc.searchProducts(TEXT, ctx));
+    // A budget of three leaves two free beside the search, so it sends the probe.
+    const roomySvc = service(3);
+    const roomy = served(await roomySvc.searchProducts(TEXT, ctx));
     expect(probes).toHaveLength(1);
     expect(roomy.textIndexAsOf).toBe(INDEX_AS_OF);
     // The probe left the last slot too.
+    served(await roomySvc.searchProducts(TEXT, ctx));
+  });
+
+  it('draws the probe on the text-search budget, so a tag-only search never crowds it (#104)', async () => {
+    route(async () => mockResponse(PROBE_ANSWER));
+    const svc = service(3, 1);
+    const ctx = createMockContext();
+    const tagOnly: ProductSearch = { categories_tag: 'en:spreads', page: 1, page_size: 2 };
+
+    // The tag search spends the only tag-search slot and none of the three text-search slots.
+    served(await svc.searchProducts(tagOnly, ctx));
+    const dated = served(await svc.searchProducts(TEXT, ctx));
+    expect(probes).toHaveLength(1);
+    expect(dated.textIndexAsOf).toBe(INDEX_AS_OF);
+
+    // The search and its probe took two text-search slots, so one more text search is sent and
+    // the next is refused, while the tag budget stays spent.
     served(await svc.searchProducts(TEXT, ctx));
+    const refused = await captureError(svc.searchProducts(TEXT, ctx));
+    expect(refused.message).toContain('budget of 3 text search requests/min');
+    const tagRefused = await captureError(svc.searchProducts(tagOnly, ctx));
+    expect(tagRefused.message).toContain('budget of 1 search requests/min');
   });
 
   it('asks for the date on a search’s first attempt only, so a retry never starts a probe', async () => {
     let searches = 0;
     route(
-      async () => mockResponse(PROBE_ANSWER),
+      async () => mockResponse({ detail: 'Service unavailable' }, 503),
       async () => {
         searches += 1;
-        return searches === 1
+        return searches === 5
           ? mockResponse({ detail: 'Service unavailable' }, 503)
           : mockResponse(TEXT_SEARCH_HITS);
       },
     );
     const svc = service(5);
     const ctx = createMockContext();
-    const tagOnly: ProductSearch = { categories_tag: 'en:spreads', page: 1, page_size: 2 };
 
-    // Two slots taken at 0 s and one at 59 s: the text search's first attempt leaves one free.
-    await svc.searchProducts(tagOnly, ctx);
-    await svc.searchProducts(tagOnly, ctx);
+    // A first search whose probe fails, so no probe is sent for 15 minutes.
+    await svc.searchProducts(TEXT, ctx);
+    expect(probes).toHaveLength(1);
+
+    // Three searches in the backoff's last minute, two at its start and one a second before its
+    // end: the next search's first attempt, as the backoff ends, leaves one slot free.
+    await vi.advanceTimersByTimeAsync(FIFTEEN_MINUTES_MS - 60_000);
+    await svc.searchProducts(TEXT, ctx);
+    await svc.searchProducts(TEXT, ctx);
     await vi.advanceTimersByTimeAsync(59_000);
-    await svc.searchProducts(tagOnly, ctx);
-    await vi.advanceTimersByTimeAsync(500);
+    await svc.searchProducts(TEXT, ctx);
+    await vi.advanceTimersByTimeAsync(1_000);
     const call = track(svc.searchProducts(TEXT, ctx));
-    // Its retry lands past the minute, with the first two slots gone and two free beside it.
+    // Its retry lands past the first two slots' minute, with two free beside it.
     await vi.advanceTimersByTimeAsync(10_000);
 
-    expect(searches).toBe(2);
+    expect(searches).toBe(6);
     expect(call.value).toMatchObject({ status: 'served', count: 943 });
     expect(call.value).not.toHaveProperty('textIndexAsOf');
-    expect(probes).toHaveLength(0);
+    expect(probes).toHaveLength(1);
   });
 
   it('sends no probe on a tag-only search, which carries no date', async () => {

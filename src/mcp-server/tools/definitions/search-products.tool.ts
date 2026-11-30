@@ -6,6 +6,7 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { COMPARE_BARCODE_CAP } from '@/mcp-server/tools/definitions/compare-products.tool.js';
 import {
   mirrorCopyNote,
   mirrorSnapshotTrailer,
@@ -94,10 +95,7 @@ const TAG_FILTERS = [
  * up to 10, all of which must apply. `item` describes one ID, `list` the array.
  */
 function allOfTagInput(item: string, list: string) {
-  return z.union([
-    z.string().describe(item),
-    z.array(z.string().describe(item)).max(10).describe(list),
-  ]);
+  return z.union([z.string().describe(item), z.array(z.string()).max(10).describe(list)]);
 }
 
 /**
@@ -198,18 +196,72 @@ function gradeValues(value: string | readonly string[] | undefined): string[] {
  * The caveat every response carrying an exclusion gets. Open Food Facts cannot tell a product free
  * of an allergen from one whose allergens were never entered, and an exclusion passes both — on
  * a tag-only chocolate search, most of the products passing a nuts exclusion had no allergen data
- * at all — so the caller is told what an excluded result does not establish.
+ * at all — so the caller is told what an excluded result does not establish, and that
+ * `ingredients_entered` drops the products with no ingredient list. With that filter the products
+ * left all have a list, which still leaves two gaps: the allergen tags computed from it can miss an
+ * allergen the list names under a word Open Food Facts did not tag, and "may contain" traces are
+ * entered apart from it. So the note names those gaps and the ingredient text to read instead.
  */
-function exclusionCoverageNote(exclusions: readonly AppliedExclusion[]): string | undefined {
+function exclusionCoverageNote(
+  exclusions: readonly AppliedExclusion[],
+  ingredientsEntered: boolean,
+): string | undefined {
   const applied = EXCLUSION_FILTERS.filter(({ key }) => exclusions.some((e) => e.key === key));
   if (applied.length === 0) return;
   const kinds = applied.map(({ kind }) => kind);
+  const excluded = kinds.map((kind) => `${kind}s`).join(' and ');
+  if (ingredientsEntered) {
+    const fields = new Intl.ListFormat('en').format([
+      'ingredients_text',
+      ...applied.map(({ field }) => field),
+    ]);
+    return `ingredients_entered kept only products with an ingredient list entered, but that list can still name an allergen under a word Open Food Facts did not tag, and "may contain" trace data is entered apart from it, so a result here is not confirmed free of the excluded ${excluded}. Check each product's ${fields} with off_get_product before relying on it.`;
+  }
   const fields = applied.map(({ field }) => field).join(' and ');
   return (
     `An exclusion also passes every product with no ${kinds.join(' or ')} data entered, which ` +
-    `Open Food Facts cannot tell apart from a product free of the excluded ${kinds.map((kind) => `${kind}s`).join(' and ')}, ` +
-    `so a result here is not confirmed free of them. Check each product's ${fields} with off_get_product before relying on it.`
+    `Open Food Facts cannot tell apart from a product free of the excluded ${excluded}, ` +
+    `so a result here is not confirmed free of them. Check each product's ${fields} with off_get_product before relying on it. ` +
+    'Setting ingredients_entered to true drops the products with no ingredient list entered.'
   );
+}
+
+/**
+ * The filters a ready mirror serves only once a full reload at a later record version has indexed
+ * what they match, and what that reload indexes, in a refusal's words. Until then rows built
+ * earlier lack it, so a search carrying the filter reads as with no mirror.
+ */
+const RELOAD_GATED_FILTERS = {
+  ecoscore_grade: 'Green-Score',
+  ingredients_entered: 'which records have an ingredient list entered',
+} as const;
+
+/**
+ * The refusal of a tag-only page past `TAG_SEARCH_MAX_PAGE` that a ready mirror would serve but
+ * for `unindexed`, the filters whose reload has not completed: the search reads live, where that
+ * page is refused. It names each filter and the reload that lifts the bound.
+ */
+function reloadPageRefusal(
+  page: number,
+  pageSize: number,
+  unindexed: readonly (keyof typeof RELOAD_GATED_FILTERS)[],
+): { message: string; data: Record<string, unknown> } {
+  const indexed = new Intl.ListFormat('en').format(
+    unindexed.map((field) => RELOAD_GATED_FILTERS[field]),
+  );
+  const carrying = new Intl.ListFormat('en', { type: 'disjunction' }).format(unindexed);
+  const without = new Intl.ListFormat('en').format(unindexed);
+  return {
+    message: `A search by tag filters alone is served through page ${TAG_SEARCH_MAX_PAGE} only when it reads the live database, and page ${page} was requested: this server's local copy of the export serves a search carrying ${carrying} only once a full reload has indexed ${indexed}, and that reload has not completed.`,
+    data: {
+      page,
+      page_size: pageSize,
+      max_page: TAG_SEARCH_MAX_PAGE,
+      recovery: {
+        hint: `Request page ${TAG_SEARCH_MAX_PAGE} or lower — at page_size ${pageSize} that reaches the first ${TAG_SEARCH_MAX_PAGE * pageSize} matches — or retry once this server's local copy of the export completes the full reload that indexes ${indexed}. Without ${without}, the copy serves pages past ${TAG_SEARCH_MAX_PAGE} of a search whose every value it confirms.`,
+      },
+    },
+  };
 }
 
 /** The disclosure for matches left off a page, shared by the notice and the text surface. */
@@ -426,25 +478,118 @@ const UNAVAILABLE_EXCLUSION_HINT =
   'Retry shortly — the allergen vocabulary could not be reached or gave no usable answer, so the value went unconfirmed. The canonical IDs of the 14 major allergens, such as "en:nuts" or "en:milk", are confirmed without it.';
 
 /**
- * What still reaches the live database from a search the text index answered, which depends on
- * what the search carries. Nutrient constraints exist only on the text index, so no variant of a
- * search carrying them leaves it; otherwise dropping `query`, and `ingredients_tag`, which this
- * server sends only to the text index, does, keeping any filters the tag path applies. Returned as
- * the two phrasings the freshness note and the empty-result notice use.
+ * Whether a search takes the text route: it carries `query`, `nutrient_filters`, or
+ * `ingredients_tag`, which the tag path cannot serve. The service answers such a search from the
+ * mirror when the store can (`source` "off_mirror"), and from the text index otherwise. The handler
+ * routes a search by it, and routes the re-run `nutrientRoute` prints by it again. That route is
+ * printed only after the text index answered, and dropping `nutrient_filters` changes nothing else
+ * the service routes a text search by (the query, the tag values and their confirmation, the
+ * store), so a re-run that takes the text route is answered by the text index too, and where that
+ * route says the re-run is answered is where this server answers it.
+ */
+function takesTextRoute(search: {
+  query: boolean;
+  nutrientFilters: boolean;
+  ingredients: boolean;
+}): boolean {
+  return search.query || search.nutrientFilters || search.ingredients;
+}
+
+/**
+ * The freshness note's route sentence on a search carrying nutrient constraints, which only the
+ * text index applies. An empty answer to one leaves it out: its notice names the route past the
+ * index (`nutrientRoute`).
+ */
+const NUTRIENT_INDEX_NOTE =
+  'Nutrient constraints are served only by this index, so no form of this search reads the live database.';
+
+/**
+ * Where the re-run `nutrientRoute` prints, the search without its nutrient constraints, is
+ * answered (`takesTextRoute`): still the text index, with `past` the sentence naming what
+ * reaches beyond it (`liveDatabaseRoute`'s note); the tag path, which reads the live database or
+ * the mirror; or nowhere, when the constraints were the search's only filter and the re-run would
+ * be refused as no_filters.
+ */
+type NutrientRerun =
+  | { served: 'text_index'; past: string }
+  | { served: 'tag_path' }
+  | { served: 'no_filters' };
+
+/**
+ * Salt per unit of sodium: the factor Open Food Facts converts by (`convert_sodium_to_salt` in
+ * Product Opener's `Nutrition.pm`). off_compare_products returns salt, never sodium.
+ */
+const SALT_PER_SODIUM = 2.5;
+
+/**
+ * A constraint as a check on the off_compare_products column holding its nutrient, the key
+ * `indexedNutrientKey` gives it, with a sodium bound checked on salt at `SALT_PER_SODIUM` times its
+ * value. The product is rounded to 15 significant digits, which drops binary noise (0.07 × 2.5 is
+ * 0.17500000000000002) and no digit a caller wrote.
+ */
+function compareCheck({ nutrient, operator, value }: NutrientFilter): string {
+  const [column, bound] =
+    nutrient === 'sodium'
+      ? ['salt_100g', Number((value * SALT_PER_SODIUM).toPrecision(15))]
+      : [indexedNutrientKey(nutrient), value];
+  return `${column} ${NUTRIENT_OPERATOR_SYMBOLS[operator]} ${bound}`;
+}
+
+/** Where a search by tag filters alone is read, as the nutrient route names it. */
+const TAG_PATH_READ =
+  "the live database or this server's local copy of the export (source and mirror_as_of say which)";
+
+/**
+ * The cause of an empty text-index answer to a search carrying nutrient constraints, and the route
+ * past it. The cause is coverage more than lag: many index entries carry no value for a nutrient
+ * the record holds, and a constraint never reaches one without it. The route runs the search
+ * without the constraints, wherever `rerun` says that is answered, and checks up to
+ * `COMPARE_BARCODE_CAP` of its barcodes per off_compare_products call against them (`compareCheck`); a
+ * search whose only filter was the constraints first gains tag filters, so its re-run is never one
+ * refused as no_filters. A row with no as-sold figure is unknown, never a pass or a fail, since a
+ * missing value is one not yet entered.
+ */
+function nutrientRoute(filters: readonly NutrientFilter[], rerun: NutrientRerun): string {
+  const nutrients = new Intl.ListFormat('en', { type: 'disjunction' }).format([
+    ...new Set(filters.map(({ nutrient }) => nutrient)),
+  ]);
+  const checks = new Intl.ListFormat('en').format(filters.map(compareCheck));
+  const compare = `pass up to ${COMPARE_BARCODE_CAP} of its barcodes per call to off_compare_products`;
+  let route: string;
+  switch (rerun.served) {
+    case 'tag_path':
+      route = `Re-run this search without nutrient_filters, which reads ${TAG_PATH_READ}, ${compare}, and keep the rows meeting ${checks}.`;
+      break;
+    case 'text_index':
+      route = `Re-run this search without nutrient_filters, ${compare}, and keep the rows meeting ${checks}. That re-run is answered by this index too, so its candidates still come from it. ${rerun.past}`;
+      break;
+    case 'no_filters':
+      route = `First add tag filters that describe the products, such as categories_tag or countries_tag (off_browse_taxonomy resolves them), and search by those alone, which reads ${TAG_PATH_READ}; then ${compare} and keep the rows meeting ${checks}.`;
+      break;
+    default: {
+      const unhandled: never = rerun;
+      throw new Error(`Unhandled re-run: ${JSON.stringify(unhandled)}`);
+    }
+  }
+  const sodium = filters.some(({ nutrient }) => nutrient === 'sodium')
+    ? ` off_compare_products carries no sodium, so a sodium bound is checked on salt_100g at ${SALT_PER_SODIUM} times its value, the factor Open Food Facts converts sodium to salt by; off_get_product reads sodium_100g itself.`
+    : '';
+  return `The usual cause is the index's coverage, not its lag: many text-index entries carry no value for ${nutrients}, even where the record off_get_product reads has one, and a constraint never reaches an entry without its nutrient. ${route}${sodium} A row with no as-sold figure for a constrained nutrient (a prepared figure does not count) is unknown, and neither meets nor fails that bound.`;
+}
+
+/**
+ * What still reaches the live database from a search the text index answered for its `query` or
+ * `ingredients_tag`: dropping `query`, and `ingredients_tag`, which this server sends only to the
+ * text index, does, keeping any filters the tag path applies. Returned as the two phrasings the
+ * freshness note and the empty-result notice use. Nutrient constraints have no such route
+ * (`NUTRIENT_INDEX_NOTE`); `nutrientRoute` is the way past an empty answer to a search carrying
+ * them.
  */
 function liveDatabaseRoute(search: {
-  nutrientFilters: boolean;
   ingredients: boolean;
   query: boolean;
   tagPathFilters: boolean;
 }): { note: string; advice: string } {
-  if (search.nutrientFilters) {
-    return {
-      note: 'Nutrient constraints are served only by this index, so no form of this search reads the live database.',
-      advice:
-        'nutrient_filters are served only by this index, so no form of this search reads the live database',
-    };
-  }
   const drop = search.ingredients ? `ingredients_tag${search.query ? ' and query' : ''}` : 'query';
   const lead = search.ingredients
     ? 'This server answers ingredients_tag only from this index. '
@@ -469,14 +614,40 @@ function liveDatabaseRoute(search: {
  * values stored with each record, while the live search ranks both by its own current scan counts,
  * so those orders can differ page for page; scan counts also move without an edit, so the stored
  * ones are no newer than the record's last edit or the last full reload. The timestamps sort alike.
+ *
+ * A search the mirror answered for its `query` or `nutrient_filters` says what the text index
+ * would have done differently: the query's words matched the names the copy indexes, and the
+ * nutrient bounds the record's stored values, each row's `indexed_nutriments`; and, where the text
+ * index matches `ecoscore_grade` against the world grade each row shows, the copy matches the
+ * France grade, as a search by tag filters alone does.
  */
-function mirrorSnapshotNote(mirrorAsOf: string, sortBy: SearchParams['sort_by']): string {
+function mirrorSnapshotNote(
+  mirrorAsOf: string,
+  search: {
+    sortBy: SearchParams['sort_by'];
+    query: boolean;
+    nutrientFilters: readonly NutrientFilter[];
+    greenScore: boolean;
+  },
+): string {
+  const { sortBy, query, nutrientFilters } = search;
   const scanSort = sortBy ?? 'popularity_key';
   const order =
     scanSort === 'popularity_key' || scanSort === 'unique_scans_n'
       ? ` ${sortBy === undefined ? 'The default order follows' : 'The order follows'} each record's stored ${scanSort}, which can differ page for page from a live search, where Open Food Facts orders it by its current scan counts.`
       : '';
-  return `${mirrorCopyNote('These results come', mirrorAsOf, 'a product contributed or edited since then is missing or shown as it was')} The filters matched the values stored with each record, computed ones included.${order}`;
+  const words = query
+    ? " The query's words matched the product and generic names stored with each record, in its main language and each language the text index analyzes."
+    : '';
+  const nutrients =
+    nutrientFilters.length > 0
+      ? ` The nutrient constraints (${constraintEcho(nutrientFilters)}) were compared as given against each record's stored values, shown on each row as indexed_nutriments; a product storing no value for a constrained nutrient is not matched.`
+      : '';
+  const greenScore =
+    search.greenScore && (query || nutrientFilters.length > 0)
+      ? ' ecoscore_grade matched the Green-Score Open Food Facts files for France, as a search by tag filters alone does, while each row shows the world grade, so a row can show a different letter.'
+      : '';
+  return `${mirrorCopyNote('These results come', mirrorAsOf, 'a product contributed or edited since then is missing or shown as it was')} The filters matched the values stored with each record, computed ones included.${words}${nutrients}${greenScore}${order}`;
 }
 
 /** The unit an indexed nutrient value is in: energy in kcal, everything else in grams. */
@@ -498,7 +669,7 @@ const INDEXED_NUTRIMENTS_SHAPE = Object.fromEntries(
         .number()
         .optional()
         .describe(
-          `${label[0]?.toUpperCase()}${label.slice(1)} in ${indexedUnit(key)} per 100 g, or per 100 ml for liquids, as the text index holds it. Absent when this nutrient was not constrained or the index holds no value for it.`,
+          `${label[0]?.toUpperCase()}${label.slice(1)} in ${indexedUnit(key) === 'g' ? 'grams' : 'kcal'}.`,
         ),
     ];
   }),
@@ -516,7 +687,7 @@ function constraintEcho(filters: readonly NutrientFilter[]): string {
 
 /**
  * Freshness disclosure of a response the text backend answered while the service holds no date
- * for the index: its probe failed, timed out, or was skipped to spare the search budget. No date is
+ * for the index: its probe failed, timed out, or was skipped to spare the text-search budget. No date is
  * ever written here — the index moves whenever Open Food Facts reloads it, so a literal would be a
  * claim nothing re-checks. With a probed date, `textIndexSnapshotNote` names it instead.
  */
@@ -537,7 +708,7 @@ function textIndexSnapshotNote(asOf: string | undefined): string {
 export const offSearchProductsTool = tool('off_search_products', {
   title: 'Search Food Products',
   description:
-    'Search Open Food Facts by full-text query, structured tag filters, or both at once. Returns a summary list with barcodes, product names, brands, quantity (which tells pack sizes of one product apart), Nutri-Score, NOVA group, Green-Score, categories, data completeness, and when each record was last modified and created — enough for triage and selection, not full label data. Use off_get_product on the returned barcodes for complete details. A text query and tag filters combine: every word of the query must match the product name or generic name, and every filter provided must hold (e.g. query "dark chocolate" with labels_tag "en:organic" and countries_tag "en:france" returns organic chocolate sold in France). The query searches names only, so express a category, label, or brand as categories_tag, labels_tag, or brands_tag rather than as query words. Numeric nutrient_filters express thresholds per 100 g, or per 100 ml for liquids, such as sugars below 8 g, each compared as given, and combine the same way; they reach only products whose text-index entry carries the constrained nutrient, and each row then carries the indexed values the thresholds were compared against. ingredients_tag takes canonical ingredient IDs (e.g. "en:inulin") that must all appear among the ingredients Open Food Facts parsed from the label, and combines the same way. nutrition_grade, nova_group, and ecoscore_grade (Green-Score) each take one grade or an array matching any of them. Tag filter values are canonical tag IDs (e.g. "en:organic", "en:no-gluten") — use off_browse_taxonomy to resolve human terms to tag IDs. A case variant, synonym, or singular of a tag is resolved to its canonical ID where Open Food Facts recognizes it; anything else is matched exactly. exclude_allergens and exclude_traces drop products that declare an allergen or a "may contain" trace, but a product with no allergen or trace data entered passes them, so confirm a candidate with off_get_product before relying on it. At least one search parameter is required. The two paths read different indexes: a search carrying query, nutrient_filters, or ingredients_tag is answered by the text index, a snapshot that lags the live database and whose newest record text_index_as_of dates, while a tag-only search reads the live database and is current, or, where this server keeps a local copy of the Open Food Facts export, can be served from that copy, which source and mirror_as_of then report and whose default order and popularity_key or unique_scans_n sort follow the values stored with each record, so they can differ from a live search, which ranks by its current scan counts — so a recently contributed product can be missing from a text search and present in the same search without query. Data is crowd-sourced; result count reflects contributed products, not all products in the market. Data under ODbL 1.0 — cite Open Food Facts in downstream use.',
+    'Search Open Food Facts by full-text query, structured tag filters, or both. Returns a summary list — barcodes, product names, brands, quantity (which tells pack sizes apart), Nutri-Score, NOVA group, Green-Score, categories, data completeness, and when each record was last modified and created — for triage, not full label data; use off_get_product on the barcodes for details. A text query and tag filters combine: every word of the query must match the product name or generic name, and every filter provided must hold (query "dark chocolate" with labels_tag "en:organic" and countries_tag "en:france" returns organic chocolate sold in France). The query searches names only, so express a category, label, or brand as categories_tag, labels_tag, or brands_tag rather than as query words. nutrient_filters set thresholds per 100 g, or per 100 ml for liquids (sugars below 8 g), each row then carrying the values compared, and on the text index a threshold reaches only products whose entry carries that nutrient. ingredients_tag requires canonical ingredient IDs among those parsed from the label. Both combine the same way, and each grade filter takes one grade or an array matching any. Tag filter values are canonical tag IDs (e.g. "en:organic") — resolve human terms with off_browse_taxonomy; a case variant, synonym, or singular Open Food Facts recognizes is resolved, anything else matched exactly. exclude_allergens and exclude_traces pass a product with no allergen or trace data entered, so confirm a candidate with off_get_product before relying on it. At least one search parameter is required. A search carrying query, nutrient_filters, or ingredients_tag is answered by the text index, a snapshot that lags the live database and whose newest record text_index_as_of dates, while a tag-only search reads the live database and is current. Where this server keeps a local copy of the Open Food Facts export, it serves from that copy a tag-only search, and a query or nutrient_filters search whose every tag value it confirms (not one carrying ingredients_tag, nor a query in Chinese, Japanese, or Thai script or of stop words alone); source and mirror_as_of then report it. Result counts reflect contributed products, not every product on the market. Data under ODbL 1.0 — cite Open Food Facts in downstream use.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
   input: z.object({
@@ -545,7 +716,7 @@ export const offSearchProductsTool = tool('off_search_products', {
       .string()
       .optional()
       .describe(
-        `Words to find. Every word must match the product name or generic name, in the product's main language or any of the major languages the text index analyzes, so a product named only in French is found by its French name. Categories, labels, brand, ingredients, and quantity are not searched, so express a category, label, or brand as categories_tag, labels_tag, or brands_tag (off_browse_taxonomy resolves category and label IDs), and put here only words the product name would carry. Punctuation separates words — except an underscore, an apostrophe or period inside a word, and a decimal comma inside a number — so each part of "milk-chocolate" or "salt/pepper" must match, while "l'eau" and "1,5" stay one word. Stop words such as "with", "the", "de", and "mit" are not required, and neither is a word that is a stop word in one of the languages searched (such as Spanish "soy"). At most ${MAX_QUERY_WORDS} words, counted as runs of letters and digits, so each part of a hyphenated or apostrophe-joined word counts. Example: "dark chocolate 70%". Supplying it routes the search to the text index, a snapshot that lags the live Open Food Facts database and whose newest record text_index_as_of dates; drop it, and nutrient_filters and ingredients_tag, which route there too, to run the same tag filters against the live database or, where this server keeps one, its local copy of the export.`,
+        `Words to find. Every word must match the product name or generic name, in the product's main language or any of the major languages the text index analyzes, so a product named only in French is found by its French name. Categories, labels, brand, ingredients, and quantity are not searched, so express a category, label, or brand as categories_tag, labels_tag, or brands_tag (off_browse_taxonomy resolves category and label IDs). Punctuation separates words — except an underscore, an apostrophe or period inside a word, and a decimal comma inside a number — so each part of "milk-chocolate" must match, while "l'eau" and "1,5" stay one word. Stop words ("with", "the", "de") are not required, nor is a word that is a stop word in any language searched (Spanish "soy"). At most ${MAX_QUERY_WORDS} words, counted as runs of letters and digits, so each part of a hyphenated word counts. Example: "dark chocolate 70%". Supplying it routes the search to the text index, a snapshot that lags the live Open Food Facts database and whose newest record text_index_as_of dates, or to this server's local copy of the export where it keeps one and confirms every tag value (source says which); a query in Chinese, Japanese, or Thai script, or of stop words alone, stays on the text index.`,
       ),
     categories_tag: z
       .string()
@@ -580,20 +751,24 @@ export const offSearchProductsTool = tool('off_search_products', {
         'Canonical allergen tag ID the label warns the product may contain as a trace ("may contain nuts"). Example: "en:nuts". Trace tags are allergen tags, so off_browse_taxonomy with facet="allergens" resolves them. Selects products carrying the warning; to leave them out, use exclude_traces.',
       ),
     exclude_allergens: z
-      .array(z.string().describe('One canonical allergen tag ID to exclude, e.g. "en:nuts".'))
+      .array(z.string())
       .max(14)
       .optional()
       .describe(
-        'Allergen tag IDs a product must not declare, all applied. Example: ["en:nuts", "en:peanuts"]. Each value must be an allergen tag Open Food Facts recognizes — resolve it with off_browse_taxonomy facet="allergens" — and one it does not recognize is rejected rather than sent, because it would exclude nothing. A product with no allergen data entered passes an exclusion, so check a candidate with off_get_product before relying on it.',
+        'Allergen tag IDs a product must not declare, all applied. Example: ["en:nuts", "en:peanuts"]. Each must be an allergen tag Open Food Facts recognizes (resolve it with off_browse_taxonomy facet="allergens"); one it does not is rejected rather than sent, since it would exclude nothing. A product with no allergen data entered passes an exclusion, so check a candidate with off_get_product before relying on it.',
       ),
     exclude_traces: z
-      .array(
-        z.string().describe('One canonical allergen tag ID to exclude as a trace, e.g. "en:nuts".'),
-      )
+      .array(z.string())
       .max(14)
       .optional()
       .describe(
-        'Allergen tag IDs a product\'s label must not warn it may contain as traces, all applied. Example: ["en:nuts"]. Values are validated like exclude_allergens. A product with no trace data entered passes, so check a candidate with off_get_product before relying on it.',
+        'Allergen tag IDs a product\'s label must not warn it may contain as traces, all applied. Example: ["en:nuts"]. Validated like exclude_allergens. A product with no trace data entered passes, so check a candidate with off_get_product before relying on it.',
+      ),
+    ingredients_entered: z
+      .boolean()
+      .optional()
+      .describe(
+        'true keeps only products with an ingredient list entered: Open Food Facts marks a record "en:ingredients-completed" once its ingredient text in the main language is non-empty and holds no "?". With exclude_allergens or exclude_traces, it drops the products that pass only because nothing was entered. It narrows without certifying: an entered list can still name an allergen Open Food Facts did not tag, and "may contain" trace data is entered apart from the list, so check a candidate with off_get_product before relying on it. false or omitted applies no filter. Unlike ingredients_tag, it keeps a tag-only search off the text index.',
       ),
     ingredients_analysis_tag: z
       .enum(INGREDIENTS_ANALYSIS_TAGS)
@@ -607,7 +782,7 @@ export const offSearchProductsTool = tool('off_search_products', {
     )
       .optional()
       .describe(
-        `Canonical ingredient tag ID, or an array of up to 10 that must all appear among the ingredients Open Food Facts parsed from the label. Example: "en:inulin", or ["en:inulin", "en:oat"] for products listing both. IDs are singular ("en:oat", not "en:oats"); use off_browse_taxonomy with facet="ingredients" to resolve them, and use ingredients_analysis_tag instead for a vegan, vegetarian, or palm-oil verdict. Each parsed ingredient also carries its taxonomy parents, so "en:vegetable" matches a product listing carrot. Served only by the text index, so supplying one routes the search there even without query — it then reads the lagging text index and is subject to the ${TEXT_SEARCH_RESULT_WINDOW}-result page window.`,
+        `Canonical ingredient tag ID, or an array of up to 10 that must all appear among the ingredients Open Food Facts parsed from the label. Example: "en:inulin", or ["en:inulin", "en:oat"] for products listing both. IDs are singular ("en:oat", not "en:oats"); use off_browse_taxonomy with facet="ingredients" to resolve them, and use ingredients_analysis_tag instead for a vegan, vegetarian, or palm-oil verdict. A parsed ingredient also carries its taxonomy parents, so "en:vegetable" matches carrot. Served only by the text index, so supplying one routes the search there even without query, with its lag and ${TEXT_SEARCH_RESULT_WINDOW}-result page window.`,
       ),
     additives_tag: z
       .string()
@@ -619,37 +794,37 @@ export const offSearchProductsTool = tool('off_search_products', {
       .union([
         z.enum(NUTRITION_GRADES).describe('One Nutri-Score grade.'),
         z
-          .array(z.enum(NUTRITION_GRADES).describe('One Nutri-Score grade.'))
+          .array(z.enum(NUTRITION_GRADES))
           .max(NUTRITION_GRADES.length)
           .describe('Nutri-Score grades, any of which a product may carry.'),
       ])
       .optional()
       .describe(
-        'Filter by Nutri-Score grade, or an array of grades matching any of them. "a" is highest nutritional quality, "e" is lowest. Example: "a", or ["a", "b"] for B or better. A product carries one grade, so an array matches products graded any of its values, unlike labels_tag, whose values must all apply. Products without a score are excluded.',
+        'Nutri-Score grade, or an array of grades a product matches by carrying any one, unlike labels_tag, whose values must all apply. "a" is highest nutritional quality, "e" lowest. Example: "a", or ["a", "b"] for B or better. Products without a score are excluded.',
       ),
     nova_group: z
       .union([
         z.enum(NOVA_GROUPS).describe('One NOVA group.'),
         z
-          .array(z.enum(NOVA_GROUPS).describe('One NOVA group.'))
+          .array(z.enum(NOVA_GROUPS))
           .max(NOVA_GROUPS.length)
           .describe('NOVA groups, any of which a product may be in.'),
       ])
       .optional()
       .describe(
-        'Filter by NOVA food processing class, or an array of classes matching any of them. "1"=unprocessed/minimally processed, "4"=ultra-processed. Example: "1", or ["1", "2"]. A product is in one class, so an array matches products in any of its classes, unlike labels_tag, whose values must all apply. Products without a NOVA score are excluded.',
+        'NOVA food processing class, or an array of classes a product matches by being in any one, unlike labels_tag: "1"=unprocessed or minimally processed, "4"=ultra-processed. Example: "1", or ["1", "2"]. Products without a NOVA group are excluded.',
       ),
     ecoscore_grade: z
       .union([
         z.enum(GREEN_SCORE_GRADES).describe('One Green-Score grade.'),
         z
-          .array(z.enum(GREEN_SCORE_GRADES).describe('One Green-Score grade.'))
+          .array(z.enum(GREEN_SCORE_GRADES))
           .max(GREEN_SCORE_GRADES.length)
           .describe('Green-Score grades, any of which a product may carry.'),
       ])
       .optional()
       .describe(
-        'Filter by Green-Score (environmental impact) grade, or an array of grades matching any of them: "a-plus" is the lowest impact, then "a" through "f". "a" does not include "a-plus", so ask for ["a-plus", "a"] for A or better. A product carries one grade, so an array matches products graded any of its values, unlike labels_tag, whose values must all apply. A search by tag filters alone, without ingredients_tag, matches the grade Open Food Facts files for France, while each row shows the world grade, so a row can show a different letter than the one it matched. Products without a Green-Score are excluded.',
+        'Green-Score (environmental impact) grade, or an array of grades matching any one, unlike labels_tag: "a-plus" is the lowest impact, then "a" through "f". "a" does not include "a-plus", so ask for ["a-plus", "a"] for A or better. A tag-only search, and any search the local copy serves (source "off_mirror"), matches the grade Open Food Facts files for France, while each row shows the world grade, so a row can show a different letter than the one it matched. Products without a Green-Score are excluded.',
       ),
     countries_tag: z
       .string()
@@ -664,7 +839,7 @@ export const offSearchProductsTool = tool('off_search_products', {
             nutrient: z
               .enum(NUTRIENT_FIELDS)
               .describe(
-                'Nutrient to constrain, measured per 100 g, or per 100 ml for liquids. Energy is kilocalories; every other value is grams.',
+                'Nutrient to constrain. Energy is in kilocalories, every other nutrient in grams.',
               ),
             operator: z
               .enum(NUTRIENT_OPERATORS)
@@ -674,24 +849,20 @@ export const offSearchProductsTool = tool('off_search_products', {
             value: z
               .number()
               .min(0)
-              .describe(
-                'Threshold to compare against: kilocalories for energy, grams for every other nutrient, per 100 g, or per 100 ml for liquids.',
-              ),
+              .describe('Threshold, in kilocalories for energy and grams for any other nutrient.'),
           })
-          .describe(
-            'One numeric constraint on a nutrient value per 100 g, or per 100 ml for liquids.',
-          ),
+          .describe('One numeric constraint.'),
       )
       .max(18)
       .optional()
       .describe(
-        `Numeric constraints on nutrient values per 100 g, or per 100 ml for liquids, combined as AND with each other and with every other filter. Each bound is compared as given, decimals included: sugars gt 3.5 excludes 3.5 and keeps 3.6. Pair two entries on the same nutrient to express a range (e.g. sugars gte 2 and sugars lte 8). A constraint reaches only products whose text-index entry carries that nutrient, and many entries carry no nutrient values even when the record off_get_product reads has them, so a product meeting the constraint can be missing from the results, and an empty result does not show that none exists. Served only by the text backend, so supplying one routes the search there even without query — it then reads the lagging text index and is subject to the ${TEXT_SEARCH_RESULT_WINDOW}-result page window. Per-serving and prepared-product values are not searchable.`,
+        `Numeric constraints on nutrient values per 100 g, or per 100 ml for liquids, combined as AND with each other and every other filter. Each bound is compared as given, decimals included: sugars gt 3.5 excludes 3.5 and keeps 3.6. Pair two entries on one nutrient for a range (sugars gte 2 and sugars lte 8). Supplying one routes the search to the text index even without query, or, where this server keeps a local copy of the export and confirms every tag value, to that copy, which compares each bound against the record's stored value (source says which); either serves the first ${TEXT_SEARCH_RESULT_WINDOW} results. On the text index a constraint reaches only products whose index entry carries that nutrient, and many entries carry none even when the record off_get_product reads has them, so a product meeting it can be missing and an empty result does not show that none exists. Per-serving and prepared-product values are not searchable.`,
       ),
     sort_by: z
       .enum(['last_modified_t', 'unique_scans_n', 'created_t', 'popularity_key'])
       .optional()
       .describe(
-        'Sort order, applied on every search. Each value orders newest or highest first: "unique_scans_n" surfaces the most-scanned products, "last_modified_t" and "created_t" the most recently updated and newest records, by the times each row carries as last_modified and created, "popularity_key" the most popular. Omitting it leaves text searches relevance-ranked and tag-only searches in the default order. Where this server serves a tag-only search from its local copy of the export (source "off_mirror"), the default order and "popularity_key" and "unique_scans_n" follow the values stored with each record, so they can differ from a live search, which ranks by its current scan counts; "last_modified_t" and "created_t" sort alike.',
+        'Sort order, applied on every search, newest or highest first: "unique_scans_n" the most-scanned products, "last_modified_t" and "created_t" the most recently updated and newest records (by each row\'s last_modified and created), "popularity_key" the most popular. Omitted, a search the text index answers is relevance-ranked and the others take the default order. On the local copy (source "off_mirror"), the default, "popularity_key", and "unique_scans_n" orders follow each record\'s stored values, so they can differ from a live search, which ranks by current scan counts; the time sorts match.',
       ),
     page: z
       .number()
@@ -699,7 +870,7 @@ export const offSearchProductsTool = tool('off_search_products', {
       .min(1)
       .default(1)
       .describe(
-        `Page number (1-based). Use with page_size to paginate results. Pages are counted at the page_size served, which is at most ${SEARCH_PAGE_SIZE_CAP}, so repeating one larger page_size pages contiguously (page 2 at page_size ${2 * SEARCH_PAGE_SIZE_CAP} is results ${SEARCH_PAGE_SIZE_CAP + 1}–${2 * SEARCH_PAGE_SIZE_CAP}). A search by tag filters alone that reads the live database is served through page ${TAG_SEARCH_MAX_PAGE} only, so at page_size ${SEARCH_PAGE_SIZE_CAP} it reaches the first ${TAG_SEARCH_MAX_PAGE * SEARCH_PAGE_SIZE_CAP} matches; where this server keeps a local copy of the export, a tag-only search whose every value it confirms (canonical IDs from off_browse_taxonomy, and a brand it holds products under in any of its spellings or Open Food Facts synonyms) is served from that copy through its first ${MIRROR_SEARCH_RESULT_WINDOW} results, so page * page_size (as served) must stay at or below ${MIRROR_SEARCH_RESULT_WINDOW} there. One carrying ecoscore_grade is served from that copy only once a full reload of it has indexed Green-Score, and one carrying brands_tag only once a full reload of it has keyed every brand. A search carrying query, nutrient_filters, or ingredients_tag serves only the first ${TEXT_SEARCH_RESULT_WINDOW} results, so page * page_size (as served) must stay at or below ${TEXT_SEARCH_RESULT_WINDOW}. A request past any of these bounds is rejected rather than sent; narrow the filters or change sort_by to bring other products forward. A brand the local copy cannot match — one it holds no product under, or any brand before that reload — is the exception on a page past ${TAG_SEARCH_MAX_PAGE}: one live count answers it empty, with that total, when the live matches end before the page, and rejects it when they reach into it.`,
+        `Page number (1-based). Pages are counted at the page_size served, which is at most ${SEARCH_PAGE_SIZE_CAP}, so repeating one larger page_size pages contiguously (page 2 at page_size ${2 * SEARCH_PAGE_SIZE_CAP} is results ${SEARCH_PAGE_SIZE_CAP + 1}–${2 * SEARCH_PAGE_SIZE_CAP}). A search by tag filters alone that reads the live database is served through page ${TAG_SEARCH_MAX_PAGE} only, so at page_size ${SEARCH_PAGE_SIZE_CAP} it reaches the first ${TAG_SEARCH_MAX_PAGE * SEARCH_PAGE_SIZE_CAP} matches; where this server keeps a local copy of the export, a tag-only search whose every value it confirms (canonical IDs from off_browse_taxonomy, and a brand it holds products under in any of its spellings or Open Food Facts synonyms) is served from that copy through its first ${MIRROR_SEARCH_RESULT_WINDOW} results, so page * page_size (as served) must stay at or below ${MIRROR_SEARCH_RESULT_WINDOW} there. That copy serves ecoscore_grade, ingredients_entered, and brands_tag only once a full reload of it has indexed, in turn, Green-Score, which records have an ingredient list entered, and every brand. A search carrying query, nutrient_filters, or ingredients_tag serves only its first ${TEXT_SEARCH_RESULT_WINDOW} results, from the text index or that copy, so page * page_size (as served) must stay at or below ${TEXT_SEARCH_RESULT_WINDOW}. A request past any of these bounds is rejected rather than sent; narrow the filters or change sort_by to bring other products forward. A brand the local copy cannot match — one it holds no product under, or any brand before that reload — is the exception on a page past ${TAG_SEARCH_MAX_PAGE}: one live count answers it empty, with that total, when the live matches end before the page, and rejects it when they reach into it.`,
       ),
     page_size: z
       .number()
@@ -713,7 +884,7 @@ export const offSearchProductsTool = tool('off_search_products', {
       .min(1)
       .default(20)
       .describe(
-        `Results per page (default 20). One call returns at most ${SEARCH_PAGE_SIZE_CAP}: a larger value is served at ${SEARCH_PAGE_SIZE_CAP}, reported in page_size and page_size_capped, and page then counts pages of ${SEARCH_PAGE_SIZE_CAP}. Keep low for initial exploration; increase for comparison workflows.`,
+        `Results per page (default 20). One call returns at most ${SEARCH_PAGE_SIZE_CAP}: a larger value is served at ${SEARCH_PAGE_SIZE_CAP}, reported in page_size and page_size_capped, and page then counts pages of ${SEARCH_PAGE_SIZE_CAP}.`,
       ),
   }),
 
@@ -721,40 +892,40 @@ export const offSearchProductsTool = tool('off_search_products', {
     total: z
       .number()
       .describe(
-        'Matching products in the database for this search. Exact unless total_is_lower_bound is true, in which case at least this many match and the real figure is unknown.',
+        'Matching products for this search; exact unless total_is_lower_bound is true, when it is a floor.',
       ),
     total_is_lower_bound: z
       .boolean()
       .describe(
-        'True when the backend stopped counting at its ceiling and total is a floor, not the match total. Only text searches can hit it; add filters to bring the result set under the ceiling and get an exact count.',
+        'True when the text backend stopped counting at its ceiling, so total is a floor; add filters for an exact count.',
       ),
     page: z.number().describe('Current page number (1-based).'),
     page_size: z
       .number()
       .describe(
-        `The page_size served: the one requested, or ${SEARCH_PAGE_SIZE_CAP} when a larger one was requested. page and last_page count pages of this size.`,
+        `The page_size served: the one requested, or ${SEARCH_PAGE_SIZE_CAP} for a larger one; page and last_page count pages of this size.`,
       ),
     page_count: z
       .number()
       .describe(
-        'Products returned on this page — page_size except on the last page, or when a match stored under a code Open Food Facts cannot serve was left off. Not the total number of pages.',
+        'Products returned on this page, not the number of pages: page_size, except on the last page or when omitted is set.',
       ),
     last_page: z
       .number()
       .optional()
       .describe(
-        `Deepest page of this result set that holds products and can be requested, at the page_size served — capped at page ${TAG_SEARCH_MAX_PAGE} on a search by tag filters alone that read the live database, by the ${TEXT_SEARCH_RESULT_WINDOW}-result window on a search the text index answers, and by the local copy's ${MIRROR_SEARCH_RESULT_WINDOW}-result window when source is "off_mirror". Absent when total_is_lower_bound is true — the total it would divide is the ceiling the backend stopped counting at, so no exact last page exists — and when nothing matched at all.`,
+        'Deepest page of this result set that holds products and can be requested, at the page_size served, within the bound page states for the backend that answered. Absent when total_is_lower_bound is true, since no exact last page exists, and when nothing matched.',
       ),
     omitted: z
       .number()
       .optional()
       .describe(
-        'Matches on this page left off because Open Food Facts stores them under a code it cannot serve (not 4–40 digits once leading zeros are stripped), so off_get_product could not look them up either. Absent when none was. total still counts them.',
+        'Matches left off this page because Open Food Facts stores them under a code off_get_product cannot look up either (not 4–40 digits after leading zeros); total still counts them.',
       ),
     source: z
       .enum(['off_api', 'off_mirror'])
       .describe(
-        'Where this answer was read: "off_api", Open Food Facts itself, or "off_mirror", this server\'s local copy of the Open Food Facts export, which serves a search by tag filters alone on a deployment that keeps one.',
+        'Where this answer was read: "off_api", Open Food Facts itself, or "off_mirror", this server\'s local copy of the Open Food Facts export, which serves, where a deployment keeps one, a tag-only search and a query or nutrient_filters search whose every tag value it confirms.',
       ),
     mirror_as_of: z
       .string()
@@ -766,7 +937,7 @@ export const offSearchProductsTool = tool('off_search_products', {
       .string()
       .optional()
       .describe(
-        'ISO 8601 time of the newest record in the text index — its latest last_modified — so a product contributed since is missing from these results and one edited since is matched and shown as it was then. Present only on searches the text index answered, and only when this server could read that time; absent otherwise, with text_index_snapshot then undated.',
+        'ISO 8601 time of the newest record in the text index, so a product contributed since is missing from these results and one edited since is shown as it was then. Present on searches the text index answered, when this server could read that time.',
       ),
     products: z
       .array(
@@ -775,29 +946,26 @@ export const offSearchProductsTool = tool('off_search_products', {
             barcode: z
               .string()
               .describe(
-                'Product barcode, 4–40 digits after any leading zeros — a code off_get_product accepts as is, so pass it there for full details. A match stored under a code Open Food Facts cannot serve is left off the page.',
+                'Product barcode (4–40 digits after any leading zeros), which off_get_product accepts as is.',
               ),
-            product_name: z
-              .string()
-              .optional()
-              .describe('Product name. May be absent for incompletely entered products.'),
+            product_name: z.string().optional().describe('Product name.'),
             brands: z
               .string()
               .optional()
               .describe(
-                'Brand name(s), comma-separated. Absent when not yet entered. On a search the text index answers, the brands as that index stores them — each a brand\'s slug or its name as a contributor typed it (e.g. "heinz", "Member\'s Mark") — rather than the display name off_get_product returns.',
+                'Brand name(s), comma-separated; on a search the text index answers, as that index stores them — a slug or a contributor\'s typing (e.g. "heinz", "Member\'s Mark") — rather than the display name off_get_product returns.',
               ),
             quantity: z
               .string()
               .optional()
               .describe(
-                'Net quantity as printed on the packaging (e.g. "400 g", "1 kg"), which tells pack sizes and editions of one product apart. Absent when not yet entered. On a search the text index answers, the value of the revision it indexed.',
+                'Net quantity as printed (e.g. "400 g"), which tells pack sizes and editions of one product apart; on a text-index search, that of the indexed revision.',
               ),
             nutriscore_grade: z
               .string()
               .optional()
               .describe(
-                'Nutri-Score grade: "a" through "e", "unknown" when the nutrition data entered is not enough to compute it, or "not-applicable" for product categories the score does not cover. Absent when Open Food Facts sent none.',
+                'Nutri-Score grade "a" through "e"; "unknown" when the nutrition entered cannot compute it, or "not-applicable" for categories the score does not cover.',
               ),
             nova_group: z
               .number()
@@ -807,42 +975,40 @@ export const offSearchProductsTool = tool('off_search_products', {
               .string()
               .optional()
               .describe(
-                'Green-Score environmental impact grade: "a-plus" (lowest impact), then "a" through "f"; "unknown" when the data it needs is missing, or "not-applicable" for product categories the score does not cover. Absent when Open Food Facts sent none.',
+                'Green-Score environmental impact grade: "a-plus" (lowest impact), then "a" through "f"; "unknown" when its data is missing, or "not-applicable" for categories it does not cover.',
               ),
             categories_tags: z
-              .array(z.string().describe('Canonical category tag ID (e.g. "en:cheeses").'))
+              .array(z.string())
               .optional()
-              .describe(
-                'Category tag IDs in canonical form. Use as filter values for off_search_products.',
-              ),
+              .describe('Category tag IDs (e.g. "en:cheeses"), usable as categories_tag values.'),
             completeness: z
               .number()
               .optional()
               .describe(
-                'Data completeness score as Open Food Facts reports it: higher means more of the record is filled in, and it can exceed 1 (e.g. 1.0875). Below 0.5 indicates many fields are missing. Absent when Open Food Facts sent none. On a search the text index answers, the score of the revision it indexed.',
+                'Data completeness as Open Food Facts reports it: higher is fuller, and it can exceed 1 (e.g. 1.0875); below 0.5, many fields are missing. On a text-index search, the score of the indexed revision.',
               ),
             last_modified: z
               .string()
               .optional()
               .describe(
-                'When the record was last edited, as an ISO 8601 time (e.g. "2026-05-26T19:35:02.000Z") — the value sort_by "last_modified_t" orders by. On a search the text index answers, the edit time of the revision it indexed: the index lags the live database, so off_get_product can read a later revision; when source is "off_mirror", that of the revision the local copy holds. Absent when the record holds none.',
+                'When the record was last edited, as an ISO 8601 time (e.g. "2026-05-26T19:35:02.000Z"), the value sort_by "last_modified_t" orders by. On a search the text index answers, the edit time of the revision it indexed: the index lags the live database, so off_get_product can read a later revision; when source is "off_mirror", that of the revision the local copy holds.',
               ),
             created: z
               .string()
               .optional()
               .describe(
-                'When the record was created, as an ISO 8601 time (e.g. "2014-11-09T21:02:13.000Z") — the value sort_by "created_t" orders by. Absent when the record holds none.',
+                'When the record was created, as an ISO 8601 time (e.g. "2014-11-09T21:02:13.000Z"), the value sort_by "created_t" orders by.',
               ),
             indexed_nutriments: z
               .object(INDEXED_NUTRIMENTS_SHAPE)
               .optional()
               .describe(
-                'Present on every row of a search carrying nutrient_filters, and only there: the values the text index holds for the constrained nutrients, per 100 g, or per 100 ml for liquids — the values the filters were compared against. Keyed as off_get_product keys them (sugars_100g, energy_kcal_100g). A nutrient the index holds no numeric value for is left out, never zero-filled. off_get_product returns the current record, whose values can differ.',
+                'On every row of a search carrying nutrient_filters, and only there: the constrained nutrients as the answering backend holds them (the text index, or the record\'s stored values when source is "off_mirror"), per 100 g, or per 100 ml for liquids — the values the filters were compared against, keyed as off_get_product keys them. A nutrient with no value there is left out, never zero-filled; off_get_product reads the current record, which can differ.',
               ),
           })
-          .describe('A single matching product summary row.'),
+          .describe('One product summary.'),
       )
-      .describe('Matching products. Use barcodes with off_get_product for full label data.'),
+      .describe('Matching products.'),
   }),
 
   enrichment: {
@@ -850,38 +1016,31 @@ export const offSearchProductsTool = tool('off_search_products', {
       .string()
       .optional()
       .describe(
-        'Guidance about this result set — echoes the filters and suggests how to broaden when nothing matched, names the current page and how far the backend will actually paginate when more results exist, or, on a page that returned no rows because it lies past the last match or every match on it was left off, says which page to request instead.',
+        'Guidance on this result set: why nothing matched and how to broaden, how far paging reaches, or which page to request instead.',
       ),
     text_index_snapshot: z
       .string()
       .optional()
       .describe(
-        'Present only on searches the text backend answered. States that those results come from an index snapshot that lags the live Open Food Facts database, so a product can be missing from them while the tag-only path still returns it: when text_index_as_of is present it names that time and says a product contributed since is missing and one edited since is matched and shown as it was then; otherwise it says a recently contributed product can be missing. On a search carrying nutrition_grade, nova_group, or ecoscore_grade it also says those filters were matched against the grades the index holds, which each row shows and which can differ from what off_get_product returns. On a search carrying nutrient_filters it also echoes the constraints and says they were compared as given against the index values each row carries as indexed_nutriments, so they reach only products whose index entry carries each constrained nutrient, and that those values can differ from what off_get_product returns. Absent on tag-only searches, which read the live database or, when source is "off_mirror", the local copy mirror_snapshot describes.',
+        'The text index freshness note; present only on searches the text backend answered.',
       ),
     mirror_snapshot: z
       .string()
       .optional()
-      .describe(
-        "Present only when source is \"off_mirror\". States that the results come from the local copy, which reflects contributor edits through mirror_as_of, so a product contributed or edited since is missing or shown as it was; that computed values (grades, nutrient levels, estimated nutrients, parsed ingredients and their analysis, additives, allergens and traces, completeness, data-quality tags) are as of the record's last edit or the copy's last full reload (about every 30 days), whichever is later; that a product removed since that reload can still be shown; that the filters matched the values stored with each record, computed ones included; and, under the default order or a popularity_key or unique_scans_n sort, that the order follows each record's stored value and can differ from a live search.",
-      ),
+      .describe('The local copy freshness note; present only when source is "off_mirror".'),
     exclusion_coverage: z
       .string()
       .optional()
       .describe(
-        'Present only on searches carrying exclude_allergens or exclude_traces. States that products with no allergen or trace data entered pass an exclusion, so a result is not confirmed free of the excluded allergens, and names the off_get_product fields to check.',
+        'What an exclusion leaves unconfirmed; present only on searches carrying exclude_allergens or exclude_traces.',
       ),
     page_size_capped: z
       .string()
       .optional()
       .describe(
-        `Present only when page_size was above ${SEARCH_PAGE_SIZE_CAP}: names the page_size requested and the ${SEARCH_PAGE_SIZE_CAP} served, and, when a further page holds matches and can be requested, the page to request next and the results it holds.`,
+        `Present only when page_size was above ${SEARCH_PAGE_SIZE_CAP}: the size requested and served, and, when a further page holds matches and can be requested, the next page to request.`,
       ),
-    truncated: z
-      .boolean()
-      .optional()
-      .describe(
-        'True when more results exist beyond this page. Absent on the final page of a result set.',
-      ),
+    truncated: z.boolean().optional().describe('True when more results exist beyond this page.'),
     shown: z.number().optional().describe('Number of products returned on this page.'),
     cap: z.number().optional().describe('The page_size that was applied.'),
   },
@@ -905,12 +1064,12 @@ export const offSearchProductsTool = tool('off_search_products', {
       when: 'No search query or filter was provided',
       severity: 'warning',
       recovery:
-        'Provide at least one of: query, categories_tag, brands_tag, labels_tag, allergens_tag, traces_tag, exclude_allergens, exclude_traces, ingredients_analysis_tag, ingredients_tag, additives_tag, nutrient_filters, nutrition_grade, nova_group, ecoscore_grade, or countries_tag.',
+        'Provide at least one of: query, categories_tag, brands_tag, labels_tag, allergens_tag, traces_tag, exclude_allergens, exclude_traces, ingredients_entered (true), ingredients_analysis_tag, ingredients_tag, additives_tag, nutrient_filters, nutrition_grade, nova_group, ecoscore_grade, or countries_tag.',
     },
     {
       reason: 'unrecognized_exclusion',
       code: JsonRpcErrorCode.ValidationError,
-      when: "An exclude_allergens or exclude_traces value is not an allergen tag the Open Food Facts vocabulary confirms, or could not be checked because the vocabulary could not be reached or gave no usable answer, Open Food Facts rate-limited the lookup, or this server's own taxonomy budget was spent — an unrecognized exclusion would exclude nothing",
+      when: "An exclude_allergens or exclude_traces value is not an allergen tag the vocabulary confirms, or could not be checked (vocabulary unreachable or unusable, rate-limited, or this server's taxonomy budget spent), since an unrecognized exclusion would exclude nothing",
       retryable: false,
       severity: 'warning',
       recovery:
@@ -927,7 +1086,7 @@ export const offSearchProductsTool = tool('off_search_products', {
     {
       reason: 'page_out_of_range',
       code: JsonRpcErrorCode.ValidationError,
-      when: `A search by tag filters alone asks for a page past ${TAG_SEARCH_MAX_PAGE} and would read the live database — this server keeps no ready local copy of the export, a tag value is one it cannot confirm, the brand is one it holds no product under, or one it has not yet keyed in a full reload, and the live database matches enough products to reach into the requested page, or the search carries ecoscore_grade before a full reload of that copy has indexed Green-Score — or a search the text backend serves asks for page * page_size beyond its ${TEXT_SEARCH_RESULT_WINDOW}-result window, or one the local copy serves beyond its ${MIRROR_SEARCH_RESULT_WINDOW}-result window, counting page_size at the ${SEARCH_PAGE_SIZE_CAP} served when a larger one was requested`,
+      when: `The page asked for passes the bound page states for the backend this search reads, counting page_size at the ${SEARCH_PAGE_SIZE_CAP} served: page ${TAG_SEARCH_MAX_PAGE} on a tag-only search that reads the live database (a brand the local copy cannot match only when the live matches reach into the page), or the ${TEXT_SEARCH_RESULT_WINDOW}-result window of the text backend or ${MIRROR_SEARCH_RESULT_WINDOW}-result window of the local copy`,
       retryable: false,
       severity: 'warning',
       recovery:
@@ -936,7 +1095,7 @@ export const offSearchProductsTool = tool('off_search_products', {
     {
       reason: 'upstream_error',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: 'Open Food Facts returns a 5xx other than 501 or 504, serves an HTML error page with a 2xx or 5xx status, reports a search-engine failure inside an HTTP 200, answers 2xx with a malformed envelope, closes the connection before finishing its answer, or is unreachable',
+      when: 'Open Food Facts answers a 5xx other than 501 or 504, an HTML error page, a malformed envelope, or a search-engine failure inside an HTTP 200, drops the connection, or is unreachable',
       retryable: true,
       thrownBy: 'service',
       recovery:
@@ -945,7 +1104,7 @@ export const offSearchProductsTool = tool('off_search_products', {
     {
       reason: 'upstream_timeout',
       code: JsonRpcErrorCode.Timeout,
-      when: 'Open Food Facts did not answer within the request or retry deadline, flagged its text search as timed out, or answered 408, 425, or 504',
+      when: 'Open Food Facts misses the request or retry deadline, flags its text search as timed out, or answers 408, 425, or 504',
       retryable: true,
       thrownBy: 'service',
       recovery:
@@ -953,8 +1112,8 @@ export const offSearchProductsTool = tool('off_search_products', {
     },
     {
       reason: 'upstream_rejected',
-      code: JsonRpcErrorCode.InvalidParams,
-      when: 'Open Food Facts refuses the request with a 4xx other than 408, 425, or 429, or with 501 Not Implemented — the request as formed will be refused again',
+      code: JsonRpcErrorCode.InternalError,
+      when: 'Open Food Facts refuses the request this server built, or this client, with a 4xx other than 408, 425, or 429, a 501, or a redirect this server cannot follow',
       retryable: false,
       thrownBy: 'service',
       // Static: the service throws this reason with no hint, and a handler that rewrote it per call
@@ -965,11 +1124,11 @@ export const offSearchProductsTool = tool('off_search_products', {
     {
       reason: 'rate_limited',
       code: JsonRpcErrorCode.RateLimited,
-      when: "This server's own per-minute search budget is spent, or Open Food Facts answers 429",
+      when: "This server's per-minute budget for the search's backend (tag-only or text) is spent, or Open Food Facts answers 429",
       retryable: true,
       thrownBy: 'service',
       recovery:
-        'Wait the seconds given in data.retryAfter, or about a minute when it is absent, then retry. Searches carry a much smaller budget than product lookups.',
+        'Wait the seconds given in data.retryAfter, or about a minute when it is absent, then retry. Tag-only and text searches each carry their own budget, much smaller than product lookups; the message names the one that is spent.',
     },
   ],
 
@@ -977,11 +1136,15 @@ export const offSearchProductsTool = tool('off_search_products', {
     const query = input.query?.trim();
     const nutrientFilters = input.nutrient_filters ?? [];
     const hasIngredients = tagValues(input.ingredients_tag).length > 0;
-    // Nutrient constraints are served only by the text backend, and an ingredient filter only from
-    // it (the mirror indexes no ingredients, and the live tag path stops at page 10), so either
-    // carries every property of that path — the result window, the lagging index — with or
-    // without a query.
-    const servedByTextBackend = Boolean(query) || nutrientFilters.length > 0 || hasIngredients;
+    // A query and nutrient constraints are served by the text route, and an ingredient filter too
+    // (the live tag path stops at page 10): the mirror when the store can answer the search, and
+    // the text index otherwise. The service decides which, and the answer's source says which did;
+    // every property of the text index (its result window, its lag) applies only to its answers.
+    const textRouted = takesTextRoute({
+      query: Boolean(query),
+      nutrientFilters: nutrientFilters.length > 0,
+      ingredients: hasIngredients,
+    });
     // Every page computation below — what is sent, the page bounds, last_page, truncation — runs at
     // the size served, so a repeated over-cap page_size pages contiguously in pages of the cap.
     const pageSize = Math.min(input.page_size, SEARCH_PAGE_SIZE_CAP);
@@ -999,12 +1162,15 @@ export const offSearchProductsTool = tool('off_search_products', {
       const values = gradeValues(input[key]);
       return values.length > 0 ? [{ key, label, values }] : [];
     });
+    // `false` applies no filter, so it is no search parameter either.
+    const ingredientsEntered = input.ingredients_entered === true;
     const hasFilter =
-      servedByTextBackend ||
+      textRouted ||
       hasExclusion ||
       TAG_FILTERS.some(({ key }) => tagValues(input[key]).length > 0) ||
       Boolean(additive) ||
       Boolean(input.ingredients_analysis_tag) ||
+      ingredientsEntered ||
       grades.length > 0;
 
     if (!hasFilter) {
@@ -1022,17 +1188,26 @@ export const offSearchProductsTool = tool('off_search_products', {
     }
 
     const svc = getOpenFoodFactsService();
-    // Only the local mirror serves a tag-only page past TAG_SEARCH_MAX_PAGE, and only a search
-    // whose every value it can match as stored, so a tag-only search asks first whether it is
-    // ready. A search the text backend answers never reads it. Rows built before the mirror
-    // indexed Green-Score carry no Green-Score tag, so a search carrying ecoscore_grade also asks
-    // whether its last full load did, and until one has, runs exactly as with no mirror.
-    const mirrorReady = !servedByTextBackend && (await svc.mirrorReady(ctx));
+    // The local mirror serves only a search whose every value it can match as stored, and only it
+    // serves a tag-only page past TAG_SEARCH_MAX_PAGE, so a search asks first whether it is ready
+    // and, when it is, confirms its values against it; the service then decides whether the mirror
+    // serves it. The mirror indexes no ingredients, so a search carrying ingredients_tag never
+    // asks. Rows built before the mirror indexed Green-Score carry no Green-Score tag, and rows
+    // built before it indexed the ingredients-completed state carry no state, so a search carrying
+    // ecoscore_grade or ingredients_entered also asks whether its last full load did, and until one
+    // has, runs exactly as with no mirror.
+    const mirrorReady = !hasIngredients && (await svc.mirrorReady(ctx));
     const greenScoreUnindexed =
       mirrorReady &&
       grades.some(({ key }) => key === 'ecoscore_grade') &&
       !(await svc.mirrorIndexesGreenScore(ctx));
-    const mirror = mirrorReady && !greenScoreUnindexed;
+    const ingredientsStateUnindexed =
+      mirrorReady && ingredientsEntered && !(await svc.mirrorIndexesIngredientsState(ctx));
+    const reloadPending = [
+      ...(greenScoreUnindexed ? (['ecoscore_grade'] as const) : []),
+      ...(ingredientsStateUnindexed ? (['ingredients_entered'] as const) : []),
+    ];
+    const mirror = mirrorReady && reloadPending.length === 0;
     // Rows built before the mirror keyed brands hold a brand under the spelling their record
     // carries, so a brand's keys there count part of its products. Until a full load has keyed
     // every brand, a search carrying brands_tag reads live, as one the mirror holds no product
@@ -1076,30 +1251,20 @@ export const offSearchProductsTool = tool('off_search_products', {
           },
         },
       );
-    // A ready mirror that has not indexed Green-Score leaves a search carrying ecoscore_grade to
-    // the live bound, so the refusal names the filter and the reload that lifts the bound.
-    const greenScorePageRefusal = () =>
-      ctx.fail(
-        'page_out_of_range',
-        `A search by tag filters alone is served through page ${TAG_SEARCH_MAX_PAGE} only when it reads the live database, and page ${input.page} was requested: this server's local copy of the export serves a search carrying ecoscore_grade only once a full reload has indexed Green-Score, and that reload has not completed.`,
-        {
-          page: input.page,
-          page_size: pageSize,
-          max_page: TAG_SEARCH_MAX_PAGE,
-          recovery: {
-            hint: `Request page ${TAG_SEARCH_MAX_PAGE} or lower — at page_size ${pageSize} that reaches the first ${TAG_SEARCH_MAX_PAGE * pageSize} matches — or retry once this server's local copy of the export completes the full reload that indexes Green-Score. Without ecoscore_grade, the copy serves pages past ${TAG_SEARCH_MAX_PAGE} of a search whose every value it confirms.`,
-          },
-        },
-      );
-    if (!servedByTextBackend && !mirror && input.page > TAG_SEARCH_MAX_PAGE) {
-      throw greenScoreUnindexed ? greenScorePageRefusal() : tagPageRefusal();
+    // A ready mirror whose last full load predates a filter's facet leaves the search to the live
+    // bound, so the refusal names each such filter and the reload that lifts the bound.
+    if (!textRouted && !mirror && input.page > TAG_SEARCH_MAX_PAGE) {
+      if (reloadPending.length === 0) throw tagPageRefusal();
+      const { message, data } = reloadPageRefusal(input.page, pageSize, reloadPending);
+      throw ctx.fail('page_out_of_range', message, data);
     }
 
     // The text backend refuses page * page_size beyond its result window with an HTTP 422 that no
-    // retry can clear. Reject it here so the caller gets the reachable page bound instead of a
-    // backoff sequence.
-    if (servedByTextBackend && input.page * pageSize > TEXT_SEARCH_RESULT_WINDOW) {
-      throw ctx.fail(
+    // retry can clear. Reject it so the caller gets the reachable page bound instead of a backoff
+    // sequence: here, before any lookup, when no ready mirror could take the search, and otherwise
+    // when the service answers that the text index would serve it.
+    const textWindowRefusal = () =>
+      ctx.fail(
         'page_out_of_range',
         `The text backend serves only the first ${TEXT_SEARCH_RESULT_WINDOW} results, and page ${input.page} at ${servedPageSize} asks for result ${input.page * pageSize}.`,
         {
@@ -1112,6 +1277,8 @@ export const offSearchProductsTool = tool('off_search_products', {
           },
         },
       );
+    if (textRouted && !mirror && input.page * pageSize > TEXT_SEARCH_RESULT_WINDOW) {
+      throw textWindowRefusal();
     }
 
     // The text backend's tag fields are exact-match keywords, so a value the tag path would
@@ -1127,11 +1294,11 @@ export const offSearchProductsTool = tool('off_search_products', {
     //
     // A brand has no vocabulary and is never looked up: it goes under its keys (`brandKeys`, its
     // spellings and its Open Food Facts synonyms). The mirror matches it under the keys some
-    // product it holds carries, and with none held the search reads live.
+    // product it holds carries, and with none held the search reads live, or the text index.
     //
     // Every lookup runs in this one parallel batch, so a call's longest chain stays one lookup
     // deadline plus one search read.
-    const canonicalize = servedByTextBackend || mirror;
+    const canonicalize = textRouted || mirror;
     const taxonomy = getTaxonomyService();
     const [resolvedTags, exclusions, canonicalAdditive, heldBrand] = await Promise.all([
       Promise.all(
@@ -1221,7 +1388,7 @@ export const offSearchProductsTool = tool('off_search_products', {
     // so the search would read live, which cannot serve this page. The refusal names each such
     // value, since one whose lookup failed is served from the mirror on a retry. When the only such
     // value is the brand, a live count settles the page below.
-    const pastLivePages = !servedByTextBackend && input.page > TAG_SEARCH_MAX_PAGE;
+    const pastLivePages = !textRouted && input.page > TAG_SEARCH_MAX_PAGE;
     if (pastLivePages && unconfirmed.length > 0) {
       const { message, data } = unconfirmedPageRefusal(
         input.page,
@@ -1231,7 +1398,14 @@ export const offSearchProductsTool = tool('off_search_products', {
       );
       throw ctx.fail('page_out_of_range', message, data);
     }
-    if (allConfirmed && input.page * pageSize > MIRROR_SEARCH_RESULT_WINDOW) {
+    // A text-routed search marked confirmed may still not be the mirror's, so the service answers
+    // its page with the window of whichever backend would serve it; one not marked reads the text
+    // index, whose window is refused here.
+    if (textRouted) {
+      if (!allConfirmed && input.page * pageSize > TEXT_SEARCH_RESULT_WINDOW) {
+        throw textWindowRefusal();
+      }
+    } else if (allConfirmed && input.page * pageSize > MIRROR_SEARCH_RESULT_WINDOW) {
       throw mirrorWindowRefusal();
     }
 
@@ -1241,12 +1415,13 @@ export const offSearchProductsTool = tool('off_search_products', {
     // under the ID the text each record carries gives it, so one ending in a capital sigma goes
     // there under both IDs it can take (`taxonomyTextIds`). A brand goes under its keys in each
     // backend's form: the ones the mirror holds, `brandLiveIds` on the live tag path, and
-    // `brandTextIds` on the text path.
-    const sendCanonical = servedByTextBackend || allConfirmed;
+    // `brandTextIds` on the text route, with the held keys beside them (`mirror_brands_tag`) when
+    // the mirror may serve it.
+    const sendCanonical = textRouted || allConfirmed;
     const tagFilters: AppliedTagFilter[] = resolvedTags.map((filter): AppliedTagFilter => {
       const { key, given, canonical } = filter;
       if (key === 'brands_tag') {
-        const sent = servedByTextBackend
+        const sent = textRouted
           ? brandTextIds(given)
           : allConfirmed && heldBrand !== undefined
             ? heldBrand
@@ -1304,9 +1479,13 @@ export const offSearchProductsTool = tool('off_search_products', {
       const [first, ...more] = values;
       if (first !== undefined) searchParams[key] = more.length > 0 ? values : first;
     }
+    if (ingredientsEntered) searchParams.ingredients_entered = true;
     if (nutrientFilters.length > 0) searchParams.nutrient_filters = nutrientFilters;
     if (input.sort_by) searchParams.sort_by = input.sort_by;
     if (allConfirmed) searchParams.tags_confirmed = true;
+    if (allConfirmed && textRouted && heldBrand !== undefined) {
+      searchParams.mirror_brands_tag = heldBrand;
+    }
 
     // A page past the live bound that only a brand the mirror cannot match keeps off it reads live,
     // which serves no such page, so the same filters are counted there instead: a total that ends
@@ -1318,7 +1497,11 @@ export const offSearchProductsTool = tool('off_search_products', {
       ctx,
     );
     if (response.status === 'page_out_of_range') {
-      throw { live_max_page: tagPageRefusal, mirror_window: mirrorWindowRefusal }[response.bound]();
+      throw {
+        live_max_page: tagPageRefusal,
+        mirror_window: mirrorWindowRefusal,
+        text_window: textWindowRefusal,
+      }[response.bound]();
     }
     if (countFirst) {
       if (response.count > (input.page - 1) * pageSize) {
@@ -1341,20 +1524,33 @@ export const offSearchProductsTool = tool('off_search_products', {
       };
     }
     if (response.source === 'off_mirror') {
-      ctx.enrich({ mirror_snapshot: mirrorSnapshotNote(response.mirrorAsOf, input.sort_by) });
+      ctx.enrich({
+        mirror_snapshot: mirrorSnapshotNote(response.mirrorAsOf, {
+          sortBy: input.sort_by,
+          query: Boolean(query),
+          nutrientFilters,
+          greenScore: grades.some(({ key }) => key === 'ecoscore_grade'),
+        }),
+      });
     }
 
+    // The text index answered: a search routed there that the service read from it. The notices
+    // and the freshness note below describe that index, so an answer read anywhere else gets none
+    // of them.
+    const textIndexAnswered = textRouted && response.source === 'off_api';
+    const nothingMatched = response.count === 0 && response.products.length === 0;
+    const tagPathFilters =
+      sentTags.some(({ key }) => key !== 'ingredients_tag') ||
+      exclusions.length > 0 ||
+      Boolean(input.ingredients_analysis_tag) ||
+      ingredientsEntered ||
+      grades.length > 0;
     const liveRoute = liveDatabaseRoute({
-      nutrientFilters: nutrientFilters.length > 0,
       ingredients: hasIngredients,
       query: Boolean(query),
-      tagPathFilters:
-        sentTags.some(({ key }) => key !== 'ingredients_tag') ||
-        exclusions.length > 0 ||
-        Boolean(input.ingredients_analysis_tag) ||
-        grades.length > 0,
+      tagPathFilters,
     });
-    if (servedByTextBackend) {
+    if (textIndexAnswered) {
       // The index's grades lag the live records as its product set does, and a grade filter
       // matches them, so a row's grade can differ from the product's current one.
       const gradeKeys = grades.map(({ key }) => key);
@@ -1369,11 +1565,17 @@ export const offSearchProductsTool = tool('off_search_products', {
         nutrientFilters.length > 0
           ? ` The nutrient constraints (${constraintEcho(nutrientFilters)}) were compared as given against this index's values, shown on each row as indexed_nutriments, so they reach only products whose index entry carries each constrained nutrient, which many entries do not; off_get_product returns the current record, whose values can differ.`
           : '';
+      const route =
+        nutrientFilters.length === 0
+          ? ` ${liveRoute.note}`
+          : nothingMatched
+            ? ''
+            : ` ${NUTRIENT_INDEX_NOTE}`;
       ctx.enrich({
-        text_index_snapshot: `${textIndexSnapshotNote(response.textIndexAsOf)} ${liveRoute.note}${gradesMatched}${comparedAgainst}`,
+        text_index_snapshot: `${textIndexSnapshotNote(response.textIndexAsOf)}${route}${gradesMatched}${comparedAgainst}`,
       });
     }
-    const exclusionCoverage = exclusionCoverageNote(exclusions);
+    const exclusionCoverage = exclusionCoverageNote(exclusions, ingredientsEntered);
     if (exclusionCoverage) ctx.enrich({ exclusion_coverage: exclusionCoverage });
 
     ctx.log.info('Product search completed', {
@@ -1386,11 +1588,12 @@ export const offSearchProductsTool = tool('off_search_products', {
 
     // The deepest page the backend that answered serves: the text backend's or the mirror's result
     // window at this page_size, or the live tag path's page bound.
-    const maxPage = servedByTextBackend
-      ? textMaxPage
-      : response.source === 'off_mirror'
+    const maxPage =
+      response.source === 'off_mirror'
         ? mirrorMaxPage
-        : TAG_SEARCH_MAX_PAGE;
+        : textIndexAnswered
+          ? textMaxPage
+          : TAG_SEARCH_MAX_PAGE;
     // Pages the backend will actually serve, not pages implied by the match total.
     const totalPages = Math.ceil(response.count / pageSize);
     const reachablePages = Math.min(totalPages, maxPage);
@@ -1469,6 +1672,7 @@ export const offSearchProductsTool = tool('off_search_products', {
       }
       pushEcho('country', input.countries_tag);
       for (const { key, label } of EXCLUSION_FILTERS) pushEcho(label, input[key]);
+      if (ingredientsEntered) filterParts.push('ingredients_entered=true');
       for (const filter of nutrientFilters) {
         filterParts.push(
           `nutrient="${filter.nutrient}${NUTRIENT_OPERATOR_SYMBOLS[filter.operator]}${filter.value}"`,
@@ -1477,41 +1681,64 @@ export const offSearchProductsTool = tool('off_search_products', {
 
       const echo = `No products found for ${filterParts.join(', ')}.`;
       /**
-       * Beside a brand, off_browse_taxonomy helps only with the other tag IDs the search sent, which
-       * a caller can hold wrong: an inclusion tag filter or the additive. A grade or ingredients
-       * analysis comes from a closed list, and an exclusion was confirmed before the search.
-       * off_browse_taxonomy holds no brands, so a brand's spelling is the caller's to check.
+       * off_browse_taxonomy settles only a tag ID the search sent unconfirmed, which a caller can
+       * hold wrong: an inclusion tag filter or the additive sent as given (no ready mirror checked
+       * it) or that no vocabulary entry confirmed. A confirmed value went under its entry's ID
+       * already, a grade or ingredients analysis comes from a closed list, and an exclusion was
+       * confirmed before the search. off_browse_taxonomy holds no brands, so a brand's spelling is
+       * the caller's to check, and how it is matched is named.
        */
-      const otherTagIds = sentTags.some(({ key }) => key !== 'brands_tag');
-      if (!servedByTextBackend) {
-        const checks =
-          brand === undefined
-            ? 'check tag IDs via off_browse_taxonomy'
-            : otherTagIds
-              ? "check the other tag IDs via off_browse_taxonomy and the brand's spelling"
-              : "check the brand's spelling";
-        const brandMatch = brand === undefined ? '' : ` A brand is matched ${BRAND_MATCH_REASON}.`;
-        ctx.enrich.notice(
-          `${echo} Try broader terms, ${checks}, or remove some filters.${brandMatch}`,
+      const browsable = sentTags.some(
+        ({ key, canonical }) => key !== 'brands_tag' && canonical?.resolution !== 'vocabulary',
+      );
+      const brandMatch = brand === undefined ? '' : ` A brand is matched ${BRAND_MATCH_REASON}.`;
+      // How a query's words are matched, on the text index and on the mirror alike.
+      const queryCauses: string[] = [];
+      if (query) {
+        queryCauses.push(
+          'Every word of query must match the product name or generic name, so one word the name does not carry empties the result; drop or change such words, and express a category, label, or brand as categories_tag, labels_tag, or brands_tag.',
         );
+        // A field:value form is matched as words, so its field name is required as a word too.
+        const fieldName = /([\p{L}_]+):/u.exec(query)?.[1];
+        if (fieldName) {
+          queryCauses.push(
+            `query is matched as words, never as field:value syntax, so "${fieldName}" had to match as a word as well; put a field constraint in its filter input instead (brands_tag, categories_tag, nutrition_grade, …).`,
+          );
+        }
+      }
+      if (textRouted && response.source === 'off_mirror') {
+        // The mirror answered a text-routed search: every value was confirmed, and its nutrient
+        // values are the record's own, so neither the text index's coverage nor its lag applies,
+        // and no drop-and-compare route is needed — off_compare_products reads the same figures.
+        const causes = [...queryCauses];
+        if (nutrientFilters.length > 0) {
+          causes.push(
+            `The nutrient constraints (${constraintEcho(nutrientFilters)}) were compared as given against the values stored with each record, and a product storing no value for a constrained nutrient does not match; relax or drop a bound to widen the result.`,
+          );
+        }
+        if (tagPathFilters)
+          causes.push(`Every tag filter must hold; remove some to widen the result.${brandMatch}`);
+        causes.push(
+          "This server's local copy of the export reflects edits through mirror_as_of, so a product contributed since is missing; call off_get_product when the barcode is known.",
+        );
+        ctx.enrich.notice(`${echo} ${causes.join(' ')}`);
+      } else if (!textIndexAnswered) {
+        // A tag-only search, read live or from the mirror, gets the tag path's notice, never the
+        // text index's causes or its nutrient route.
+        const check = browsable
+          ? brand === undefined
+            ? ', check tag IDs via off_browse_taxonomy,'
+            : ", check the other tag IDs via off_browse_taxonomy and the brand's spelling,"
+          : brand === undefined
+            ? ''
+            : ", check the brand's spelling,";
+        ctx.enrich.notice(`${echo} Try broader terms${check} or remove some filters.${brandMatch}`);
       } else {
         // A text-path zero has three possible causes, and the caller needs the ones that apply to
         // this search named: a word no product carries, a tag value matched exactly, and index
-        // lag — a text search that matched nothing is not evidence the product is absent from
-        // Open Food Facts.
-        const causes: string[] = [];
-        if (query) {
-          causes.push(
-            'Every word of query must match the product name or generic name, so one word the name does not carry empties the result; drop or change such words, and express a category, label, or brand as categories_tag, labels_tag, or brands_tag.',
-          );
-          // A field:value form is matched as words, so its field name is required as a word too.
-          const fieldName = /([\p{L}_]+):/u.exec(query)?.[1];
-          if (fieldName) {
-            causes.push(
-              `query is matched as words, never as field:value syntax, so "${fieldName}" had to match as a word as well; put a field constraint in its filter input instead (brands_tag, categories_tag, nutrition_grade, …).`,
-            );
-          }
-        }
+        // lag, or, for a nutrient constraint, the index's coverage — a text search that matched
+        // nothing is not evidence the product is absent from Open Food Facts.
+        const causes = [...queryCauses];
         if (sentTags.length > 0) {
           const unconfirmed = sentTags.flatMap(({ key, label, given, sent, canonical }) => {
             const reason =
@@ -1527,19 +1754,35 @@ export const offSearchProductsTool = tool('off_search_products', {
                 : ` was sent as ${sent.map((id) => `"${id}"`).join(' or ')}`;
             return [`${label}="${given}"${asSent} (${reason})`];
           });
-          const browse =
-            brand === undefined
+          // Every value is canonicalized on this path, so `browsable` is a value the vocabulary left
+          // unconfirmed; the brand is named above with how it is matched.
+          const browse = !browsable
+            ? ''
+            : brand === undefined
               ? ' Check tag IDs via off_browse_taxonomy.'
-              : otherTagIds
-                ? ' Check the other tag IDs via off_browse_taxonomy.'
-                : '';
+              : ' Check the other tag IDs via off_browse_taxonomy.';
           causes.push(
             `Tag values are matched exactly on this path${unconfirmed.length > 0 ? `: ${unconfirmed.join('; ')}` : ''}.${browse}`,
           );
         }
-        causes.push(
-          `The text index may not hold recently contributed products, so an empty result here does not settle whether a matching product has been contributed: ${liveRoute.advice}, or call off_get_product when the barcode is known.`,
-        );
+        if (nutrientFilters.length > 0) {
+          // The re-run is routed as this search was, less its constraints, so the route names
+          // where this server answers it.
+          const rerun: NutrientRerun = takesTextRoute({
+            query: Boolean(query),
+            nutrientFilters: false,
+            ingredients: hasIngredients,
+          })
+            ? { served: 'text_index', past: liveRoute.note }
+            : tagPathFilters
+              ? { served: 'tag_path' }
+              : { served: 'no_filters' };
+          causes.push(nutrientRoute(nutrientFilters, rerun));
+        } else {
+          causes.push(
+            `The text index may not hold recently contributed products, so an empty result here does not settle whether a matching product has been contributed: ${liveRoute.advice}, or call off_get_product when the barcode is known.`,
+          );
+        }
         ctx.enrich.notice(`${echo} ${causes.join(' ')}`);
       }
     } else if (moreBeyond) {
@@ -1555,10 +1798,10 @@ export const offSearchProductsTool = tool('off_search_products', {
       } else if (reachablePages < totalPages) {
         position =
           `Page ${response.page} of ${reachablePages} reachable pages — ${totalPages} pages of matches exist, ` +
-          (servedByTextBackend
-            ? `but text search serves only the first ${TEXT_SEARCH_RESULT_WINDOW} results.`
-            : response.source === 'off_mirror'
-              ? `but this server's local copy of the export serves only the first ${MIRROR_SEARCH_RESULT_WINDOW} results.`
+          (response.source === 'off_mirror'
+            ? `but this server's local copy of the export serves only the first ${MIRROR_SEARCH_RESULT_WINDOW} results.`
+            : textIndexAnswered
+              ? `but text search serves only the first ${TEXT_SEARCH_RESULT_WINDOW} results.`
               : `but a search by tag filters alone is served through page ${TAG_SEARCH_MAX_PAGE} only.`);
       } else {
         position = `Page ${response.page} of ${totalPages}.`;
@@ -1569,11 +1812,14 @@ export const offSearchProductsTool = tool('off_search_products', {
       let nextStep: string;
       if (response.page < reachablePages) {
         nextStep = 'Use the page parameter to fetch subsequent pages.';
-      } else if (servedByTextBackend) {
+      } else if (textIndexAnswered) {
         // Already at the deepest page this backend serves. Pointing at the page parameter here
         // would send the caller into the rejection the pre-flight check exists to prevent.
         nextStep =
           'That is as deep as text search paginates — add filters so the products you need rank higher instead of paging further.';
+      } else if (textRouted) {
+        nextStep =
+          "That is as deep as a search of this server's local copy of the export paginates — narrow the filters or change sort_by to reach other products.";
       } else {
         nextStep =
           'That is as deep as a tag-only search paginates — narrow the filters or change sort_by to reach other products.';

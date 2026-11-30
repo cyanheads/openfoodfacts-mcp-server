@@ -5,7 +5,12 @@
 
 import { readFileSync } from 'node:fs';
 import { z } from '@cyanheads/mcp-ts-core';
-import { rateLimited, serviceUnavailable, timeout } from '@cyanheads/mcp-ts-core/errors';
+import {
+  JsonRpcErrorCode,
+  rateLimited,
+  serviceUnavailable,
+  timeout,
+} from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -199,6 +204,54 @@ describe('off_get_product', () => {
     await expect(offGetProductTool.handler({ barcode: '3017620422003' }, ctx)).rejects.toThrow(
       'Open Food Facts API error: HTTP 503',
     );
+  });
+
+  it('puts a refusal the real service raised on the wire as InternalError, blaming no input (#102)', async () => {
+    const { OpenFoodFactsService } = await vi.importActual<
+      typeof import('@/services/openfoodfacts/openfoodfacts-service.js')
+    >('@/services/openfoodfacts/openfoodfacts-service.js');
+    vi.mocked(getOpenFoodFactsService).mockReturnValue(
+      new OpenFoodFactsService({
+        baseUrl: 'https://world.openfoodfacts.org',
+        rateLimitProduct: 100,
+        rateLimitSearch: 100,
+        rateLimitTextSearch: 100,
+        rateLimitTaxonomy: 100,
+      }),
+    );
+    const globalFetch = global.fetch;
+    global.fetch = vi.fn(
+      async () =>
+        new Response(JSON.stringify({ detail: 'page_size * page must be <= 10000' }), {
+          status: 400,
+          headers: { 'content-type': 'application/json' },
+        }),
+    );
+
+    try {
+      const result = await runToolContract(offGetProductTool, { barcode: '3017620422003' });
+
+      const declared = offGetProductTool.errors?.find((e) => e.reason === 'upstream_rejected');
+      expect(declared).toMatchObject({ code: JsonRpcErrorCode.InternalError, retryable: false });
+      expect(declared?.recovery).not.toMatch(/correct the request|digit/i);
+      const { error } = result.structuredContent as {
+        error: { code: number; message: string; data: Record<string, unknown> };
+      };
+      expect(error.code).toBe(JsonRpcErrorCode.InternalError);
+      expect(error.message).toBe(
+        'Open Food Facts refused the request (HTTP 400): page_size * page must be <= 10000',
+      );
+      expect(error.data).toMatchObject({
+        reason: 'upstream_rejected',
+        retryable: false,
+        status: 400,
+        recovery: { hint: declared?.recovery },
+      });
+      expect(contractText(result)).toContain('(reason upstream_rejected · not retryable)');
+      expect(global.fetch).toHaveBeenCalledOnce();
+    } finally {
+      global.fetch = globalFetch;
+    }
   });
 
   it('returns full product data for a known barcode', async () => {
@@ -2027,15 +2080,14 @@ describe('off_get_product', () => {
       serving_quantity_unit: 'ml',
     };
 
-    it('states the basis on the tool description and every per-100 field description', () => {
+    it('states the basis once, on the tool and on nutriments for every _100g figure (#108)', () => {
       const nutriments = nutrimentsSchema();
       expect(offGetProductTool.description).toContain(BASIS);
+      expect(nutriments.description).toContain(`a _100g figure is ${BASIS}`);
       for (const key of NAMED_PER_100_KEYS) {
-        expect(nutriments.properties?.[key]?.description, key).toContain(BASIS);
+        expect(nutriments.properties?.[key]?.description, key).not.toMatch(/per 100/);
       }
-      const additional = nutriments.properties?.additional_100g;
-      expect(additional?.description).toContain(BASIS);
-      expect(additional?.additionalProperties?.properties?.value?.description).toContain(BASIS);
+      expect(nutriments.properties?.additional_100g?.description).toContain('the _100g basis');
     });
 
     it('flags every spelling of a bare per-100 g claim, and only those', () => {
@@ -2733,9 +2785,12 @@ describe('off_get_product', () => {
 
     it('describes the units the open maps carry and that concentrations match across maps', () => {
       const nutriments = nutrimentsSchema();
-      for (const map of ['additional_100g', 'additional_serving']) {
-        const unit =
-          nutriments.properties?.[map]?.additionalProperties?.properties?.unit?.description ?? '';
+      const unitOf = (map: string) =>
+        nutriments.properties?.[map]?.additionalProperties?.properties?.unit?.description ?? '';
+      // Stated once, on additional_100g, which the serving map points to (#108).
+      expect(unitOf('additional_serving')).toBe('Its unit, as in additional_100g.');
+      for (const map of ['additional_100g']) {
+        const unit = unitOf(map);
         for (const term of ['"g"', '"kJ"', '"kcal"', '"% vol"', '"%"', '"mmol/l"', 'pH']) {
           expect(unit, `${map} ${term}`).toContain(term);
         }
@@ -3515,8 +3570,9 @@ describe('off_get_product', () => {
       expect(mirror_as_of.description).toBe(
         'ISO 8601 time up to which the local copy reflects every product contributed or edited on Open Food Facts. Present only when source is "off_mirror".',
       );
+      // The note carries its own terms, so its description says only when it appears (#108).
       expect(offGetProductTool.enrichment?.mirror_snapshot?.description).toBe(
-        'Present only when source is "off_mirror". States that the product comes from the local copy, which reflects contributor edits through mirror_as_of, so a later one is not; that computed values (grades, nutrient levels, estimated nutrients, parsed ingredients and their analysis, additives, allergens and traces, completeness, data-quality tags) are as of the record\'s last edit or the copy\'s last full reload (about every 30 days), whichever is later; and that a product removed since that reload can still be shown.',
+        'Freshness caveats for a product read from the local copy; present only when source is "off_mirror".',
       );
     });
   });

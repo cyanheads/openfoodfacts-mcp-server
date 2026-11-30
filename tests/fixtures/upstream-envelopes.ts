@@ -1,6 +1,7 @@
 /**
  * @fileoverview Genuine 2xx (and 404) response envelopes from the four Open Food Facts reads, taken
- * from live captures on 2026-10-13, the two text searches on 2026-11-24 from search-a-licious 2.x.
+ * from live captures on 2026-10-13, the two text searches on 2026-11-24 and the autocompletes on
+ * 2026-11-30 from search-a-licious 2.x.
  * Hit lists and nested product objects are trimmed; every remaining key and value is as the
  * upstream sent it. Tests that tighten envelope validation run these to prove a real answer is
  * still accepted.
@@ -171,11 +172,122 @@ export const TEXT_SEARCH_TIMED_OUT = {
   timed_out: true,
 };
 
-/** GET https://search.openfoodfacts.org/autocomplete?q=hummus&taxonomy_names=category */
+/**
+ * GET https://search.openfoodfacts.org/autocomplete?q=hummus&taxonomy_names=categories, in the
+ * search-a-licious 2.x option shape: `text` the name or synonym the term matched, `name` the
+ * display name. Live 2026-11-30 the first option's `text` is the lowercase synonym "hummus"; it is
+ * the display name here, so the option parses to its ID and name alone.
+ */
 export const AUTOCOMPLETE_HITS = {
-  took: 2,
+  took: 3,
   timed_out: false,
-  options: [{ id: 'en:hummus', text: 'Hummus', taxonomy_name: 'category' }],
+  options: [
+    {
+      id: 'en:hummus',
+      text: 'Hummus',
+      name: 'Hummus',
+      score: 91,
+      input: 'hummus',
+      taxonomy_name: 'categories',
+    },
+  ],
+};
+
+/**
+ * GET https://search.openfoodfacts.org/autocomplete?q=creme&taxonomy_names=categories&size=2000,
+ * live 2026-11-30, whole: 2.x completes the term after folding accents, so most texts spell it
+ * "crème", and en:light-custard-cream-with-vanilla answers only through its synonym.
+ */
+export const AUTOCOMPLETE_CREME = {
+  took: 4,
+  timed_out: false,
+  options: [
+    {
+      id: 'en:creme-brulee',
+      text: 'Crème brûlée',
+      name: 'Crème brûlée',
+      score: 85,
+      input: 'creme',
+      taxonomy_name: 'categories',
+    },
+    {
+      id: 'en:cremes-fraiches',
+      text: 'Crèmes fraîches',
+      name: 'Crèmes fraîches',
+      score: 82,
+      input: 'creme',
+      taxonomy_name: 'categories',
+    },
+    {
+      id: 'en:chestnut-spreads',
+      text: 'Creme de marrons',
+      name: 'Chestnut spreads',
+      score: 81,
+      input: 'creme',
+      taxonomy_name: 'categories',
+    },
+    {
+      id: 'en:creme-fraiche-substitutes',
+      text: 'Crème fraîche substitutes',
+      name: 'Crème fraîche substitutes',
+      score: 72,
+      input: 'creme',
+      taxonomy_name: 'categories',
+    },
+    {
+      id: 'en:light-custard-cream-with-vanilla',
+      text: 'crème anglaise',
+      name: 'Light custard cream with vanilla',
+      score: 65,
+      input: 'creme',
+      taxonomy_name: 'categories',
+    },
+  ],
+};
+
+/** One option of the `plant based` answer below. */
+const plantBased = (id: string, text: string, name: string, score: number) => ({
+  id,
+  text,
+  name,
+  score,
+  input: 'plant based',
+  taxonomy_name: 'categories',
+});
+
+/**
+ * GET https://search.openfoodfacts.org/autocomplete?q=plant+based&taxonomy_names=categories&size=2000,
+ * live 2026-11-30: eight of its 55 options, in upstream order. 2.x drops separators before it
+ * completes, so the hyphenated texts answer, and `q=plantbased` answered the same 55 options.
+ */
+export const AUTOCOMPLETE_PLANT_BASED = {
+  took: 5,
+  timed_out: false,
+  options: [
+    plantBased('en:plant-based', 'plant based', 'plant-based', 86),
+    plantBased('en:vegan-pizzas', 'Plant-based pizzas', 'Vegan pizzas', 85),
+    plantBased('en:vegetable-oils', 'Plant-based oils', 'Vegetable oils', 83),
+    plantBased('en:plant-based-foods', 'Plant-based foods', 'Plant-based foods', 80),
+    plantBased('en:plant-based-pates', 'Plant-based pâtés', 'Plant-based pâtés', 80),
+    plantBased(
+      'en:plant-based-skagenroror',
+      'Plant-based skagenröror',
+      'Plant-based skagenröror',
+      74,
+    ),
+    plantBased(
+      'en:vegan-sausages-from-tofu',
+      'Plant-based sausage with tofu (vegan)',
+      'Vegan sausages from tofu',
+      73,
+    ),
+    plantBased(
+      'en:plant-based-milk-alternatives',
+      'Plant-based milk alternatives',
+      'Plant-based milk alternatives',
+      68,
+    ),
+  ],
 };
 
 /** GET https://search.openfoodfacts.org/autocomplete for a term nothing matches. */

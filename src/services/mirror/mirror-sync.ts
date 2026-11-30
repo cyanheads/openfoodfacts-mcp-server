@@ -34,12 +34,14 @@ import {
 import { acquireMirrorLock, type MirrorLock } from './mirror-lock.js';
 import {
   decodeCheckpoint,
+  ensureNutrientIndexes,
   ensureSortIndexes,
   hasProducts,
   type MirrorLoad,
   openMirrorStore,
   readMirrorLoad,
 } from './mirror-store.js';
+import { TEXT_SEARCH_RECORD_VERSION } from './record-builder.js';
 
 /**
  * Full loads are repeated this often: deltas select records by `last_modified_t`, so they never
@@ -129,9 +131,18 @@ export async function runMirrorSync(options: MirrorSyncOptions): Promise<MirrorS
        * A loaded store lacking a sort index gets it before anything else; a first load builds them
        * as it ends, after its ingest.
        */
-      if (readMirrorLoad(handle) !== undefined) {
+      const load = readMirrorLoad(handle);
+      if (load !== undefined) {
         const built = await ensureSortIndexes(handle);
         if (built.length > 0) options.log.info?.('Built the sort indexes.', { indexes: built });
+      }
+      /**
+       * Nutrient indexes too, but only over a load that filled `product_search`: on an older store
+       * they would be maintained through its record-version reload, which builds them as it ends.
+       */
+      if (load !== undefined && load.recordVersion >= TEXT_SEARCH_RECORD_VERSION) {
+        const built = await ensureNutrientIndexes(handle);
+        if (built.length > 0) options.log.info?.('Built the nutrient indexes.', { indexes: built });
       }
       const report = await sync(leased(store, lock), handle, { ...options, signal, upstream });
       analyzeOnce(handle);

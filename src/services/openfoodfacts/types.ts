@@ -251,13 +251,19 @@ export type RawTextSearchHit = {
 
 /**
  * One suggestion from GET https://search.openfoodfacts.org/autocomplete — the live taxonomy
- * resolver. `id` is the canonical tag ID (`en:hummus`) and `text` its display name; `taxonomy_name`
- * echoes which vocabulary the suggestion came from, which matters only when several are requested
- * at once. Typed optional per this file's convention that no upstream field is assumed present.
+ * resolver, as search-a-licious 2.x answers it. `id` is the canonical tag ID (`en:dairies`), `text`
+ * the name or synonym the term matched (`Milk products` for `milk`), and `name` the tag's display
+ * name (`Dairies`); `input` echoes the term and `score` ranks the suggestion. `taxonomy_name` echoes
+ * which vocabulary the suggestion came from (`categories`), which matters only when several are
+ * requested at once. Typed optional per this file's convention that no upstream field is assumed
+ * present.
  */
 export type RawTaxonomyOption = {
   id?: string;
   text?: string;
+  name?: string;
+  input?: string;
+  score?: number;
   taxonomy_name?: string;
 };
 
@@ -422,6 +428,14 @@ export type SearchParams = {
    */
   ecoscore_grade?: string | string[];
   countries_tag?: TagValue;
+  /**
+   * `true` keeps only records Open Food Facts marks `en:ingredients-completed`: a non-empty
+   * main-language `ingredients_text` holding no `?` (`compute_completeness_and_missing_tags` in
+   * Product Opener's `Products.pm`). A tag filter on every path: `states_tags` on the tag path, a
+   * `states` clause on the text path, the `states` facet on the mirror. `false` and absent send
+   * nothing.
+   */
+  ingredients_entered?: boolean;
   /**
    * Numeric per-100 g / 100 ml nutrient constraints, ANDed with every other filter. Served only by
    * the text backend — /api/v2/search documents the equivalent comparison parameters but ignores

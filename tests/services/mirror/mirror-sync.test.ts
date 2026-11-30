@@ -8,8 +8,10 @@
  * before its sweep, the as-of a reload cites while it rewrites rows (interrupted and resumed
  * included), the age and gap reloads an unchanged export ETag skips, a refresh at a path naming no
  * file refused before it opens anything, a run whose lease another run reclaimed writing nothing
- * over that run's completed state, and the record version a load records when it was resumed under
- * a newer builder (cursors written before they carried one included).
+ * over that run's completed state, the record version a load records when it was resumed under
+ * a newer builder (cursors written before they carried one included), and text search through a
+ * reload and a delta: the version-5 gate before, during, and after a reload, the searches it keeps
+ * serving, and the names index and `product_search` following a delta's name and nutrient changes.
  * @module tests/services/mirror/mirror-sync.test
  */
 
@@ -37,13 +39,16 @@ import {
   OFF_UPSTREAM,
   parseExportCursor,
 } from '@/services/mirror/mirror-ingester.js';
+import { type MirrorTagSearch, searchByTags } from '@/services/mirror/mirror-queries.js';
 import {
   decodeCheckpoint,
   encodeCheckpoint,
   indexesBrandKeys,
   indexesGreenScore,
+  indexesTextSearch,
   isMirrorReady,
   mirrorAsOf,
+  NUTRIENT_COLUMNS,
   openMirrorStore,
   readMirrorLoad,
   SORT_COLUMNS,
@@ -51,7 +56,9 @@ import {
   sortIndexName,
 } from '@/services/mirror/mirror-store.js';
 import { runMirrorSync } from '@/services/mirror/mirror-sync.js';
-import { MIRROR_RECORD_VERSION } from '@/services/mirror/record-builder.js';
+import { type MirrorTextMatch, mirrorTextMatch } from '@/services/mirror/mirror-text-query.js';
+import { buildMirrorRecord, MIRROR_RECORD_VERSION } from '@/services/mirror/record-builder.js';
+import type { IndexedNutrientKey, NutrientFilter } from '@/services/openfoodfacts/types.js';
 import { USER_AGENT as SERVER_USER_AGENT } from '@/services/openfoodfacts/user-agent.js';
 
 const USER_AGENT =
@@ -61,11 +68,13 @@ interface Line {
   code?: string;
   name?: string;
   noise?: string;
+  sugars?: number;
   t?: number;
   tags?: string[];
 }
 
-const jsonl = (lines: Line[]) => gzipSync(lines.map((line) => JSON.stringify(line)).join('\n'));
+const jsonl = (lines: readonly object[]) =>
+  gzipSync(lines.map((line) => JSON.stringify(line)).join('\n'));
 
 function products(count: number, t = 1_793_000_000, prefix = 'P'): Line[] {
   return Array.from({ length: count }, (_, i) => ({
@@ -92,6 +101,14 @@ function fakeBuilder(version = 1, onBuild?: (code: string) => void): MirrorBuild
         lastModifiedT: line.t ?? null,
         tags: line.tags ?? [],
         doc: { product_name: line.name ?? null, version },
+        names: line.name ?? null,
+        nutrients: {
+          ...(Object.fromEntries(NUTRIENT_COLUMNS.map((column) => [column, null])) as Record<
+            IndexedNutrientKey,
+            null
+          >),
+          sugars_100g: line.sugars ?? null,
+        },
       };
     },
   };
@@ -193,7 +210,7 @@ class FakeHost {
   }
 
   /** Lists a delta (newest first, as upstream does) and serves its lines. */
-  addDelta(start: number, end: number, lines: Line[]): string {
+  addDelta(start: number, end: number, lines: readonly object[]): string {
     const name = `openfoodfacts_products_${start}_${end}.json.gz`;
     this.deltas.set(name, jsonl(lines));
     this.index = [name, ...this.index];
@@ -2455,13 +2472,253 @@ describe('the record version a full load records (#98)', () => {
 
     const report = await sync('refresh', fakeBuilder(MIRROR_RECORD_VERSION));
 
-    expect(MIRROR_RECORD_VERSION).toBe(4);
+    expect(MIRROR_RECORD_VERSION).toBe(5);
     expect(report.fullLoad).toMatchObject({ reason: 'record_version', generation: 2 });
     // A record-version reload runs whatever the export: it sends no ETag check.
     expect(host.requests.filter((r) => r.method === 'HEAD')).toEqual([]);
-    expect(await versions()).toEqual({ 4: 100 });
-    expect(readMirrorLoad(await probe.raw())).toMatchObject({ recordVersion: 4 });
+    expect(await versions()).toEqual({ 5: 100 });
+    expect(readMirrorLoad(await probe.raw())).toMatchObject({ recordVersion: 5 });
     expect(await indexesBrandKeys(probe)).toBe(true);
     expect(await indexesGreenScore(probe)).toBe(true);
+    // The same reload fills the names index and product_search, builds the nutrient indexes, and
+    // leaves an index that passes FTS5's own check.
+    expect(await indexesTextSearch(probe)).toBe(true);
+    const handle = await probe.raw();
+    handle.exec("INSERT INTO products_fts(products_fts) VALUES ('integrity-check')");
+    expect(
+      handle.prepare("SELECT COUNT(*) AS n FROM products_fts WHERE products_fts MATCH 'p1'").get(),
+    ).toEqual({ n: 1 });
+    expect(handle.prepare('SELECT COUNT(*) AS n FROM product_search').get()).toEqual({ n: 100 });
+    expect(
+      handle
+        .prepare(
+          "SELECT COUNT(*) AS n FROM sqlite_schema WHERE type = 'index' AND name LIKE 'product_search_%'",
+        )
+        .get(),
+    ).toEqual({ n: 9 });
+  });
+});
+
+describe('text search through a reload and a delta (#97)', () => {
+  const T0 = 1_793_000_000;
+
+  /** The FTS5 match `query` reads as; throws for a query the mirror does not serve. */
+  function textMatch(query: string): MirrorTextMatch {
+    const match = mirrorTextMatch(query);
+    if (match === undefined) throw new Error(`${query} is not served`);
+    return match;
+  }
+
+  /** One page of a search, each product as its `key` (the fake builder's doc carries no code). */
+  async function find(
+    search: Partial<MirrorTagSearch>,
+    key: 'code' | 'product_name' = 'product_name',
+  ): Promise<{ docs: unknown[]; total: number }> {
+    const page = await searchByTags(probe, {
+      include: [],
+      exclude: [],
+      page: 1,
+      pageSize: 50,
+      ...search,
+    });
+    return { total: page.total, docs: page.docs.map((found) => found[key]) };
+  }
+
+  /** Bytes in the names index's segments, which every write to the index grows. */
+  async function namesIndexBytes(): Promise<number | undefined> {
+    return (await probe.raw())
+      .prepare<{ bytes: number }>(
+        'SELECT COALESCE(SUM(length(block)), 0) AS bytes FROM products_fts_data',
+      )
+      .get()?.bytes;
+  }
+
+  describe('the gate across a full reload', () => {
+    /**
+     * 4,500 products over ingest pages of 2,000, 2,000, and 500, popularity rising with the index:
+     * the even ones named for cookies, the odd ones for sauce, and each storing `i % 10` g of sugars.
+     */
+    const LINES: Line[] = products(4_500, T0).map((line, i) => ({
+      ...line,
+      name: `${i % 2 === 0 ? 'Chocolate cookies' : 'Soy sauce'} ${line.name}`,
+      sugars: i % 10,
+    }));
+    const named = (prefix: string, first: number, step: number) =>
+      Array.from({ length: 50 }, (_, k) => `${prefix} P${first - step * k}`);
+
+    /** Searches a mirror-served text or nutrient search makes of this export, with their answers. */
+    const SEARCHES: [Partial<MirrorTagSearch>, { docs: unknown[]; total: number }][] = [
+      // The most popular cookies: products no first page of a reload rewrites.
+      [
+        { text: textMatch('cookies') },
+        { total: 2_250, docs: named('Chocolate cookies', 4_498, 2) },
+      ],
+      // The least popular: every one of them on that first page.
+      [
+        { text: textMatch('cookies'), page: 45 },
+        { total: 2_250, docs: named('Chocolate cookies', 98, 2) },
+      ],
+      // A nutrient alone, driven from its partial index.
+      [
+        { nutrients: [{ nutrient: 'sugars', operator: 'gte', value: 9 }] },
+        { total: 450, docs: named('Soy sauce', 4_499, 10) },
+      ],
+    ];
+    const EXPECTED = SEARCHES.map(([, answer]) => answer);
+    const answers = () => Promise.all(SEARCHES.map(([search]) => find(search)));
+
+    it('keeps a version-5 store serving before, during, and after its 30-day reload, the names index untouched', async () => {
+      host.exportBody = jsonl(LINES);
+      await sync('init', fakeBuilder(5));
+      const handle = await probe.raw();
+      const bytes = await namesIndexBytes();
+      expect(await indexesTextSearch(probe)).toBe(true);
+      expect(await answers()).toEqual(EXPECTED);
+
+      // The same export republished: the last load is 30 days old and the ETag has changed.
+      handle.prepare('UPDATE mirror_load SET loaded_at = ?').run('2000-01-01T00:00:00.000Z');
+      host.etag = '"e2"';
+      await interruptedIngest('refresh', 'P02500', 5);
+
+      // Mid-load: the reload's first page is in under generation 2, and the completed load on
+      // record is still generation 1's, built at version 5.
+      expect(await stampedCount(2)).toBe(2_000);
+      expect(await stampedCount(1)).toBe(2_500);
+      expect(readMirrorLoad(handle)).toMatchObject({ generation: 1, recordVersion: 5 });
+      expect(await indexesTextSearch(probe)).toBe(true);
+      expect(await answers()).toEqual(EXPECTED);
+      expect(await namesIndexBytes()).toBe(bytes);
+
+      const report = await sync('refresh', fakeBuilder(5));
+
+      expect(report.fullLoad).toMatchObject({ reason: 'resume', generation: 2 });
+      expect(readMirrorLoad(handle)).toMatchObject({
+        generation: 2,
+        recordVersion: 5,
+        etag: '"e2"',
+      });
+      expect(await indexesTextSearch(probe)).toBe(true);
+      expect(await answers()).toEqual(EXPECTED);
+      // A reload over unchanged names leaves the segments the first load's optimize merged.
+      expect(await namesIndexBytes()).toBe(bytes);
+      handle.exec("INSERT INTO products_fts(products_fts) VALUES ('integrity-check')");
+    });
+
+    it('reads false on a version-4 store through its 4 → 5 reload, until that load completes', async () => {
+      host.exportBody = jsonl(LINES);
+      await sync('init', fakeBuilder(4));
+      expect(await indexesTextSearch(probe)).toBe(false);
+
+      await interruptedIngest('refresh', 'P02500', 5);
+
+      // Mid-load: the first page is rewritten at version 5, as the reload's cursor records, while
+      // the completed load on record is still the version-4 one.
+      const handle = await probe.raw();
+      expect(await stampedCount(2)).toBe(2_000);
+      expect(parseExportCursor((await probe.readState()).cursor)).toMatchObject({
+        generation: 2,
+        recordVersion: 5,
+      });
+      expect(readMirrorLoad(handle)).toMatchObject({ generation: 1, recordVersion: 4 });
+      expect(await indexesTextSearch(probe)).toBe(false);
+
+      const report = await sync('refresh', fakeBuilder(5));
+
+      expect(report.fullLoad).toMatchObject({ reason: 'resume', generation: 2 });
+      expect(await indexesTextSearch(probe)).toBe(true);
+      expect(await answers()).toEqual(EXPECTED);
+    });
+  });
+
+  it('follows a delta’s nutrient and name changes, writing the names index only for a name change', async () => {
+    const builder: MirrorBuilder = { MIRROR_RECORD_VERSION, buildMirrorRecord };
+    /** A schema 1004 export line storing `sugars` g per 100 g as sold. */
+    const line = (code: string, name: string, sugars: number, t: number, extra: object = {}) => ({
+      code,
+      schema_version: 1004,
+      lc: 'en',
+      product_name: name,
+      last_modified_t: t,
+      nutrition: {
+        aggregated_set: {
+          preparation: 'as_sold',
+          per: '100g',
+          nutrients: { sugars: { value: sugars, unit: 'g' } },
+        },
+      },
+      ...extra,
+    });
+    const M = T0 + 2;
+    host.exportBody = jsonl([
+      line('10000001', 'Soy sauce', 3.6, T0),
+      line('10000002', 'Chocolate cookies', 1, T0 + 1),
+      line('10000003', 'Jus orange', 9, M),
+    ]);
+    await sync('init', builder);
+    expect(await indexesTextSearch(probe)).toBe(true);
+    const handle = await probe.raw();
+
+    /** Products storing exactly `value` g of sugars, through a pair of bounds, matching `text` too. */
+    const pinned = (value: number, text?: MirrorTextMatch) => {
+      const nutrients: NutrientFilter[] = [
+        { nutrient: 'sugars', operator: 'gte', value },
+        { nutrient: 'sugars', operator: 'lte', value },
+      ];
+      return find({ nutrients, text }, 'code');
+    };
+    /** A product's sugars as its doc projects them and as `product_search` stores them. */
+    const sugarsOf = async (code: string) => ({
+      doc: ((await doc(code))?.nutriments as Record<string, number> | undefined)?.sugars_100g,
+      stored: handle
+        .prepare<{ sugars_100g: number | null }>(
+          'SELECT sugars_100g FROM product_search WHERE code = ?',
+        )
+        .get(code)?.sugars_100g,
+    });
+    for (const text of [undefined, textMatch('sauce')]) {
+      expect(await pinned(3.6, text)).toEqual({ total: 1, docs: ['10000001'] });
+    }
+    const bytes = await namesIndexBytes();
+
+    // A nutrient changes: the doc projects it as a v2 read prints it, which is what the row stores.
+    const nutrient = host.addDelta(M - 50, M + 100, [
+      line('10000001', 'Soy sauce', 2.1234567890123457, M + 50),
+    ]);
+    expect((await sync('refresh', builder)).deltasApplied).toEqual([nutrient]);
+    expect(await sugarsOf('10000001')).toEqual({ doc: 2.12345678901235, stored: 2.12345678901235 });
+    for (const text of [undefined, textMatch('sauce')]) {
+      expect(await pinned(3.6, text)).toEqual({ total: 0, docs: [] });
+      expect(await pinned(2.12345678901235, text)).toEqual({ total: 1, docs: ['10000001'] });
+    }
+    expect(
+      await find({ nutrients: [{ nutrient: 'sugars', operator: 'gt', value: 3.5 }] }, 'code'),
+    ).toEqual({ total: 1, docs: ['10000003'] });
+    expect(await namesIndexBytes()).toBe(bytes);
+
+    // A name changes: the match follows it, and only this write grows the index.
+    const rename = host.addDelta(M + 100, M + 200, [line('10000002', 'Peanut butter', 1, M + 150)]);
+    expect((await sync('refresh', builder)).deltasApplied).toEqual([rename]);
+    expect(await find({ text: textMatch('cookies') }, 'code')).toEqual({ total: 0, docs: [] });
+    expect(await find({ text: textMatch('peanut butter') }, 'code')).toEqual({
+      total: 1,
+      docs: ['10000002'],
+    });
+    expect(await sugarsOf('10000002')).toEqual({ doc: 1, stored: 1 });
+    const renamed = await namesIndexBytes();
+    expect(renamed).not.toBe(bytes);
+    handle.exec("INSERT INTO products_fts(products_fts) VALUES ('integrity-check')");
+
+    // Neither changes: the delta lands, and the index and product_search stay as they were.
+    const neither = host.addDelta(M + 200, M + 300, [
+      line('10000003', 'Jus orange', 9, M + 250, { quantity: '1 l' }),
+    ]);
+    expect((await sync('refresh', builder)).deltasApplied).toEqual([neither]);
+    expect(await doc('10000003')).toMatchObject({ quantity: '1 l' });
+    expect(await sugarsOf('10000003')).toEqual({ doc: 9, stored: 9 });
+    expect(await find({ text: textMatch('orange') }, 'code')).toEqual({
+      total: 1,
+      docs: ['10000003'],
+    });
+    expect(await namesIndexBytes()).toBe(renamed);
   });
 });

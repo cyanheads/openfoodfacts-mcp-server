@@ -6,7 +6,10 @@
  *
  * | Object | Shape | Maintained by |
  * |---|---|---|
- * | `products` | `code TEXT PRIMARY KEY` (normalized barcode); `popularity_key`, `unique_scans_n`, `created_t`, `last_modified_t` INTEGER (the `sort_by` keys, null when the record lacks one; the two dates are also the only place reads take a record's dates from, since `doc` never holds them); `generation` INTEGER (full load that last stamped the row); `record_version` INTEGER (`MIRROR_RECORD_VERSION` the row was built with); `tag_ids` TEXT (sorted JSON array of `tags.id`); `doc` TEXT (the builder's projected v2 JSON) | the framework's per-page upsert and tombstone delete |
+ * | `products` | `code TEXT PRIMARY KEY` (normalized barcode); `popularity_key`, `unique_scans_n`, `created_t`, `last_modified_t` INTEGER (the `sort_by` keys, null when the record lacks one; the two dates are also the only place reads take a record's dates from, since `doc` never holds them); `generation` INTEGER (full load that last stamped the row); `record_version` INTEGER (`MIRROR_RECORD_VERSION` the row was built with); `tag_ids` TEXT (sorted JSON array of `tags.id`); `doc` TEXT (the builder's projected v2 JSON); `names` TEXT (the names a text query matches, newline-separated, null for none); one REAL per `NUTRIENT_COLUMNS` entry (the per-100 value a nutrient constraint compares, null for none) | the framework's per-page upsert and tombstone delete |
+ * | `products_fts` (`NAMES_FTS`) | FTS5 external-content index over `products.names`, rowid = `products.rowid`, tokenizer `porter unicode61 remove_diacritics 2` | triggers on `products` insert, `names` change, and delete, each skipping a NULL or unchanged name; `optimizeNamesIndex` after a full load |
+ * | `product_search` | `rid INTEGER PRIMARY KEY` (= `products.rowid`), `code` TEXT, one REAL per `NUTRIENT_COLUMNS` entry: a match's code and nutrient values without its product row | triggers on `products` insert, nutrient change (or a row it lacks), and delete |
+ * | `product_search_<nutrient>`, one per `NUTRIENT_COLUMNS` entry | partial index `(<nutrient>) WHERE <nutrient> IS NOT NULL` on `product_search` | `ensureNutrientIndexes` in the sync process, then SQLite with `product_search` |
  * | `tags` | `id INTEGER PRIMARY KEY`, `key TEXT UNIQUE` (a `mirrorTagKey(facet, storedTag)`) | the ingester, before each page |
  * | `product_tags` | `PRIMARY KEY (tag_id, code) WITHOUT ROWID` — one posting per product per tag | triggers on `products` insert, `tag_ids` change, and delete |
  * | `mirror_load` | one row: `generation`, `loaded_at` (ISO), `record_version` (the lowest `MIRROR_RECORD_VERSION` that built its rows), `etag` (the strong ETag of the export it read; null in a row written before migration 2 added it), and `skipped_lines` (export lines it skipped as malformed or past 16 MiB) of the last completed full load | the ingester, after a full load's sweep |
@@ -16,7 +19,10 @@
  * | `products_code_sort_keys` (`SORT_KEYS_INDEX`) | index `(code, popularity_key, unique_scans_n, created_t, last_modified_t)`: a code's sort keys without its product row | the same |
  *
  * Every auxiliary table and trigger is created by migration 1, which runs on an empty file before
- * any data, and migration 2 adds `mirror_load`'s `etag` and `skipped_lines` columns. No migration
+ * any data, and migration 2 adds `mirror_load`'s `etag` and `skipped_lines` columns. Migration 3
+ * adds `products.names` and the nutrient columns, `products_fts`, `product_search`, and their
+ * triggers: on a populated store all of them start empty, and the record-version reload that
+ * `TEXT_SEARCH_RECORD_VERSION` starts fills them as it rewrites each row. No migration
  * builds an index: one built over a populated table when a process opens the store blocks the
  * serving process for minutes. The indexes above come from the sync
  * process instead, which a reader keeps reading through under WAL: a full load builds them after
@@ -40,11 +46,91 @@ import { setTimeout } from 'node:timers/promises';
 import type { MirrorStore, SqliteHandle, SyncState } from '@cyanheads/mcp-ts-core/mirror';
 import { sqliteMirrorStore } from '@cyanheads/mcp-ts-core/mirror';
 import { getServerConfig } from '@/config/server-config.js';
+import {
+  type IndexedNutrientKey,
+  indexedNutrientKey,
+  NUTRIENT_FIELDS,
+} from '@/services/openfoodfacts/types.js';
 import { type MirrorLockHolder, readMirrorLock } from './mirror-lock.js';
-import { BRAND_KEY_RECORD_VERSION, GREEN_SCORE_RECORD_VERSION } from './record-builder.js';
+import {
+  BRAND_KEY_RECORD_VERSION,
+  GREEN_SCORE_RECORD_VERSION,
+  TEXT_SEARCH_RECORD_VERSION,
+} from './record-builder.js';
 
 /** Schema version the store's migrations reach. */
-const STORE_SCHEMA_VERSION = 2;
+const STORE_SCHEMA_VERSION = 3;
+
+/** The `products` and `product_search` column of each `nutrient_filters` nutrient. */
+export const NUTRIENT_COLUMNS: readonly IndexedNutrientKey[] =
+  NUTRIENT_FIELDS.map(indexedNutrientKey);
+
+/** The FTS5 index over `products.names`. */
+export const NAMES_FTS = 'products_fts';
+
+/**
+ * How the names index splits text. `unicode61` folds case and, with `remove_diacritics 2`, every
+ * diacritic (`crème` reads `creme`); `porter` stems English and the plural endings Romance
+ * languages share with it, so `cookie` and `cookies`, `fraise` and `fraises` match alike. A Han,
+ * Kana, or Thai run has no separators for it to split on, so it stays one token; those queries are
+ * never served here (`mirror-text-query.ts`).
+ */
+const NAMES_TOKENIZER = 'porter unicode61 remove_diacritics 2';
+
+/** The partial index over `product_search` rows carrying a value for `column`. */
+export function nutrientIndexName(column: IndexedNutrientKey): string {
+  return `product_search_${column}`;
+}
+
+/** `old.<column> IS NOT new.<column>` for each nutrient column, OR-ed. */
+const NUTRIENTS_CHANGED = NUTRIENT_COLUMNS.map((c) => `old.${c} IS NOT new.${c}`).join(' OR ');
+
+/**
+ * Writes `new`'s `product_search` row. An upsert, not `INSERT OR REPLACE`: inside a trigger SQLite
+ * replaces a statement's conflict policy with the outer statement's, the framework's upsert, so a
+ * `REPLACE` would fail on the row it means to replace.
+ */
+const WRITE_PRODUCT_SEARCH = `INSERT INTO product_search(rid, code, ${NUTRIENT_COLUMNS.join(', ')}) VALUES (new.rowid, new.code, ${NUTRIENT_COLUMNS.map((c) => `new.${c}`).join(', ')})
+    ON CONFLICT(rid) DO UPDATE SET code = excluded.code, ${NUTRIENT_COLUMNS.map((c) => `${c} = excluded.${c}`).join(', ')}`;
+
+/**
+ * Migration 3: the names a text query matches and the per-100 nutrient values, their FTS5 index,
+ * and `product_search`. DDL only: a populated store gains empty structures, which the record-version
+ * reload fills row by row, so the serving process's open builds nothing.
+ */
+const TEXT_SEARCH_DDL = [
+  `CREATE VIRTUAL TABLE IF NOT EXISTS ${NAMES_FTS} USING fts5(names, content='products', content_rowid='rowid', tokenize='${NAMES_TOKENIZER}')`,
+  /**
+   * The framework's upsert rewrites every column, so each trigger is guarded as `products_tags_au`
+   * is: a NULL name is never indexed, and an unchanged one (every product on a reload over
+   * unchanged names) costs the index nothing. An external-content index deletes by the old text,
+   * which `products.names` still holds when the trigger runs.
+   */
+  `CREATE TRIGGER IF NOT EXISTS ${NAMES_FTS}_ai AFTER INSERT ON products WHEN new.names IS NOT NULL BEGIN
+    INSERT INTO ${NAMES_FTS}(rowid, names) VALUES (new.rowid, new.names);
+  END`,
+  `CREATE TRIGGER IF NOT EXISTS ${NAMES_FTS}_au AFTER UPDATE OF names ON products WHEN old.names IS NOT new.names BEGIN
+    INSERT INTO ${NAMES_FTS}(${NAMES_FTS}, rowid, names) SELECT 'delete', old.rowid, old.names WHERE old.names IS NOT NULL;
+    INSERT INTO ${NAMES_FTS}(rowid, names) SELECT new.rowid, new.names WHERE new.names IS NOT NULL;
+  END`,
+  `CREATE TRIGGER IF NOT EXISTS ${NAMES_FTS}_ad AFTER DELETE ON products WHEN old.names IS NOT NULL BEGIN
+    INSERT INTO ${NAMES_FTS}(${NAMES_FTS}, rowid, names) VALUES ('delete', old.rowid, old.names);
+  END`,
+  `CREATE TABLE IF NOT EXISTS product_search (rid INTEGER PRIMARY KEY, code TEXT NOT NULL, ${NUTRIENT_COLUMNS.map((c) => `${c} REAL`).join(', ')})`,
+  `CREATE TRIGGER IF NOT EXISTS product_search_ai AFTER INSERT ON products BEGIN
+    ${WRITE_PRODUCT_SEARCH};
+  END`,
+  /**
+   * A row a store built before migration 3 holds has no `product_search` row until its first
+   * rewrite, whatever its values, so the guard also asks for the row itself.
+   */
+  `CREATE TRIGGER IF NOT EXISTS product_search_au AFTER UPDATE ON products WHEN ${NUTRIENTS_CHANGED} OR NOT EXISTS (SELECT 1 FROM product_search WHERE rid = new.rowid) BEGIN
+    ${WRITE_PRODUCT_SEARCH};
+  END`,
+  `CREATE TRIGGER IF NOT EXISTS product_search_ad AFTER DELETE ON products BEGIN
+    DELETE FROM product_search WHERE rid = old.rowid;
+  END`,
+] as const;
 
 /** The auxiliary tables and the triggers that keep `product_tags` in step with `products.tag_ids`. */
 const AUXILIARY_DDL = [
@@ -87,40 +173,52 @@ export function sortIndexName(column: SortColumn): string {
 /** The index giving a code's sort keys without its product row: `code`, then every sort column. */
 export const SORT_KEYS_INDEX = 'products_code_sort_keys';
 
-/** Each index `ensureSortIndexes` builds, by name, with its column list. */
+/** Each index `ensureSortIndexes` builds, by name, with the `ON` clause that defines it. */
 const SORT_INDEXES: ReadonlyMap<string, string> = new Map([
   ...SORT_COLUMNS.map((column): [string, string] => [
     sortIndexName(column),
-    `${column} DESC, code`,
+    `ON products(${column} DESC, code)`,
   ]),
-  [SORT_KEYS_INDEX, `code, ${SORT_COLUMNS.join(', ')}`],
+  [SORT_KEYS_INDEX, `ON products(code, ${SORT_COLUMNS.join(', ')})`],
 ]);
 
 /**
- * Builds each sort index the store lacks, `SORT_KEYS_INDEX` included, one at a time, and returns
- * the names it built. A build reads every product and holds the write lock while it runs, so only
- * the sync process calls this (readers keep reading under WAL). Between builds it yields to the
- * event loop, which lets the sync lock's heartbeat renew.
+ * Builds each index of `indexes` (name to the `ON` clause that defines it) the store lacks, one at
+ * a time, and returns the names it built. Between builds it yields to the event loop, which lets
+ * the sync lock's heartbeat renew.
  */
-export async function ensureSortIndexes(handle: SqliteHandle): Promise<string[]> {
+async function buildMissingIndexes(
+  handle: SqliteHandle,
+  indexes: Iterable<readonly [name: string, definition: string]>,
+): Promise<string[]> {
   const exists = handle.prepare<{ found: number }>(
     "SELECT 1 AS found FROM sqlite_schema WHERE type = 'index' AND name = ?",
   );
   const built: string[] = [];
-  for (const [name, columns] of SORT_INDEXES) {
+  for (const [name, definition] of indexes) {
     if (exists.get(name) != null) continue;
     if (built.length > 0) await setTimeout(0);
-    handle.exec(`CREATE INDEX ${name} ON products(${columns})`);
+    handle.exec(`CREATE INDEX ${name} ${definition}`);
     built.push(name);
   }
   return built;
 }
 
 /**
+ * Builds each sort index the store lacks, `SORT_KEYS_INDEX` included, one at a time, and returns
+ * the names it built. A build reads every product and holds the write lock while it runs, so only
+ * the sync process calls this (readers keep reading under WAL).
+ */
+export function ensureSortIndexes(handle: SqliteHandle): Promise<string[]> {
+  return buildMissingIndexes(handle, SORT_INDEXES);
+}
+
+/**
  * How long the serving store's open, and each statement it runs, waits on another connection's
- * lock. The open writes (the framework's schema statements end in an `INSERT OR IGNORE` of the
- * sync-state row), so it queues behind a sync's write transaction, and SQLite waits synchronously:
- * every caller of the serving process waits with it, on every call until an open succeeds. Under
+ * lock. An open of a store at its schema version writes nothing and opens past a sync's write
+ * transaction; one that must write (migration 2's two `ALTER`s on a store built before it) queues
+ * behind it, and SQLite waits synchronously: every caller of the serving process waits with it, on
+ * every call until an open succeeds. Under
  * the framework's 5 s, an open that met a long hold, such as the sort index builds (4 min for all
  * five on the full export), held the process 5.2 s per call before reading live. A page
  * transaction held the lock 0.32–0.54 s on a store of records twice the export's average size, so
@@ -155,6 +253,9 @@ export function openMirrorStore(path: string, busyTimeoutMs?: number): MirrorSto
       record_version: 'INTEGER',
       tag_ids: 'TEXT',
       doc: 'TEXT',
+      // After `doc`, where migration 3's `ALTER`s append them on an older store: one layout for both.
+      names: 'TEXT',
+      ...Object.fromEntries(NUTRIENT_COLUMNS.map((column) => [column, 'REAL' as const])),
     },
     version: STORE_SCHEMA_VERSION,
     migrations: [
@@ -174,8 +275,52 @@ export function openMirrorStore(path: string, busyTimeoutMs?: number): MirrorSto
           );
         },
       },
+      {
+        version: 3,
+        up(handle) {
+          // A fresh store's declarative DDL already made the columns; an older one gains them.
+          const present = new Set(
+            handle
+              .prepare<{ name: string }>("SELECT name FROM pragma_table_info('products')")
+              .all()
+              .map(({ name }) => name),
+          );
+          for (const [column, type] of [
+            ['names', 'TEXT'],
+            ...NUTRIENT_COLUMNS.map((c) => [c, 'REAL']),
+          ] as const) {
+            if (!present.has(column))
+              handle.exec(`ALTER TABLE products ADD COLUMN ${column} ${type}`);
+          }
+          for (const statement of TEXT_SEARCH_DDL) handle.exec(statement);
+        },
+      },
     ],
   });
+}
+
+/**
+ * Builds each partial nutrient index `product_search` lacks, one per `NUTRIENT_COLUMNS` entry over
+ * the rows carrying that nutrient, and returns the names it built. Like `ensureSortIndexes`, only
+ * the sync process calls it, and it yields to the event loop between builds.
+ */
+export function ensureNutrientIndexes(handle: SqliteHandle): Promise<string[]> {
+  return buildMissingIndexes(
+    handle,
+    NUTRIENT_COLUMNS.map((column) => [
+      nutrientIndexName(column),
+      `ON product_search(${column}) WHERE ${column} IS NOT NULL`,
+    ]),
+  );
+}
+
+/**
+ * Merges the names index into one segment (FTS5 `optimize`). A load writes the index a page at a
+ * time, each page its own segment, and FTS5's automatic merges leave several levels behind, which
+ * every match then reads; one merge after the load leaves the fewest. Sync process only.
+ */
+export function optimizeNamesIndex(handle: SqliteHandle): void {
+  handle.exec(`INSERT INTO ${NAMES_FTS}(${NAMES_FTS}) VALUES ('optimize')`);
 }
 
 let servingStore: MirrorStore | undefined;
@@ -321,6 +466,19 @@ export async function indexesGreenScore(store: MirrorStore): Promise<boolean> {
 export async function indexesBrandKeys(store: MirrorStore): Promise<boolean> {
   const load = readMirrorLoad(await store.raw());
   return load !== undefined && load.recordVersion >= BRAND_KEY_RECORD_VERSION;
+}
+
+/**
+ * Whether the store serves a search carrying a text query, a nutrient constraint, or the `states`
+ * facet: its last completed full load was built at `TEXT_SEARCH_RECORD_VERSION` or later. Until
+ * such a load completes some rows lack their names, nutrient values, and state (every row of an
+ * older load, and the rows a reload part-way through has not rewritten yet), so such a search would
+ * miss products. A reload of a store already at that version keeps it serving: the load it
+ * replaces stays the last completed one until it completes.
+ */
+export async function indexesTextSearch(store: MirrorStore): Promise<boolean> {
+  const load = readMirrorLoad(await store.raw());
+  return load !== undefined && load.recordVersion >= TEXT_SEARCH_RECORD_VERSION;
 }
 
 /** What `mirror:status` and `mirror:verify` print. */

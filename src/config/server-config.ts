@@ -9,10 +9,10 @@ import { parseEnvConfig } from '@cyanheads/mcp-ts-core/config';
 /**
  * Rate-limit defaults sit at the per-IP ceilings Open Food Facts publishes, not above them: 15
  * req/min for product reads (`GET /api/v2/product/…`) and 10 req/min for search
- * (`GET /api/v2/search`). The documented consequence of exceeding either is an IP ban rather than a
- * throttle, so there is no headroom to spend. A shared outbound IP needs a lower number than the
- * published one — that is what the env vars are for, alongside operators running their own Product
- * Opener instance who can raise them.
+ * (`GET /api/v2/search`, which only tag-only searches call). The documented consequence of
+ * exceeding either is an IP ban rather than a throttle, so there is no headroom to spend. A shared
+ * outbound IP needs a lower number than the published one — that is what the env vars are for,
+ * alongside operators running their own Product Opener instance who can raise them.
  *
  * Each number counts upstream HTTP requests, not tool calls: a slot is charged per attempt from
  * inside the retry boundary, so a retried request spends its own slot and the configured figure is
@@ -20,9 +20,10 @@ import { parseEnvConfig } from '@cyanheads/mcp-ts-core/config';
  * retries stop and the caller gets the declared `rate_limited` failure with the wait until a slot
  * frees.
  *
- * The taxonomy tier is covered by neither published figure: it calls search.openfoodfacts.org
- * (search-a-licious), a separate deployment the published limits do not name and for which no limit
- * is documented. Its default matches the search tier as a conservative stand-in.
+ * The taxonomy and text-search tiers are covered by neither published figure: both call
+ * search.openfoodfacts.org (search-a-licious), a separate deployment the published limits do not
+ * name and for which no limit is documented. Each defaults to the search tier's figure as a
+ * conservative stand-in, so by default that host sees at most 20 requests a minute from this server.
  */
 const ServerConfigSchema = z.object({
   baseUrl: z
@@ -40,7 +41,15 @@ const ServerConfigSchema = z.object({
     .int()
     .min(1)
     .default(10)
-    .describe('Search rate limit (requests/min)'),
+    .describe('Tag-only search rate limit (requests/min), for /api/v2/search'),
+  rateLimitTextSearch: z.coerce
+    .number()
+    .int()
+    .min(1)
+    .default(10)
+    .describe(
+      'Text search rate limit (requests/min), for search.openfoodfacts.org: searches carrying a query, nutrient filters, or an ingredient filter, and the text index date probe',
+    ),
   rateLimitTaxonomy: z.coerce
     .number()
     .int()
@@ -69,6 +78,7 @@ export function getServerConfig(): ServerConfig {
     baseUrl: 'OFF_BASE_URL',
     rateLimitProduct: 'OFF_RATE_LIMIT_PRODUCT',
     rateLimitSearch: 'OFF_RATE_LIMIT_SEARCH',
+    rateLimitTextSearch: 'OFF_RATE_LIMIT_TEXT_SEARCH',
     rateLimitTaxonomy: 'OFF_RATE_LIMIT_TAXONOMY',
     mirrorPath: 'OFF_MIRROR_PATH',
   });

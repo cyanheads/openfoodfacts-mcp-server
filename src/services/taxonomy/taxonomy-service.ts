@@ -17,6 +17,7 @@ import {
 } from '@/services/openfoodfacts/openfoodfacts-service.js';
 import { untilCancelled } from '@/utils/until-cancelled.js';
 import { brandKeys } from './brand-keys.js';
+import { streamSafeNfc } from './stream-safe.js';
 import { LANGUAGE_PREFIX, tagIdOf } from './tag-id.js';
 
 export type TaxonomyEntry = {
@@ -58,11 +59,11 @@ type SampledFacet = Exclude<Facet, 'ingredients'>;
 /**
  * Offline sample of each `SampledFacet`, and the whole vocabulary for the two fixed facets. For
  * the live facets this is a small, hand-maintained slice of a much larger upstream taxonomy — it is
- * merged ahead of live suggestions rather than replaced by them, because the autocomplete endpoint
- * matches on display names and answers an E-number query with unrelated E-numbers, so `additives`
- * searches that resolve correctly here would regress on a live-only path. The one exception is the
- * tag the term itself names (`confirmedTag`), which leads the list from whichever source supplied
- * it: a small limit would otherwise cut it behind sample entries that merely contain the term.
+ * merged ahead of live suggestions rather than replaced by them: its entries answer the human terms
+ * their aliases carry, in a hand-kept order, and keep answering when the live lookup fails. The one
+ * exception is the tag the term itself names (`confirmedTag`), which leads the list from whichever
+ * source supplied it: a small limit would otherwise cut it behind sample entries that merely
+ * contain the term.
  *
  * Every ID here is a top-level key in the published taxonomy dumps
  * (https://static.openfoodfacts.org/data/taxonomies/). A synonym or singular form is not an error
@@ -318,22 +319,69 @@ const TAXONOMY: Record<SampledFacet, EmbeddedEntry[]> = {
 /* -------------------------------------------------------------------------- */
 
 /**
- * search-a-licious taxonomy name per facet. `nova_groups` and `nutrition_grades` have no live
- * counterpart — the autocomplete endpoint serves no such taxonomy and answers HTTP 200 with an
- * empty option list when named one — and both vocabularies are closed and complete above, so the
- * embedded entries are the whole truth for them rather than a sample.
+ * search-a-licious taxonomy name per facet: the plural names its 2.x configuration declares
+ * (`data/config/openfoodfacts.yml`). The autocomplete answers a name it does not serve — the
+ * singular names 1.x used among them — with HTTP 200 and an empty option list, so a rename reads as
+ * every term missing; `vocabularyAnswers` tells that apart from a genuine miss. 2.x also lists a
+ * `nova_groups` taxonomy, but `nova_groups` and `nutrition_grades` stay embedded: both vocabularies
+ * are closed and complete above, so the embedded entries are the whole truth for them rather than
+ * a sample, and a lookup would only add a request.
  */
 const LIVE_TAXONOMY_NAME = {
-  categories: 'category',
-  labels: 'label',
-  allergens: 'allergen',
-  additives: 'additive',
-  countries: 'country',
-  ingredients: 'ingredient',
+  categories: 'categories',
+  labels: 'labels',
+  allergens: 'allergens',
+  additives: 'additives',
+  countries: 'countries',
+  ingredients: 'ingredients',
 } as const satisfies Partial<Record<Facet, string>>;
 
 /** A facet the live autocomplete serves, and so one whose values `canonicalizeTag` confirms. */
 export type LiveFacet = keyof typeof LIVE_TAXONOMY_NAME;
+
+/**
+ * A term each live facet's vocabulary holds, which `vocabularyAnswers` asks for when a lookup
+ * comes back empty. Live 2026-11-30, each answers one option: `en:skyrs`, `en:demeter`, `en:kiwi`,
+ * `en:e171`, `en:kenya`, `en:inulin`.
+ */
+const KNOWN_TERM = {
+  categories: 'skyr',
+  labels: 'demeter',
+  allergens: 'kiwi',
+  additives: 'e171',
+  countries: 'kenya',
+  ingredients: 'inulin',
+} as const satisfies Record<LiveFacet, string>;
+
+/**
+ * How long a facet's verdict — its vocabulary answers, or answers nothing even for its
+ * `KNOWN_TERM` — stands before an empty lookup checks again. It caps the check at one request per
+ * facet per period, and bounds how long a vocabulary that stops answering after a check (or after
+ * any answer) has its empty lookups read as genuine misses.
+ */
+const VOCABULARY_VERDICT_TTL_MS = 5 * 60_000;
+
+/**
+ * One live suggestion: `name` is the tag's display name, and `text`, present when the term matched
+ * one of the tag's synonyms rather than its name, is that synonym (`en:dairies` is named "Dairies"
+ * and answers `milk` by "Milk products"). Browsing lists `name`; the accept rule and the match
+ * rule (`holds`) read the text the term matched.
+ */
+type LiveSuggestion = TaxonomyEntry & { text?: string };
+
+/**
+ * What the no-match notice adds for a facet whose tag IDs take a form a term may not, live
+ * 2026-11-30: categories mostly plural, ingredients singular, additives E-numbers. The other facets
+ * get the matching advice alone.
+ */
+const NO_MATCH_HINT: Partial<Record<LiveFacet, string>> = {
+  categories: 'many category tags are plural ("kombucha" resolves to en:kombuchas)',
+  ingredients: 'ingredient IDs are singular ("oats" finds nothing, "oat" resolves to en:oat)',
+  additives: 'additives are listed by E-number ("e171" resolves to en:e171)',
+};
+
+/** The name or synonym a live suggestion's term matched. */
+const matchedText = (suggestion: LiveSuggestion): string => suggestion.text ?? suggestion.name;
 
 function isLiveFacet(facet: Facet): facet is LiveFacet {
   return facet in LIVE_TAXONOMY_NAME;
@@ -349,20 +397,95 @@ function sampleOf(facet: LiveFacet): readonly EmbeddedEntry[] {
 }
 
 /**
- * The facet's documented match rule: case-insensitive substring against tag ID, display name, or —
- * for embedded entries — one of the human synonyms the canonical ID does not spell out.
+ * Letters search-a-licious 2.x's `asciifolding` filter folds that Unicode decomposition leaves
+ * whole, each to what it becomes: live 2026-11-30 `boeuf` answers "Bœufs bourguignons". A `Map`,
+ * since the text it is read for comes from the caller.
  */
-function matchesTerm(entry: EmbeddedEntry, term: string): boolean {
-  const needle = term.toLowerCase();
+const LETTER_FOLDS: ReadonlyMap<string, string> = new Map([
+  ['œ', 'oe'],
+  ['æ', 'ae'],
+  ['ß', 'ss'],
+  ['ø', 'o'],
+  ['ł', 'l'],
+  ['đ', 'd'],
+]);
+
+/** Any letter `LETTER_FOLDS` folds. */
+const FOLDED_LETTER = new RegExp(`[${[...LETTER_FOLDS.keys()].join('')}]`, 'g');
+
+/**
+ * Text as search-a-licious 2.x compares a term with a tag's name or synonym, its words kept apart:
+ * lowercased, accents and other combining marks dropped, the `LETTER_FOLDS` letters folded, and
+ * each run of characters other than letters and digits read as one space — live 2026-11-30 `creme`
+ * answers "crème anglaise", and `plant based sausage with tofu vegan` answers "Plant-based sausage
+ * with tofu (vegan)". Each character is decomposed on its own, which keeps the cost linear in the
+ * text's length.
+ */
+function folded(text: string): string {
+  return text
+    .toLowerCase()
+    .replace(/[^\p{ASCII}]/gu, (char) => char.normalize('NFD'))
+    .replace(/\p{M}/gu, '')
+    .replace(FOLDED_LETTER, (letter) => LETTER_FOLDS.get(letter) ?? letter)
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')
+    .trim();
+}
+
+/**
+ * A search term as the match rule reads it: its `folded` words, and the same with the spaces
+ * between them dropped, as 2.x compares — live 2026-11-30 `plantbased` answers what `plant based`
+ * does, and `e 171` answers en:e171.
+ */
+type MatchTerm = { words: string; joined: string };
+
+function matchTerm(term: string): MatchTerm {
+  const words = folded(term);
+  return { words, joined: words.replaceAll(' ', '') };
+}
+
+/**
+ * The match rule, one for the offline sample and the live answer: `text` holds the term when, both
+ * `folded`, the term is a substring of it, or, with the spaces dropped from both, the text runs on
+ * with the term from the start of one of its words. So `creme` holds in "Crème brûlée" and
+ * `plantbased` in "Plant-based foods", while `sand` does not hold in "Fruits and vegetables", which
+ * only a join inside a word would give. A term that folds to no letter or digit holds nowhere.
+ * Wider than the accept rule (`confirmedTag`): it decides what is listed, never what is confirmed.
+ */
+function holds(text: string, term: MatchTerm): boolean {
+  if (!term.joined) return false;
+  const words = folded(text);
+  if (words.includes(term.words)) return true;
+  const joined = words.replaceAll(' ', '');
+  let start = 0;
+  for (const word of words.split(' ')) {
+    if (joined.startsWith(term.joined, start)) return true;
+    start += word.length;
+  }
+  return false;
+}
+
+/**
+ * The facet's documented match rule for an embedded entry: `holds` against tag ID, display name,
+ * or one of the human synonyms the canonical ID does not spell out.
+ */
+function matchesTerm(entry: EmbeddedEntry, term: MatchTerm): boolean {
   return (
-    entry.id.toLowerCase().includes(needle) ||
-    entry.name.toLowerCase().includes(needle) ||
-    (entry.aliases?.some((alias) => alias.toLowerCase().includes(needle)) ?? false)
+    holds(entry.id, term) ||
+    holds(entry.name, term) ||
+    (entry.aliases?.some((alias) => holds(alias, term)) ?? false)
   );
+}
+
+/** The same rule for a live suggestion: against its tag ID or the name or synonym it matched. */
+function matchesLive(suggestion: LiveSuggestion, term: MatchTerm): boolean {
+  return holds(suggestion.id, term) || holds(matchedText(suggestion), term);
 }
 
 /** Public projection: aliases widen what resolves, never what the caller is handed. */
 const toTag = ({ aliases: _aliases, ...tag }: EmbeddedEntry): TaxonomyEntry => tag;
+
+/** A live suggestion as browsing lists it: its tag ID and display name. */
+const toListed = ({ id, name }: LiveSuggestion): TaxonomyEntry => ({ id, name });
 
 /**
  * Stable-sorts the live suggestions whose ID is the term itself as a tag — `en:<slug>`,
@@ -385,19 +508,21 @@ function rankExactTagFirst(live: TaxonomyEntry[], term: string): TaxonomyEntry[]
 
 /**
  * The tags led by the `confirmed` one, the rest keeping their order. A tag the list holds moves to
- * the front. One the substring gate dropped is added there as the `sample` lists it, or else as the
- * live answer did: the accept rule reads hyphens as spaces while the gate reads the term as typed,
- * so `plant based milk alternatives` confirms a tag whose ID and name both spell it with hyphens.
+ * the front. One the match rule (`holds`) dropped is added there as the `sample` lists it, or else
+ * as the live answer did: the accept rule reads a value as Product Opener builds a tag ID from it,
+ * which drops some characters the match rule keeps, so `½ semi skimmed milk` confirms
+ * en:semi-skimmed-milk, which holds no fraction sign.
  */
 function confirmedFirst(
   tags: TaxonomyEntry[],
-  confirmed: TaxonomyEntry | undefined,
+  confirmed: LiveSuggestion | undefined,
   sample: readonly EmbeddedEntry[],
 ): TaxonomyEntry[] {
   if (!confirmed) return tags;
   const held = tags.find((tag) => tag.id === confirmed.id);
   if (held) return [held, ...tags.filter((tag) => tag !== held)];
-  return [toTag(sample.find((entry) => entry.id === confirmed.id) ?? confirmed), ...tags];
+  const embedded = sample.find((entry) => entry.id === confirmed.id);
+  return [embedded ? toTag(embedded) : toListed(confirmed), ...tags];
 }
 
 /* -------------------------------------------------------------------------- */
@@ -458,19 +583,25 @@ function lookupFailure(error: unknown): LookupFailure {
  * The notice for a search the live lookup failed, so answered from the offline sample, or with
  * nothing for a facet that has none; `listed` says which. Only an unavailable vocabulary is blamed
  * on the vocabulary, with the failure's own message: a spent budget sent nothing, and a 429 is a
- * limit to wait out. Each names its wait when one is known.
+ * limit to wait out. Each names its wait when one is known. `afterEmpty` marks a failure of the
+ * check that follows an empty answer (`vocabularyAnswers`): the term's own lookup was sent and
+ * answered nothing, and what went unchecked is whether the vocabulary answers at all.
  */
 function fallbackNotice(
   failure: LookupFailure,
   facet: string,
   message: string,
   listed: string,
+  afterEmpty: boolean,
 ): string {
+  const unchecked = afterEmpty
+    ? `the live ${facet} vocabulary, which answered nothing for this term, could not be checked against a term it holds`
+    : `the live ${facet} vocabulary went unchecked`;
   switch (failure.cause) {
     case 'budget_spent':
-      return `This server's own per-minute taxonomy budget is spent, so nothing was sent to Open Food Facts and the live ${facet} vocabulary went unchecked. ${listed} A lookup slot frees in about ${failure.retryAfter} s; retry then for an authoritative answer.`;
+      return `This server's own per-minute taxonomy budget is spent, so ${afterEmpty ? '' : 'nothing was sent to Open Food Facts and '}${unchecked}. ${listed} A lookup slot frees in about ${failure.retryAfter} s; retry then for an authoritative answer.`;
     case 'rate_limited':
-      return `Open Food Facts is rate-limiting this server's taxonomy lookups (HTTP 429), so the live ${facet} vocabulary went unchecked. ${listed} ${failure.retryAfter === undefined ? 'Retry in about a minute for an authoritative answer.' : `Open Food Facts asked for a wait of ${failure.retryAfter} s; retry then for an authoritative answer.`}`;
+      return `Open Food Facts is rate-limiting this server's taxonomy lookups (HTTP 429), so ${unchecked}. ${listed} ${failure.retryAfter === undefined ? 'Retry in about a minute for an authoritative answer.' : `Open Food Facts asked for a wait of ${failure.retryAfter} s; retry then for an authoritative answer.`}`;
     case 'unavailable':
       return `The live Open Food Facts ${facet} vocabulary could not be reached or gave no usable answer (${message}). ${listed} Retry for an authoritative answer.`;
     default: {
@@ -510,7 +641,7 @@ export function brandLiveIds(value: string): [string, ...string[]] {
  */
 function withFinalSigma(text: string, toId: (text: string) => string): [string] | [string, string] {
   const id = toId(text);
-  const finalSigma = toId(text.normalize('NFC').toLowerCase());
+  const finalSigma = toId(streamSafeNfc(text).toLowerCase());
   return finalSigma === id ? [id] : [id, finalSigma];
 }
 
@@ -595,9 +726,10 @@ function acceptKey(trimmed: string): AcceptKey {
  * `canonicalizeTag` and `search()` both settle on it, so the tag browsing lists first is the one a
  * filter on the same value resolves to. In order: an entry of the offline `sample` whose ID is one
  * of the value's `ids` or whose name equals the value's; then, from the `live` answer, an entry
- * whose ID is one of them, the normalized one first, one whose name does — the autocomplete's
- * `text`, the synonym it matched — and one whose ID is the normalized value's plural. Embedded
- * aliases take no part: they are wider than upstream synonyms.
+ * whose ID is one of them, the normalized one first, one whose matched text equals it — the
+ * autocomplete's `text`, the synonym the term matched, never the display name — and one whose ID
+ * is the normalized value's plural. Embedded aliases take no part: they are wider than upstream
+ * synonyms.
  *
  * The plural rule is live-only because the autocomplete answers `nut` with
  * `{id: en:nuts, text: Nuts}`, whose name is the plural, while Product Opener canonicalizes
@@ -609,10 +741,10 @@ function acceptKey(trimmed: string): AcceptKey {
 function confirmedTag(
   key: AcceptKey,
   sample: readonly TaxonomyEntry[],
-  live: readonly TaxonomyEntry[] = [],
-): TaxonomyEntry | undefined {
-  const named = (entry: TaxonomyEntry) => comparableName(entry.name) === key.name;
-  const sampled = sample.find((entry) => key.ids.includes(entry.id) || named(entry));
+  live: readonly LiveSuggestion[] = [],
+): LiveSuggestion | undefined {
+  const named = (text: string) => comparableName(text) === key.name;
+  const sampled = sample.find((entry) => key.ids.includes(entry.id) || named(entry.name));
   if (sampled) return sampled;
 
   const plurals = new Set([
@@ -621,7 +753,7 @@ function confirmedTag(
   ]);
   return (
     key.ids.map((id) => live.find((entry) => entry.id === id)).find(Boolean) ??
-    live.find(named) ??
+    live.find((entry) => named(matchedText(entry))) ??
     live.find((entry) => plurals.has(entry.id))
   );
 }
@@ -635,6 +767,36 @@ type LiveLookupValue = {
   term: string;
   key: AcceptKey;
 };
+
+/**
+ * Whether a facet's vocabulary answers, as `vocabularyAnswers` settles it after an empty lookup:
+ * `answers` — it does, so the empty lookup is a genuine miss; `silent` — it answered nothing even
+ * for its `KNOWN_TERM`; `failed` — the check itself could not be made, with why.
+ */
+type VocabularyCheck =
+  | { status: 'answers' }
+  | { status: 'silent' }
+  | { status: 'failed'; failure: LookupFailure; message: string };
+
+/** The check a caller's lookup deadline left no time for: nothing is sent. */
+const CHECK_OUT_OF_TIME: VocabularyCheck = {
+  status: 'failed',
+  failure: { cause: 'unavailable' },
+  message: 'the lookup deadline ran out before the vocabulary could be checked',
+};
+
+/**
+ * A live lookup as `canonicalizeTag` and `search()` both read it: `answered`, with its suggestions
+ * (an empty list only when the vocabulary is known to answer); or not, with the failure and its
+ * message — `failed` when the lookup itself failed, `unchecked` when it answered nothing and the
+ * check that follows could not be made, `silent` when that check answered nothing too.
+ */
+type LiveAnswer =
+  | { status: 'answered'; suggestions: LiveSuggestion[] }
+  | { status: 'failed' | 'unchecked' | 'silent'; failure: LookupFailure; message: string };
+
+const errorMessage = (error: unknown): string =>
+  error instanceof Error ? error.message : String(error);
 
 /**
  * Most resolutions kept in process. Keys are caller-supplied values, so the cache is bounded and
@@ -660,9 +822,10 @@ export type TaxonomySearchResult = {
   /**
    * Agent-facing caveat about how this answer was produced — that the vocabulary listed is the
    * offline sample, or that a facet with none lists nothing without a search term, that the live
-   * vocabulary went unchecked and why (unreachable or no usable answer, Open Food Facts
-   * rate-limiting this server, or this server's own taxonomy budget spent, with the wait when one
-   * is known), or that nothing matched. Absent when the live resolution answered normally.
+   * vocabulary went unchecked and why (unreachable or no usable answer, an answer of nothing even
+   * for a term it holds, Open Food Facts rate-limiting this server, or this server's own taxonomy
+   * budget spent, with the wait when one is known), or that nothing matched. Absent when the live
+   * resolution answered normally.
    */
   notice?: string;
 };
@@ -676,6 +839,14 @@ export class TaxonomyService {
   private readonly canonicalCache = new Map<string, CanonicalTag>();
   /** Live lookups in flight, keyed as `canonicalCache` is, removed once each settles. */
   private readonly inFlightLookups = new Map<string, Promise<CanonicalTag>>();
+  /**
+   * Per facet, whether its vocabulary answers and since when: set by the check after an empty
+   * lookup, and to answering by any lookup that answers something. Read for
+   * `VOCABULARY_VERDICT_TTL_MS`.
+   */
+  private readonly vocabularyVerdicts = new Map<LiveFacet, { answers: boolean; at: number }>();
+  /** The `vocabularyAnswers` check in flight per facet, removed once it settles. */
+  private readonly inFlightChecks = new Map<LiveFacet, Promise<VocabularyCheck>>();
 
   constructor(private readonly off: OpenFoodFactsService) {}
 
@@ -692,12 +863,14 @@ export class TaxonomyService {
    * Throws only when the caller cancels (`ctx.signal` aborted), so a cancellation ends the call
    * rather than reading as a failed lookup. Anything nothing confirms comes back normalized the way
    * Product Opener would store it, with the reason, and a failed lookup with its cause and any known
-   * wait (see `LookupFailure`). Settled answers are cached in process per facet
+   * wait (see `LookupFailure`). An empty answer is a `no_match` only once the facet's vocabulary is
+   * known to answer (`vocabularyAnswers`); when it answers nothing even for a term it holds, the
+   * lookup failed, `unavailable`. Settled answers are cached in process per facet
    * and value, bounded at `MAX_CANONICAL_CACHE_ENTRIES`; a failed lookup is not, so the next search
    * retries it.
-   * Concurrent calls for one value share a single lookup, and each call's lookup ends within
-   * `TAXONOMY_RETRY_DEADLINE_MS` of the call, a restarted one included. A live lookup spends the
-   * taxonomy budget, not the search budget.
+   * Concurrent calls for one value share a single lookup, and each call's lookup, the check after
+   * an empty answer included, ends within `TAXONOMY_RETRY_DEADLINE_MS` of the call, a restarted one
+   * included. A live lookup spends the taxonomy budget, not the search budget.
    */
   async canonicalizeTag(facet: LiveFacet, value: string, ctx: Context): Promise<CanonicalTag> {
     const deadlineAt = Date.now() + TAXONOMY_RETRY_DEADLINE_MS;
@@ -753,8 +926,7 @@ export class TaxonomyService {
      * A joiner is left nothing only by a cancellation landing at its owner's deadline; a request
      * then could not be answered in time, so none is sent.
      */
-    const remainingMs = deadlineAt - Date.now();
-    if (remainingMs <= 0) {
+    if (deadlineAt - Date.now() <= 0) {
       return {
         value: value.key.normalized,
         resolution: 'normalized',
@@ -762,7 +934,7 @@ export class TaxonomyService {
         cause: 'unavailable',
       };
     }
-    const lookup = this.resolveLive(facet, value, cacheKey, remainingMs, ctx);
+    const lookup = this.resolveLive(facet, value, cacheKey, deadlineAt, ctx);
     this.inFlightLookups.set(cacheKey, lookup);
     try {
       return await lookup;
@@ -772,39 +944,44 @@ export class TaxonomyService {
   }
 
   /**
-   * The live half of `canonicalizeTag`: one autocomplete lookup, the accept rule
+   * The live half of `canonicalizeTag`: one autocomplete lookup (`liveAnswer`), the accept rule
    * (`confirmedTag`) over the sample and its answer, and the cache write for a settled answer.
    */
   private async resolveLive(
     facet: LiveFacet,
     value: LiveLookupValue,
     cacheKey: string,
-    deadlineMs: number,
+    deadlineAt: number,
     ctx: Context,
   ): Promise<CanonicalTag> {
     const { trimmed, term, key } = value;
     const { normalized } = key;
-    let live: TaxonomyEntry[];
-    try {
-      live = await this.off.suggestTaxonomy(LIVE_TAXONOMY_NAME[facet], term, ctx, deadlineMs);
-    } catch (error) {
-      // A caller that went away ends the call as cancelled; only an upstream failure degrades.
-      if (ctx.signal.aborted) throw error;
-      const failure = lookupFailure(error);
-      ctx.log.warning(
-        'Tag value could not be checked against the live vocabulary — sending it normalized',
-        {
-          facet,
-          value: trimmed,
-          sent: normalized,
-          cause: failure.cause,
-          error: error instanceof Error ? error.message : String(error),
-        },
-      );
+    const answer = await this.liveAnswer(facet, term, deadlineAt, ctx);
+    if (answer.status !== 'answered') {
+      const { failure } = answer;
+      const details = {
+        facet,
+        value: trimmed,
+        sent: normalized,
+        cause: failure.cause,
+        error: answer.message,
+      };
+      if (answer.status === 'silent') {
+        ctx.log.error(
+          'The live vocabulary answered nothing, even for a term it holds — sending the tag value normalized as unchecked, not as matching no tag',
+          undefined,
+          details,
+        );
+      } else {
+        ctx.log.warning(
+          'Tag value could not be checked against the live vocabulary — sending it normalized',
+          details,
+        );
+      }
       return { value: normalized, resolution: 'normalized', reason: 'lookup_failed', ...failure };
     }
 
-    const confirmed = confirmedTag(key, sampleOf(facet), live);
+    const confirmed = confirmedTag(key, sampleOf(facet), answer.suggestions);
     const resolved: CanonicalTag = confirmed
       ? { value: confirmed.id, resolution: 'vocabulary' }
       : { value: normalized, resolution: 'normalized', reason: 'no_match' };
@@ -815,6 +992,128 @@ export class TaxonomyService {
     }
     this.canonicalCache.set(cacheKey, resolved);
     return resolved;
+  }
+
+  /**
+   * One live lookup of `term` as both `canonicalizeTag` and `search()` read it. An answer with
+   * suggestions records that the facet's vocabulary answers; an empty one counts as an answer only
+   * once `vocabularyAnswers` confirms the vocabulary answers at all, since search-a-licious answers
+   * a taxonomy it does not serve with the same HTTP 200 and empty list as a genuine miss. Rejects
+   * only when the caller cancels; every other failure is returned.
+   */
+  private async liveAnswer(
+    facet: LiveFacet,
+    term: string,
+    deadlineAt: number,
+    ctx: Context,
+  ): Promise<LiveAnswer> {
+    let suggestions: LiveSuggestion[];
+    try {
+      suggestions = await this.off.suggestTaxonomy(
+        LIVE_TAXONOMY_NAME[facet],
+        term,
+        ctx,
+        deadlineAt - Date.now(),
+      );
+    } catch (error) {
+      // A caller that went away ends the call as cancelled; only an upstream failure degrades.
+      if (ctx.signal.aborted) throw error;
+      return { status: 'failed', failure: lookupFailure(error), message: errorMessage(error) };
+    }
+    if (suggestions.length > 0) {
+      this.vocabularyVerdicts.set(facet, { answers: true, at: Date.now() });
+      return { status: 'answered', suggestions };
+    }
+
+    const check = await this.vocabularyAnswers(facet, deadlineAt, ctx);
+    switch (check.status) {
+      case 'answers':
+        return { status: 'answered', suggestions };
+      case 'silent':
+        return {
+          status: 'silent',
+          failure: { cause: 'unavailable' },
+          message: `it answered nothing, even for "${KNOWN_TERM[facet]}", a term it holds`,
+        };
+      case 'failed':
+        return { status: 'unchecked', failure: check.failure, message: check.message };
+      default: {
+        const unhandled: never = check;
+        throw new Error(`Unhandled vocabulary check: ${JSON.stringify(unhandled)}`);
+      }
+    }
+  }
+
+  /**
+   * Whether `facet`'s vocabulary answers, asked after a lookup came back empty: a standing verdict
+   * younger than `VOCABULARY_VERDICT_TTL_MS`, else one lookup of its `KNOWN_TERM` on the taxonomy
+   * budget, sent within what is left of the caller's `deadlineAt`. Concurrent callers share one
+   * check, each waiting no longer than its own deadline; a caller still waiting when the one that
+   * started the check is cancelled starts it over. Rejects only when this caller cancels.
+   */
+  private async vocabularyAnswers(
+    facet: LiveFacet,
+    deadlineAt: number,
+    ctx: Context,
+  ): Promise<VocabularyCheck> {
+    const verdict = this.vocabularyVerdicts.get(facet);
+    if (verdict && Date.now() - verdict.at < VOCABULARY_VERDICT_TTL_MS) {
+      return { status: verdict.answers ? 'answers' : 'silent' };
+    }
+    const remainingMs = deadlineAt - Date.now();
+    if (remainingMs <= 0) return CHECK_OUT_OF_TIME;
+
+    const inFlight = this.inFlightChecks.get(facet);
+    if (inFlight) {
+      // The check started under another caller's deadline, which can run later than this one's.
+      const deadline = new AbortController();
+      const timer = setTimeout(() => deadline.abort(), remainingMs);
+      try {
+        return await untilCancelled(inFlight, AbortSignal.any([ctx.signal, deadline.signal]));
+      } catch (error) {
+        if (ctx.signal.aborted) throw error;
+        if (deadline.signal.aborted) return CHECK_OUT_OF_TIME;
+        if (this.inFlightChecks.get(facet) === inFlight) this.inFlightChecks.delete(facet);
+        return await this.vocabularyAnswers(facet, deadlineAt, ctx);
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    const check = this.checkVocabulary(facet, remainingMs, ctx);
+    this.inFlightChecks.set(facet, check);
+    try {
+      return await check;
+    } finally {
+      if (this.inFlightChecks.get(facet) === check) this.inFlightChecks.delete(facet);
+    }
+  }
+
+  /**
+   * The request behind `vocabularyAnswers`, recording the verdict it settles. A check that fails
+   * settles nothing, so the next empty lookup checks again. Rejects only when the caller that
+   * started it cancels.
+   */
+  private async checkVocabulary(
+    facet: LiveFacet,
+    deadlineMs: number,
+    ctx: Context,
+  ): Promise<VocabularyCheck> {
+    let suggestions: LiveSuggestion[];
+    try {
+      suggestions = await this.off.suggestTaxonomy(
+        LIVE_TAXONOMY_NAME[facet],
+        KNOWN_TERM[facet],
+        ctx,
+        deadlineMs,
+      );
+    } catch (error) {
+      if (ctx.signal.aborted) throw error;
+      return { status: 'failed', failure: lookupFailure(error), message: errorMessage(error) };
+    }
+    const answers = suggestions.length > 0;
+    this.vocabularyVerdicts.set(facet, { answers, at: Date.now() });
+    return { status: answers ? 'answers' : 'silent' };
   }
 
   /**
@@ -834,7 +1133,8 @@ export class TaxonomyService {
 
     if (!isLiveFacet(facet)) {
       const embedded = TAXONOMY[facet];
-      const matched = term ? embedded.filter((entry) => matchesTerm(entry, term)) : embedded;
+      const match = term ? matchTerm(term) : undefined;
+      const matched = match ? embedded.filter((entry) => matchesTerm(entry, match)) : embedded;
       return {
         facet,
         tags: matched.slice(0, limit).map(toTag),
@@ -862,7 +1162,9 @@ export class TaxonomyService {
       };
     }
 
-    const offline = embedded.filter((entry) => matchesTerm(entry, term));
+    const deadlineAt = Date.now() + TAXONOMY_RETRY_DEADLINE_MS;
+    const match = matchTerm(term);
+    const offline = embedded.filter((entry) => matchesTerm(entry, match));
     const key = acceptKey(term);
 
     /**
@@ -870,33 +1172,31 @@ export class TaxonomyService {
      * during an Open Food Facts outage is better served by the offline match plus a caveat than by
      * a failure, and a caller whose term matches nothing offline (every `ingredients` term) needs to
      * be told the vocabulary went unchecked rather than reading an empty list as "no such tag". Both
-     * are the failure this degradation exists to prevent, so the throw is absorbed here and reported
-     * in `notice` — except a caller cancellation, which ends the call: nobody is left to read a
-     * degraded answer.
+     * are the failure this degradation exists to prevent, so the failure is absorbed here and
+     * reported in `notice` — except a caller cancellation, which ends the call: nobody is left to
+     * read a degraded answer.
+     *
+     * The lookup reads the term's whole answer, not a request sized to the limit (`cheese` answers
+     * 77 options on categories): the accept rule reads all of it, and the endpoint has no offset,
+     * so reading everything is what makes the match count below exact, up to the size a lookup
+     * asks for.
      */
-    let live: TaxonomyEntry[];
-    try {
-      /**
-       * The term's whole answer, not a request sized to the limit. Upstream lists a term's compound
-       * tags ahead of the plain one (`lentil` answers eight `en:lentil-*` suggestions with
-       * `en:lentils` last; `cheese` puts `en:cheeses` 37th of 69), so a limit-sized request never
-       * receives the tag the term names and no reordering can reach it. An E-number term answers
-       * the whole 650-tag additive vocabulary, where a real tag can sit past any smaller request:
-       * `en:e314` is 229th. It costs at most about 119 KB and no extra request, and the endpoint
-       * has no offset, so reading everything is what makes the match count below exact, up to the
-       * size a lookup asks for.
-       */
-      live = await this.off.suggestTaxonomy(LIVE_TAXONOMY_NAME[facet], term, ctx);
-    } catch (error) {
-      if (ctx.signal.aborted) throw error;
-      const message = error instanceof Error ? error.message : String(error);
-      const failure = lookupFailure(error);
-      ctx.log.warning('Live taxonomy resolution failed — answering without the live vocabulary', {
-        facet,
-        term,
-        cause: failure.cause,
-        error: message,
-      });
+    const answer = await this.liveAnswer(facet, term, deadlineAt, ctx);
+    if (answer.status !== 'answered') {
+      const { failure, message } = answer;
+      const details = { facet, term, cause: failure.cause, error: message };
+      if (answer.status === 'silent') {
+        ctx.log.error(
+          'The live vocabulary answered nothing, even for a term it holds — answering without it',
+          undefined,
+          details,
+        );
+      } else {
+        ctx.log.warning(
+          'Live taxonomy resolution failed — answering without the live vocabulary',
+          details,
+        );
+      }
       const fallback = confirmedFirst(offline.map(toTag), confirmedTag(key, embedded), embedded);
       const listed = isSampled(facet)
         ? `These ${fallback.length} result(s) come from this server's offline sample of ${embedded.length} entries, so a term the sample does not cover reads as no match here even when the tag exists upstream.`
@@ -905,49 +1205,44 @@ export class TaxonomyService {
         facet,
         tags: fallback.slice(0, limit),
         matched_in_facet: fallback.length,
-        notice: fallbackNotice(failure, facet, message, listed),
+        notice: fallbackNotice(failure, facet, message, listed, answer.status !== 'failed'),
       };
     }
 
     /**
-     * Held to the same substring rule the facet documents. Upstream matches whole words against
-     * display names and falls back to loosely-related suggestions when nothing matches — an
-     * E-number query returns the whole additive vocabulary — so unfiltered pass-through would
-     * answer `e330` with tags that do not contain it. Measured across ordinary terms (cheese,
-     * kombucha, olive oil, organic, tofu, …) this drops nothing and removes only that noise.
+     * Held to the match rule the reference list documents (`holds`): the term inside the
+     * suggestion's ID or the name or synonym it matched (`text`), compared as search-a-licious 2.x
+     * compares, which completes the term from the start of a tag's name or synonym with case,
+     * accents, and separators folded. So every suggestion whose text the term completes is kept,
+     * the ones that spell it with an accent or hyphen it was typed without included.
      *
      * What survives is ranked exact-tag first within the live portion, and the embedded block keeps
      * its hand-maintained order ahead of it. Then the one tag the accept rule confirms leads, moved
-     * there or, when the gate dropped it, added there and counted, so row 1 is the tag a filter on
-     * the same term resolves to. The rule reads the live answer itself, whose `text` is the synonym
-     * the term matched: in the merge an embedded entry's display name replaces it (`cookies`
-     * reaches `en:biscuits`, listed as "Biscuits").
+     * there or, when the match rule dropped it, added there and counted, so row 1 is the tag a
+     * filter on the same term resolves to. A live suggestion is listed under its display name, and
+     * an embedded entry under its own (`cookies` reaches `en:biscuits`, listed as "Biscuits").
      */
     const seen = new Set(offline.map((entry) => entry.id));
     const liveMatches: TaxonomyEntry[] = [];
-    for (const entry of live) {
-      if (!seen.has(entry.id) && matchesTerm(entry, term)) {
-        seen.add(entry.id);
-        liveMatches.push(entry);
+    for (const suggestion of answer.suggestions) {
+      if (!seen.has(suggestion.id) && matchesLive(suggestion, match)) {
+        seen.add(suggestion.id);
+        liveMatches.push(toListed(suggestion));
       }
     }
     const merged = confirmedFirst(
       [...offline.map(toTag), ...rankExactTagFirst(liveMatches, term)],
-      confirmedTag(key, embedded, live),
+      confirmedTag(key, embedded, answer.suggestions),
       embedded,
     );
-    // Ingredient IDs run the other way from category IDs, so each facet's hint names its own form.
-    const form =
-      facet === 'ingredients'
-        ? 'ingredient IDs are singular ("oats" finds nothing, "oat" resolves to en:oat)'
-        : 'many category tags are plural upstream ("kombucha" resolves to en:kombuchas)';
+    const hint = NO_MATCH_HINT[facet];
 
     return {
       facet,
       tags: merged.slice(0, limit),
       matched_in_facet: merged.length,
       ...(merged.length === 0 && {
-        notice: `No ${facet} tag matched "${term}" in the Open Food Facts vocabulary. Matching is on whole words in the tag name, so try a single simpler word (e.g. "hummus" rather than "hummus dip"); note also that ${form}.`,
+        notice: `No ${facet} tag matched "${term}" in the Open Food Facts vocabulary, which completes a term from the start of a tag's name or one of its synonyms: try fewer words, from the start of the name you mean ("hummus" rather than "hummus dip")${hint ? `; note also that ${hint}` : ''}.`,
       }),
     };
   }

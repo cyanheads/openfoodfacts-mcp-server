@@ -24,6 +24,7 @@ vi.mock('@/config/server-config.js', () => ({
     baseUrl: 'https://world.openfoodfacts.org',
     rateLimitProduct: 1000,
     rateLimitSearch: 1000,
+    rateLimitTextSearch: 1000,
     rateLimitTaxonomy: 1000,
   })),
 }));
@@ -42,6 +43,7 @@ import {
   type MirrorRecord,
   mirrorTagKey,
   normalizeCodeZeroes,
+  TEXT_SEARCH_RECORD_VERSION,
   toStoredTag,
 } from '@/services/mirror/record-builder.js';
 import {
@@ -50,6 +52,7 @@ import {
   selectAsSoldSet,
 } from '@/services/openfoodfacts/nutrition-sets.js';
 import { initOpenFoodFactsService } from '@/services/openfoodfacts/openfoodfacts-service.js';
+import { indexedNutrientKey, NUTRIENT_FIELDS } from '@/services/openfoodfacts/types.js';
 
 type Json = Record<string, unknown>;
 
@@ -586,6 +589,18 @@ describe('buildMirrorRecord', () => {
       lastModifiedT: null,
       tags: [],
       doc: { code: '3017620422003', ingredients_text_languages: {}, lang: 'en' },
+      names: null,
+      nutrients: {
+        energy_kcal_100g: null,
+        fat_100g: null,
+        saturated_fat_100g: null,
+        carbohydrates_100g: null,
+        sugars_100g: null,
+        fiber_100g: null,
+        proteins_100g: null,
+        salt_100g: null,
+        sodium_100g: null,
+      },
     });
   });
 
@@ -791,13 +806,13 @@ describe('main language, ingredient texts, label photos, and score points (#91, 
   const IMAGES = 'https://images.openfoodfacts.org/images/products/301/762/042/2003';
   const doc = (fields: Json) => record({ code: CODE, schema_version: 1004, ...fields }).doc;
 
-  it('builds at record version 4 through the seam the sync reads, past 3, the version that added the six fields', () => {
+  it('builds at record version 5 through the seam the sync reads, past 3, the version that added the six fields', () => {
     // The sync reloads a store whose last load is older than the builder it is handed
-    // (mirror-sync.test.ts); the production builder is this module, at 3 since #91 and #93 and at
-    // 4 since #98 keyed brands.
+    // (mirror-sync.test.ts); the production builder is this module, at 3 since #91 and #93, at
+    // 4 since #98 keyed brands, and at 5 since #97 and #106 added names, nutrients, and states.
     const builder: MirrorBuilder = recordBuilder;
-    expect(builder.MIRROR_RECORD_VERSION).toBe(4);
-    expect(MIRROR_RECORD_VERSION).toBe(4);
+    expect(builder.MIRROR_RECORD_VERSION).toBe(5);
+    expect(MIRROR_RECORD_VERSION).toBe(5);
     expect(fieldsNewerThan(3, ['lang', 'nutriscore_score', 'image_nutrition_url'])).toEqual([]);
   });
 
@@ -1149,6 +1164,7 @@ describe('mirrorTagKey and toStoredTag', () => {
       'nova_groups',
       'environmental_score',
       'countries',
+      'states',
     ]);
   });
 
@@ -1375,4 +1391,87 @@ describe('serving scanner timing', () => {
       expect(growth).toBeLessThan(256);
     },
   );
+});
+
+describe('the names, nutrients, and state a text search reads (#97, #106)', () => {
+  const CODE = '3017620422003';
+
+  it('starts at record version 5, the version the builder writes', () => {
+    expect(TEXT_SEARCH_RECORD_VERSION).toBe(5);
+    expect(TEXT_SEARCH_RECORD_VERSION).toBeLessThanOrEqual(MIRROR_RECORD_VERSION);
+  });
+
+  it('holds the product and generic name of the main language and of each searched language, trimmed, each once', () => {
+    const { names } = record(fixture('7613035530799').line);
+    // product_name_zh is a language the text path does not search; empty generic names are skipped.
+    expect(names).toBe(
+      [
+        'NESQUIK Moins de Sucres',
+        'NESQUIK Moins de Sucres Poudre Cacaotée Boîte 350g',
+        'Nesquik',
+        'Préparation en poudre instantanée pour boisson cacaotée',
+      ].join('\n'),
+    );
+    expect(
+      record({
+        code: CODE,
+        product_name: '  Jus d’orange ',
+        product_name_fr: 'Jus d’orange',
+        product_name_ja: 'オレンジジュース',
+        generic_name_de: 'Orangensaft',
+        product_name_en_imported: 'Orange juice',
+      }).names,
+    ).toBe('Jus d’orange\nOrangensaft');
+  });
+
+  it('holds no names for a product with none, or with only blank ones', () => {
+    expect(record({ code: CODE }).names).toBeNull();
+    expect(record({ code: CODE, product_name: ' ', generic_name_fr: '' }).names).toBeNull();
+  });
+
+  it('holds each constrained nutrient as the projected nutriments store it, a schema-1004 record included', () => {
+    const f = fixture('0008346800025');
+    expect(f.line.schema_version).toBe(1004);
+    const built = record(f.line);
+    const nutriments = built.doc.nutriments as Record<string, number>;
+    expect(built.nutrients.sugars_100g).toBe(26.09);
+    // The live v2 read of the same barcode carries the same figure.
+    expect(built.nutrients.sugars_100g).toBe((f.live.product.nutriments as Json).sugars_100g);
+    for (const nutrient of NUTRIENT_FIELDS) {
+      expect({ nutrient, value: built.nutrients[indexedNutrientKey(nutrient)] }).toEqual({
+        nutrient,
+        value: nutriments[`${nutrient}_100g`] ?? null,
+      });
+    }
+  });
+
+  it('holds the nutrients of a record saved before the nutrition schema, and none for a prepared-only one', () => {
+    expect(record(fixture('0000790200123').line).nutrients.sugars_100g).toBe(0);
+    const prepared = record(fixture('7613035530799').line);
+    expect((prepared.doc.nutriments as Json).sugars_prepared_100g).toBe(6.3);
+    expect(Object.values(prepared.nutrients).every((value) => value === null)).toBe(true);
+  });
+
+  it('indexes only en:ingredients-completed from states_tags', () => {
+    const keys = (states: unknown) =>
+      record({ code: CODE, states_tags: states }).tags.filter((key) => key.startsWith('states:'));
+    expect(
+      keys(['en:to-be-completed', 'en:ingredients-completed', 'en:nutrition-facts-completed']),
+    ).toEqual(['states:en:ingredients-completed']);
+    expect(keys(['en:ingredients-to-be-completed', 'en:to-be-checked'])).toEqual([]);
+    expect(keys('en:ingredients-completed')).toEqual([]);
+    expect(record({ code: CODE }).tags).toEqual([]);
+    const f = fixture('0008346800025');
+    expect(strings(f.line.states_tags)).toContain('en:ingredients-completed');
+    expect(record(f.line).tags.filter((key) => key.startsWith('states:'))).toEqual([
+      'states:en:ingredients-completed',
+    ]);
+  });
+
+  it('maps a states filter value to itself', () => {
+    expect(toStoredTag('states', 'en:ingredients-completed')).toBe('en:ingredients-completed');
+    expect(mirrorTagKey('states', 'en:ingredients-completed')).toBe(
+      'states:en:ingredients-completed',
+    );
+  });
 });

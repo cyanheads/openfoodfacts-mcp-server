@@ -36,9 +36,11 @@ import {
 import {
   decodeCheckpoint,
   encodeCheckpoint,
+  ensureNutrientIndexes,
   ensureSortIndexes,
   fileSize,
   type MirrorLoad,
+  optimizeNamesIndex,
   writeMirrorLoad,
 } from './mirror-store.js';
 import type { MirrorRecord } from './record-builder.js';
@@ -431,6 +433,13 @@ export async function* exportLoad(
    */
   const built = await ensureSortIndexes(handle);
   if (built.length > 0) log.info?.('Built the sort indexes.', { indexes: built });
+  // On the same terms, once `product_search` holds every row; a reload keeps them current.
+  const nutrientIndexes = await ensureNutrientIndexes(handle);
+  if (nutrientIndexes.length > 0) {
+    log.info?.('Built the nutrient indexes.', { indexes: nutrientIndexes });
+  }
+  await delay(0);
+  optimizeNamesIndex(handle);
 
   yield {
     records: [],
@@ -595,6 +604,8 @@ function toRows(records: MirrorRecord[], generation: number, options: IngestOpti
       [...new Set(record.tags.map((key) => ids.get(key) as number))].sort((a, b) => a - b),
     ),
     doc: JSON.stringify(record.doc),
+    names: record.names,
+    ...record.nutrients,
   }));
 }
 

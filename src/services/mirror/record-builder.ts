@@ -33,11 +33,17 @@ import {
   perlNumber,
   printfSignificant,
 } from '@/services/openfoodfacts/nutrition-sets.js';
-import { BARCODE_PATTERN } from '@/services/openfoodfacts/types.js';
+import { TEXT_SEARCH_LANGS } from '@/services/openfoodfacts/text-search-langs.js';
+import {
+  BARCODE_PATTERN,
+  type IndexedNutrientKey,
+  indexedNutrientKey,
+  NUTRIENT_FIELDS,
+} from '@/services/openfoodfacts/types.js';
 import { brandKey } from '@/services/taxonomy/brand-keys.js';
 
 /** Bumped whenever the projection or tag set changes; the store re-ingests every row stamped with an older version. */
-export const MIRROR_RECORD_VERSION = 4;
+export const MIRROR_RECORD_VERSION = 5;
 
 /**
  * The record version that added each doc field a version-1 row lacks: 2 added `generic_name` and
@@ -79,6 +85,17 @@ export interface MirrorRecord {
    */
   doc: Record<string, unknown>;
   lastModifiedT: number | null;
+  /**
+   * The names a text query matches (`searchNames`): newline-separated, each distinct name once;
+   * `null` for a product with none. From `TEXT_SEARCH_RECORD_VERSION`.
+   */
+  names: string | null;
+  /**
+   * Each `nutrient_filters` nutrient's per-100 value in the projected `nutriments`, keyed by
+   * `indexedNutrientKey`; `null` where the doc holds no number for it. From
+   * `TEXT_SEARCH_RECORD_VERSION`.
+   */
+  nutrients: Record<IndexedNutrientKey, number | null>;
   popularityKey: number | null;
   /** Indexed tag keys, each built with `mirrorTagKey(facet, storedTag)`. Deduplicated. */
   tags: string[];
@@ -92,7 +109,8 @@ export interface MirrorRecord {
  * `nova_groups`, `nutrition_grades`, and `environmental_score` tag fields the tag path filters on.
  * Green-Score reads `environmental_score_tags`, the field `/api/v2/search` filters on, not the
  * `ecoscore_tags` copy an older record may hold alone; rows carry it from
- * `GREEN_SCORE_RECORD_VERSION`.
+ * `GREEN_SCORE_RECORD_VERSION`. `states` indexes one value of `states_tags`,
+ * `INGREDIENTS_COMPLETED_STATE`, from `TEXT_SEARCH_RECORD_VERSION`.
  */
 export const MIRROR_TAG_FACETS = [
   'categories',
@@ -106,7 +124,15 @@ export const MIRROR_TAG_FACETS = [
   'nova_groups',
   'environmental_score',
   'countries',
+  'states',
 ] as const;
+
+/**
+ * The one `states_tags` value the `states` facet indexes: Product Opener sets it when the
+ * main-language `ingredients_text` is non-empty and holds no `?`. A search filters on no other
+ * state, so the rest of a record's states stay out of the index.
+ */
+export const INGREDIENTS_COMPLETED_STATE = 'en:ingredients-completed';
 
 /**
  * The record version from which rows carry the `environmental_score` facet. A row built earlier
@@ -123,7 +149,53 @@ export const GREEN_SCORE_RECORD_VERSION = 2;
  */
 export const BRAND_KEY_RECORD_VERSION = 4;
 
+/**
+ * The record version from which rows carry the names a text query matches, the per-100 values a
+ * nutrient constraint compares, and the `states` facet. A row built earlier holds none of them,
+ * and only a full load rewrites every row, so a store serves a text, nutrient, or
+ * ingredients-entered search only once a full load built at this version or later has completed.
+ */
+export const TEXT_SEARCH_RECORD_VERSION = 5;
+
 const TAG_FACETS: ReadonlySet<string> = new Set(MIRROR_TAG_FACETS);
+
+/**
+ * The name fields a text query matches, in `TEXT_SEARCH_LANGS` order: `product_name_<lc>` and
+ * `generic_name_<lc>` for each code, and the unsuffixed main-language fields for `main`.
+ */
+const NAME_FIELDS: readonly string[] = ['product_name', 'generic_name'].flatMap((field) =>
+  TEXT_SEARCH_LANGS.map((lc) => (lc === 'main' ? field : `${field}_${lc}`)),
+);
+
+/**
+ * The names a text query matches: each non-empty name field (`NAME_FIELDS`) as stored, trimmed,
+ * each distinct value once, newline-separated in field order; `null` when there is none.
+ */
+function searchNames(p: Raw): string | null {
+  const names = new Set<string>();
+  for (const field of NAME_FIELDS) {
+    const value = p[field];
+    if (typeof value === 'string' && value.trim() !== '') names.add(value.trim());
+  }
+  return names.size > 0 ? [...names].join('\n') : null;
+}
+
+/**
+ * The per-100 value of each `nutrient_filters` nutrient in the projected `nutriments`, as stored:
+ * the `<nutrient>_100g` figure a v2 read returns and `off_get_product` shows, `null` where the doc
+ * holds no number. A prepared-only record holds `_prepared` figures alone, so it has none.
+ */
+function nutrientValues(
+  nutriments: Record<string, number> | undefined,
+): Record<IndexedNutrientKey, number | null> {
+  const values = {} as Record<IndexedNutrientKey, number | null>;
+  for (const nutrient of NUTRIENT_FIELDS) {
+    const value = nutriments?.[`${nutrient}_100g`];
+    values[indexedNutrientKey(nutrient)] =
+      typeof value === 'number' && Number.isFinite(value) ? value : null;
+  }
+  return values;
+}
 
 /**
  * The one place the tag key format lives. `facet` is the search tool's tag-filter facet name, and
@@ -1230,6 +1302,7 @@ export function buildMirrorRecord(p: unknown): MirrorRecord | null {
     if (!Array.isArray(values)) continue;
     for (const tag of values) {
       if (typeof tag !== 'string') continue;
+      if (facet === 'states' && tag !== INGREDIENTS_COMPLETED_STATE) continue;
       const stored = facet === 'brands' ? brandTag(tag) : tag;
       if (stored !== '') tags.add(mirrorTagKey(facet, stored));
     }
@@ -1243,5 +1316,7 @@ export function buildMirrorRecord(p: unknown): MirrorRecord | null {
     lastModifiedT: numberOrNull(p.last_modified_t),
     tags: [...tags],
     doc: canonical(doc) as Raw,
+    names: searchNames(p),
+    nutrients: nutrientValues(nutriments),
   };
 }

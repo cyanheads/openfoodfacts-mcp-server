@@ -1,10 +1,10 @@
 /**
  * @fileoverview Open Food Facts API client with retry, rate limiting, and error normalization: API v2
  * reads, plus the API v3.5 read of a record's stored nutrition sets that supplies the as-sold
- * figures a prepared-only v2 read leaves out. Barcode reads and searches by tag filters alone are
- * served from the local export mirror when one is configured (`OFF_MIRROR_PATH`) and ready, and
- * read live otherwise; every result names the source that answered it. Requires the identifying
- * User-Agent per OFF terms of service.
+ * figures a prepared-only v2 read leaves out. Barcode reads, searches by tag filters alone, and
+ * text and nutrient searches the store can answer are served from the local export mirror when one
+ * is configured (`OFF_MIRROR_PATH`) and ready, and read live otherwise; every result names the
+ * source that answered it. Requires the identifying User-Agent per OFF terms of service.
  * @module services/openfoodfacts/openfoodfacts-service
  */
 
@@ -32,10 +32,16 @@ import {
   getMirrorStore,
   indexesBrandKeys,
   indexesGreenScore,
+  indexesTextSearch,
   isMirrorReady,
   mirrorAsOf,
 } from '@/services/mirror/mirror-store.js';
-import { fieldsNewerThan } from '@/services/mirror/record-builder.js';
+import {
+  ANALYZER_WORD,
+  type MirrorTextMatch,
+  mirrorTextMatch,
+} from '@/services/mirror/mirror-text-query.js';
+import { fieldsNewerThan, INGREDIENTS_COMPLETED_STATE } from '@/services/mirror/record-builder.js';
 import { untilCancelled } from '@/utils/until-cancelled.js';
 import {
   type AsSoldSelection,
@@ -43,6 +49,7 @@ import {
   readInputSets,
   selectAsSoldSet,
 } from './nutrition-sets.js';
+import { TEXT_SEARCH_LANGS } from './text-search-langs.js';
 import {
   BARCODE_PATTERN,
   type IndexedNutriments,
@@ -137,11 +144,16 @@ export const TAG_SEARCH_MAX_PAGE = 10;
  * `errors: [...]` contract. Errors leave the service carrying `reason`, and the framework fills the
  * calling tool's declared `recovery.hint` from it, so both client surfaces satisfy the contract
  * without any handler-side try/catch.
+ *
+ * `upstream_rejected` is `InternalError`, not `InvalidParams`: every value a request carries from
+ * the caller is checked, escaped, or canonicalized before it is sent, so a refusal is of the request
+ * as this server built it, or of this client, and blaming the caller's input would send it after a
+ * correction no input can make. It is always raised with `retryable: false` (`contractError`).
  */
 const REASON_CODES = {
   upstream_error: JsonRpcErrorCode.ServiceUnavailable,
   upstream_timeout: JsonRpcErrorCode.Timeout,
-  upstream_rejected: JsonRpcErrorCode.InvalidParams,
+  upstream_rejected: JsonRpcErrorCode.InternalError,
   rate_limited: JsonRpcErrorCode.RateLimited,
 } as const;
 
@@ -168,8 +180,9 @@ const REASON_MESSAGES: Record<UpstreamReason, string> = {
  * (`RateLimited`) is `upstream_rejected` too: the request as formed will be refused again, so it is
  * flagged non-retryable and the upstream's own `detail` is surfaced instead of being retried away.
  * The framework maps every other 5xx to `ServiceUnavailable` (504 to `Timeout`) and never raises
- * `InternalError` for an HTTP status; that code is read as an upstream failure rather than a
- * rejection because it names no request the caller could correct.
+ * `InternalError` for an HTTP status, so an `InternalError` it raises without `retryable: false` is
+ * read as an upstream failure. The flag is checked first, so this service's own `upstream_rejected`
+ * failure, `InternalError` with `retryable: false`, stays a rejection wherever it is read again.
  */
 function reasonFor(error: McpError): UpstreamReason {
   if (error.data?.retryable === false) return 'upstream_rejected';
@@ -244,17 +257,18 @@ function upstreamDetail(body: unknown, reason: UpstreamReason): string | undefin
 const PLAIN_TEXT_DETAIL_LIMIT = 200;
 
 /**
- * Reduces a body that is neither JSON nor a recognized HTML document to a bounded plain-text
- * snippet. Markup is dropped rather than truncated into: the message is rendered as Markdown on
- * the text surface, and a body the HTML sniff did not match can still carry angle brackets that
- * would land there as syntax. A tag spans no other `<`, which keeps every pass linear in the
- * body's length, as the text path's larger capture (`TEXT_SEARCH_ERROR_BODY_LIMIT`) needs.
- * Returns `undefined` when nothing readable survives. Exported for its timing test.
+ * Reduces an upstream explanation, or a body that is neither JSON nor a recognized HTML document,
+ * to a bounded plain-text snippet. Tag-shaped spans are dropped, since their markup carries no
+ * signal: `<` followed by a letter, `/`, `!`, or `?`, through the next `>`. Every other angle
+ * bracket is the upstream's own text and is kept, so `<= 10000` and `3 < 4` read as sent; the
+ * framework escapes the message wherever it renders it as Markdown. A tag spans no other `<` or
+ * `>`, which keeps the pass linear in the body's length, as the text path's larger capture
+ * (`TEXT_SEARCH_ERROR_BODY_LIMIT`) needs. Returns `undefined` when nothing readable survives.
+ * Exported for its timing test.
  */
 export function plainTextDetail(body: string): string | undefined {
   const text = body
-    .replace(/<[^<>]*>/g, ' ')
-    .replace(/[<>]/g, ' ')
+    .replace(/<[A-Za-z/!?][^<>]*>/g, ' ')
     .replace(/\s+/g, ' ')
     .trim()
     .slice(0, PLAIN_TEXT_DETAIL_LIMIT)
@@ -520,11 +534,19 @@ type MirroredProduct = {
  * all; `nutrition_grade`, `nova_group`, `ecoscore_grade`, and `ingredients_analysis_tag` are closed
  * vocabularies the tool's input schema enforces. Only such a search is served from the mirror,
  * which matches stored tags exactly, one carrying `ecoscore_grade` only once the mirror indexes
- * Green-Score (`mirrorIndexesGreenScore`), and one carrying `brands_tag` only once it keys every
- * brand (`mirrorIndexesBrandKeys`). Without it a search by tag filters alone reads
- * `/api/v2/search`, which canonicalizes what it is given.
+ * Green-Score (`mirrorIndexesGreenScore`), one carrying `brands_tag` only once it keys every brand
+ * (`mirrorIndexesBrandKeys`), and one carrying `ingredients_entered` only once it indexes the
+ * ingredients-completed state (`mirrorIndexesIngredientsState`). Without it a search by tag
+ * filters alone reads `/api/v2/search`, which canonicalizes what it is given. A search carrying
+ * `query` or `nutrient_filters` marked the same way is served from the mirror when the store can
+ * answer it (see `searchProducts`), and from the text index otherwise; its `brands_tag` then goes
+ * in the text index's form, and `mirror_brands_tag` carries the keys the mirror holds the brand
+ * under, which a mirror-served search matches in its place.
  */
-export type ProductSearch = SearchParams & { tags_confirmed?: boolean };
+export type ProductSearch = SearchParams & {
+  tags_confirmed?: boolean;
+  mirror_brands_tag?: readonly [string, ...string[]];
+};
 
 /**
  * A search's answer, and where it was read. `textIndexAsOf`, set only on an answer the text index
@@ -547,15 +569,17 @@ type TextIndexDate =
 /**
  * How a search settled: served, or refused with nothing sent and no search run, naming the bound
  * the page passed. `live_max_page`: a `tags_confirmed` search the mirror could not serve after all
- * (not ready, not yet indexing a Green-Score filter it carries, or a store error) asks for a page
- * past `TAG_SEARCH_MAX_PAGE`, which the live API refuses; the search tool lets such a page through
- * its own check only when the mirror is ready and every value confirmed. `mirror_window`: the
- * mirror is ready to serve the search, and its
- * `page * page_size` exceeds `MIRROR_SEARCH_RESULT_WINDOW`.
+ * (not ready, not yet indexing a Green-Score or ingredients-completed filter it carries, or a store
+ * error) asks for a page past `TAG_SEARCH_MAX_PAGE`, which the live API refuses; the search tool
+ * lets such a page through its own check only when the mirror is ready and every value confirmed.
+ * `mirror_window`: the mirror is ready to serve the search, and its
+ * `page * page_size` exceeds `MIRROR_SEARCH_RESULT_WINDOW`. `text_window`: the text index would
+ * serve the search, and its `page * page_size` exceeds `TEXT_SEARCH_RESULT_WINDOW`, which it
+ * refuses with an HTTP 422.
  */
 export type SearchOutcome =
   | ({ status: 'served' } & SearchRead)
-  | { status: 'page_out_of_range'; bound: 'live_max_page' | 'mirror_window' };
+  | { status: 'page_out_of_range'; bound: 'live_max_page' | 'mirror_window' | 'text_window' };
 
 /** A tag search's answer: a `products` list and a numeric `count`, zero for no matches. */
 function isTagSearchEnvelope(
@@ -730,52 +754,6 @@ const TEXT_INDEX_DATE_TTL_MS = 6 * 60 * 60 * 1000;
 const TEXT_INDEX_PROBE_BACKOFF_MS = 15 * 60 * 1000;
 
 /**
- * The languages whose name fields a text query searches, sent as `langs` on each text search.
- * search-a-licious 2.x searches `product_name.<lang>` and `generic_name.<lang>` only for the
- * languages it is sent, English alone by default, so a product named only in French, Russian, or
- * Portuguese is invisible to a query that sends nothing. Its index holds those fields for 181
- * languages plus `main`, the name in the product's own main language, whatever that is (live
- * 2026-11-24: `czekolada` 108 on the 31 codes here, 370 with `main` added). The 31 codes are the
- * languages the 1.x index analyzed, so every name a search reached on that index stays reachable,
- * and `main` reaches a product by its own name in any other. Each code costs two fields per query
- * word, so the other 150 stay unsent, and the list is a constant rather than a caller input.
- */
-export const TEXT_SEARCH_LANGS = [
-  'en',
-  'fr',
-  'it',
-  'es',
-  'de',
-  'nl',
-  'ar',
-  'hy',
-  'eu',
-  'bn',
-  'bg',
-  'ca',
-  'da',
-  'et',
-  'fi',
-  'gl',
-  'el',
-  'hi',
-  'hu',
-  'id',
-  'ga',
-  'lv',
-  'lt',
-  'fa',
-  'pt',
-  'ro',
-  'ru',
-  'sv',
-  'tr',
-  'th',
-  'no',
-  'main',
-] as const;
-
-/**
  * Most words a text query may carry: this server's bound on what one query costs the backend, not
  * the backend's own ceiling. search-a-licious 2.x matches each word against every name field of
  * every language sent (64 for `TEXT_SEARCH_LANGS`) and its other full-text fields; live
@@ -790,20 +768,13 @@ export function countQueryWords(query: string): number {
 }
 
 /**
- * A word as the backend's analyzers split text: a run of letters, marks, digits, and `_`,
- * continuing across a single `'`, `’`, or `.` between two such characters, or a single `,` between
- * two digits; every other character separates words. Probed live: `milk<sep>xyzzyqq` as one term
- * matched the `milk` products when `<sep>` was `-`, `/`, `+`, `&`, `,`, or `:` — the analyzer split
- * it — and none when it was `.` or `_`, which stay inside one token (2026-10-13, and on 2.x
- * 2026-11-24 for `-`, `,`, and `.`). A decimal comma stays inside its number (live: `lait 1,5%`
- * requiring `1` and `5` matched 27 products, only names spelling it `1, 5%`; requiring `1,5`, 324).
- * The scan is linear in the query's length, which nothing bounds before it: the joiners and the
- * word characters are disjoint and a started match always succeeds, so nothing is retried.
- */
-const ANALYZER_WORD = /[\p{L}\p{M}\p{N}_]+(?:(?:['’.]|(?<=\p{N}),(?=\p{N}))[\p{L}\p{M}\p{N}_]+)*/gu;
-
-/**
- * The query's part of `q`: its words (`ANALYZER_WORD`), lowercased and space-separated, escaped.
+ * The query's part of `q`: its words (`ANALYZER_WORD`, the rule the mirror reads a query by too),
+ * lowercased and space-separated, escaped. That rule is how 2.x's analyzers split text. Probed
+ * live: `milk<sep>xyzzyqq` as one term matched the `milk` products when `<sep>` was `-`, `/`, `+`,
+ * `&`, `,`, or `:` — the analyzer split it — and none when it was `.` or `_`, which stay inside one
+ * token (2026-10-13, and on 2.x 2026-11-24 for `-`, `,`, and `.`). A decimal comma stays inside its
+ * number (live: `lait 1,5%` requiring `1` and `5` matched 27 products, only names spelling it
+ * `1, 5%`; requiring `1,5`, 324).
  * search-a-licious 2.x requires every space-separated bare word, and its analyzers leave stop
  * words out of that requirement (live 2026-11-24: `confiture de fraise` and `confiture fraise` both
  * 1,956). A word joined to another by punctuation is one term to it, though, matched by any one of
@@ -823,8 +794,9 @@ function textQueryTerms(query: string): string {
 /**
  * Most suggestions one autocomplete lookup asks for. The endpoint honors any `size` and answers
  * everything it matched below that (live, 2026-10-30: `a` on categories is 249 at every size from
- * 500 to 20,000, and `size=201` answers 201). This sits above the largest answer measured, 1,313
- * for `c` on categories, so a lookup reads a term's whole answer in one request and a count taken
+ * 500 to 20,000, and `size=201` answers 201). This sits above the largest answer measured, 1,580
+ * for `c` on categories (about 232 KB, live 2026-11-30), so a lookup reads a term's whole answer in
+ * one request and a count taken
  * from it is exact. An answer that reached this size would be cut here with nothing flagging it.
  */
 const MAX_AUTOCOMPLETE_SIZE = 2000;
@@ -884,8 +856,8 @@ function quotedTerm(value: string): string {
  *
  * Field names are search-a-licious 2.x's for Open Food Facts, which differ from /api/v2/search: the
  * tag facets drop the `_tags` suffix (`categories`, `brands`, `labels`, `allergens`, `traces`,
- * `additives`, `countries`) while `ingredients_tags` and `ingredients_analysis_tags` keep it,
- * nutrition grade is `nutriscore_grade`, NOVA `nova_group`, and Green-Score
+ * `additives`, `countries`, `states`) while `ingredients_tags` and `ingredients_analysis_tags`
+ * keep it, nutrition grade is `nutriscore_grade`, NOVA `nova_group`, and Green-Score
  * `environmental_score_grade`, the grade each row shows. 2.x refuses a field it does not know with
  * HTTP 400. Tag values go as exact terms (`quotedTerm`), otherwise verbatim — the fields are
  * exact-match keywords, so the caller hands in the forms the index stores (the tool runs each
@@ -930,6 +902,7 @@ export function buildTextSearchQuery(params: SearchParams): string {
   addClause('nova_group', gradeTerms(params.nova_group));
   addClause('environmental_score_grade', gradeTerms(params.ecoscore_grade));
   addClause('countries', tagTerms(params.countries_tag));
+  if (params.ingredients_entered) addClause('states', [quotedTerm(INGREDIENTS_COMPLETED_STATE)]);
   for (const allergen of params.exclude_allergens ?? []) {
     clauses.push(`-allergens:${quotedTerm(allergen)}`);
   }
@@ -979,18 +952,20 @@ function projectDoc(doc: MirrorDoc, fields: ReadonlySet<string>): Record<string,
 }
 
 /**
- * A search by tag filters alone as the mirror matches it. Every value is canonical
- * (`ProductSearch.tags_confirmed`), a brand the keys the mirror holds it under; the query module
- * turns each into the key the store indexes. Labels are one filter each, all required; a grade
- * input's values, like a tag value's IDs and a brand's keys, form one any-of filter.
+ * A search as the mirror matches it: its tag filters, and `text`, the match of its query
+ * (`mirrorQueryMatch`), and its nutrient constraints when it carries them. Every value is canonical
+ * (`ProductSearch.tags_confirmed`), a brand the keys the mirror holds it under
+ * (`mirror_brands_tag`, or `brands_tag` on a search by tag filters alone); the query module turns
+ * each into the key the store indexes. Labels are one filter each, all required; a grade input's
+ * values, like a tag value's IDs and a brand's keys, form one any-of filter.
  */
-function mirrorTagSearch(params: SearchParams): MirrorTagSearch {
+function mirrorTagSearch(params: ProductSearch, text?: MirrorTextMatch): MirrorTagSearch {
   const include: MirrorTagFilter[] = [];
-  const add = (facet: MirrorTagFilter['facet'], value: TagValue | undefined) => {
+  const add = (facet: MirrorTagFilter['facet'], value: MirrorTagFilter['value'] | undefined) => {
     if (value?.length) include.push({ facet, value });
   };
   add('categories', params.categories_tag);
-  add('brands', params.brands_tag);
+  add('brands', params.mirror_brands_tag ?? params.brands_tag);
   for (const label of [params.labels_tag ?? []].flat()) add('labels', label);
   add('allergens', params.allergens_tag);
   add('traces', params.traces_tag);
@@ -1000,6 +975,7 @@ function mirrorTagSearch(params: SearchParams): MirrorTagSearch {
   add('nova_groups', params.nova_group);
   add('environmental_score', params.ecoscore_grade);
   add('countries', params.countries_tag);
+  if (params.ingredients_entered) add('states', INGREDIENTS_COMPLETED_STATE);
   return {
     include,
     exclude: [
@@ -1009,7 +985,20 @@ function mirrorTagSearch(params: SearchParams): MirrorTagSearch {
     page: params.page ?? 1,
     pageSize: params.page_size ?? 20,
     sortBy: params.sort_by,
+    ...(text !== undefined && { text }),
+    ...(params.nutrient_filters?.length ? { nutrients: params.nutrient_filters } : {}),
   };
+}
+
+/**
+ * The match the mirror answers `query` with, or `undefined` when only the text index answers it as
+ * the text path promises: a query past `MAX_QUERY_WORDS` (the tool refuses one before calling, and
+ * the mirror's match ANDs at most that many phrases), one holding Han, Kana, or Thai, one of stop
+ * words alone, and one holding no word, which 2.x answers with no product (`mirrorTextMatch`).
+ */
+function mirrorQueryMatch(query: string): MirrorTextMatch | undefined {
+  if (countQueryWords(query) > MAX_QUERY_WORDS) return;
+  return mirrorTextMatch(query);
 }
 
 /**
@@ -1026,12 +1015,18 @@ function mirrorFailure(error: unknown): Record<string, unknown> {
   };
 }
 
+/** The nutrients a search's filters constrain, once each: a range pair names its nutrient twice. */
+function constrainedNutrients(filters: readonly NutrientFilter[] | undefined): NutrientField[] {
+  return [...new Set((filters ?? []).map(({ nutrient }) => nutrient))];
+}
+
 /**
- * The index's value for each constrained nutrient, keyed as `off_get_product` keys it: the 32-bit
- * float the index stores, widened to a double (`0.20000000298023224` for 0.2), which is the value
- * the constraint was matched against and can differ from the live record's figure. Only a JSON
- * number is a value: a key the hit lacks, or holds as anything else, is left out rather than
- * zero-filled.
+ * The backend's value for each constrained nutrient, keyed as `off_get_product` keys it: on a text
+ * index hit, the 32-bit float the index stores, widened to a double (`0.20000000298023224` for 0.2);
+ * on a mirror doc, the stored `nutriments` figure, which is the value the mirror compares. Either is
+ * the value the constraint was matched against and can differ from the live record's figure. Only
+ * a JSON number is a value: a key the hit lacks, or holds as anything else, is left out rather
+ * than zero-filled.
  */
 function pickIndexedNutriments(
   nutriments: RawNutriments | undefined,
@@ -1217,13 +1212,21 @@ export class OpenFoodFactsService {
   private readonly baseUrl: string;
   private readonly productLimiter: RateLimiter;
   private readonly searchLimiter: RateLimiter;
+  private readonly textSearchLimiter: RateLimiter;
   private readonly taxonomyLimiter: RateLimiter;
   private textIndex: TextIndexDate = { status: 'unprobed' };
 
   constructor(config: ServerConfig) {
     this.baseUrl = config.baseUrl;
     this.productLimiter = new RateLimiter(config.rateLimitProduct);
+    /*
+     * One budget per upstream search API. Tag-only searches read /api/v2/search on the base URL,
+     * the endpoint Open Food Facts' published search limit covers. Text searches and the text
+     * index date probe read search.openfoodfacts.org, a separate deployment that limit does not
+     * name, so neither spends the other's budget.
+     */
     this.searchLimiter = new RateLimiter(config.rateLimitSearch);
+    this.textSearchLimiter = new RateLimiter(config.rateLimitTextSearch);
     // Taxonomy resolution gets its own budget rather than sharing the search one: browsing the
     // vocabulary to build a filter would otherwise spend the budget for the search that filter is
     // for, and the two are answered by different endpoints with different costs upstream.
@@ -1237,8 +1240,26 @@ export class OpenFoodFactsService {
    * answers false without building a store. A store error is logged and reads as not ready. The
    * caller's cancellation is rethrown.
    */
-  async mirrorReady(ctx: Context): Promise<boolean> {
-    return (await this.readMirror('readiness check', async () => true, ctx)) !== undefined;
+  mirrorReady(ctx: Context): Promise<boolean> {
+    return this.mirrorHolds('readiness check', async () => true, ctx);
+  }
+
+  /**
+   * Whether the mirror is ready and `holds` over its store: the answer of a check that is false
+   * with no mirror, a store not ready, or a store error (logged). The caller's cancellation is
+   * rethrown.
+   */
+  private async mirrorHolds(
+    operation: string,
+    holds: (store: MirrorStore) => Promise<boolean>,
+    ctx: Context,
+  ): Promise<boolean> {
+    const held = await this.readMirror(
+      operation,
+      async (store) => ((await holds(store)) ? true : undefined),
+      ctx,
+    );
+    return held !== undefined;
   }
 
   /**
@@ -1248,13 +1269,8 @@ export class OpenFoodFactsService {
    * `ecoscore_grade` live. False with no mirror, a store not ready, or a store error (logged); the
    * caller's cancellation is rethrown.
    */
-  async mirrorIndexesGreenScore(ctx: Context): Promise<boolean> {
-    const indexed = await this.readMirror(
-      'Green-Score check',
-      async (store) => ((await indexesGreenScore(store)) ? true : undefined),
-      ctx,
-    );
-    return indexed !== undefined;
+  mirrorIndexesGreenScore(ctx: Context): Promise<boolean> {
+    return this.mirrorHolds('Green-Score check', indexesGreenScore, ctx);
   }
 
   /**
@@ -1265,13 +1281,19 @@ export class OpenFoodFactsService {
    * `brands_tag` live. False with no mirror, a store not ready, or a store error (logged); the
    * caller's cancellation is rethrown.
    */
-  async mirrorIndexesBrandKeys(ctx: Context): Promise<boolean> {
-    const indexed = await this.readMirror(
-      'brand-key check',
-      async (store) => ((await indexesBrandKeys(store)) ? true : undefined),
-      ctx,
-    );
-    return indexed !== undefined;
+  mirrorIndexesBrandKeys(ctx: Context): Promise<boolean> {
+    return this.mirrorHolds('brand-key check', indexesBrandKeys, ctx);
+  }
+
+  /**
+   * Whether the local mirror is ready and serves an `ingredients_entered` filter: its last
+   * completed full load was built at a record version indexing the ingredients-completed state
+   * (`indexesTextSearch`). Until then some rows lack the state, so the search tool reads a search
+   * carrying the filter as with no mirror. False with no mirror, a store not ready, or a store
+   * error (logged); the caller's cancellation is rethrown.
+   */
+  mirrorIndexesIngredientsState(ctx: Context): Promise<boolean> {
+    return this.mirrorHolds('ingredients-state check', indexesTextSearch, ctx);
   }
 
   /**
@@ -1675,26 +1697,39 @@ export class OpenFoodFactsService {
    * Returns pagination envelope + product summary rows.
    *
    * Routing:
-   * - `query` present (with or without tag filters): search.openfoodfacts.org (search-a-licious
-   *   2.x). Any tag filters are folded into the Lucene `q` alongside the free text, so combined
-   *   results are both text-relevant and filtered. The /api/v2/search endpoint silently ignores
-   *   free text, so it cannot serve a text query.
-   * - `nutrient_filters` present: search.openfoodfacts.org, with or without free text. The
-   *   comparisons compile to Lucene range clauses only this backend applies — /api/v2/search
-   *   documents the equivalent parameters and ignores them, live-verified returning an identical
-   *   unfiltered count for two mutually exclusive thresholds, so honoring them there would report
-   *   an unfiltered result set under a nutrient constraint.
-   * - `ingredients_tag` present: search.openfoodfacts.org, with or without free text, whatever
-   *   `tags_confirmed` says. The mirror indexes no ingredients, and /api/v2/search, which filters
-   *   on them, serves a tag-only search through `TAG_SEARCH_MAX_PAGE` only.
+   * - `ingredients_tag` present: search.openfoodfacts.org (search-a-licious 2.x), with or without
+   *   free text, whatever `tags_confirmed` says. The mirror indexes no ingredients, and
+   *   /api/v2/search, which filters on them, serves a tag-only search through `TAG_SEARCH_MAX_PAGE`
+   *   only.
+   * - `query`, `nutrient_filters`, or both, every tag value confirmed (`tags_confirmed`): the local
+   *   mirror, when it is ready, its last full load was built at `TEXT_SEARCH_RECORD_VERSION`
+   *   (`indexesTextSearch`), and it reads the query as 2.x would (`mirrorQueryMatch`) — the query's
+   *   words matched against the names it indexes, each nutrient bound compared as given against the
+   *   stored value, tag filters as on a search by tag filters alone, an exact total, and the
+   *   mirror's default order with no `sort_by`. Such an answer sends no request, spends no budget
+   *   slot, and probes no text index date. Otherwise, a store error (logged) included, the search
+   *   reads 2.x as below.
+   * - `query` present (with or without tag filters): 2.x. Any tag filters are folded into the
+   *   Lucene `q` alongside the free text, so combined results are both text-relevant and filtered.
+   *   The /api/v2/search endpoint silently ignores free text, so it cannot serve a text query.
+   * - `nutrient_filters` present: 2.x, with or without free text. The comparisons compile to
+   *   Lucene range clauses only this backend applies — /api/v2/search documents the equivalent
+   *   parameters and ignores them, live-verified returning an identical unfiltered count for two
+   *   mutually exclusive thresholds, so honoring them there would report an unfiltered result set
+   *   under a nutrient constraint.
+   * - A `tags_confirmed` search 2.x serves after all whose `page * page_size` exceeds
+   *   `TEXT_SEARCH_RESULT_WINDOW` is the `text_window` outcome, with nothing sent: the search tool
+   *   lets such a page through its own check only when the mirror might serve it.
    * - Tag filters only, every value confirmed (`tags_confirmed`): the local mirror, when it is
    *   ready — filters ANDed, a grade input's values as any of them, exclusions as absence, an exact
    *   total, and pages through its first `MIRROR_SEARCH_RESULT_WINDOW` results, a page past them the
-   *   `page_out_of_range` outcome with no search run. A search carrying `ecoscore_grade` counts the
-   *   mirror ready only once its last full load indexed Green-Score, and one carrying `brands_tag`
-   *   only once its last full load keyed every brand. With no ready mirror, or on a
-   *   store error (logged), it reads /api/v2/search as below, except that a page past
-   *   `TAG_SEARCH_MAX_PAGE` is that outcome, with nothing sent.
+   *   `page_out_of_range` outcome with no search run (on a search the mirror serves for its query or
+   *   nutrients too). A search carrying `ecoscore_grade` counts the mirror ready only once its last
+   *   full load indexed Green-Score, one carrying `brands_tag` only once its last full load keyed
+   *   every brand, and one carrying `ingredients_entered` only once its last full load indexed the
+   *   ingredients-completed state. With no ready mirror, or on a store error (logged), it reads
+   *   /api/v2/search as below, except that a page past `TAG_SEARCH_MAX_PAGE` is that outcome, with
+   *   nothing sent.
    * - Tag filters only: /api/v2/search (structured facet filtering).
    *
    * The backends differ in freshness as well as in envelope: the text index lags the live
@@ -1705,7 +1740,15 @@ export class OpenFoodFactsService {
    */
   async searchProducts(params: ProductSearch, ctx: Context): Promise<SearchOutcome> {
     // `ingredients_tag` is a string or an array; either one empty is no filter.
-    if (params.query || params.nutrient_filters?.length || params.ingredients_tag?.length) {
+    const ingredients = Boolean(params.ingredients_tag?.length);
+    if (params.query || params.nutrient_filters?.length || ingredients) {
+      if (params.tags_confirmed) {
+        const mirrored = ingredients ? undefined : await this.searchProductsOnMirror(params, ctx);
+        if (mirrored) return mirrored;
+        if ((params.page ?? 1) * (params.page_size ?? 20) > TEXT_SEARCH_RESULT_WINDOW) {
+          return { status: 'page_out_of_range', bound: 'text_window' };
+        }
+      }
       return {
         status: 'served',
         source: 'off_api',
@@ -1727,48 +1770,65 @@ export class OpenFoodFactsService {
   }
 
   /**
-   * A search by tag filters alone from the mirror, or `undefined` to read it live. Rows are cut to
-   * `SEARCH_FIELDS` and pass the barcode check the live rows do, so a mirror page lists what the
-   * same page read live lists, at the mirror's revision. The store counts every match, so the total
-   * is exact on every page, a page past the last included. A page past
-   * `MIRROR_SEARCH_RESULT_WINDOW` is refused once the mirror is known to be ready, before the store
-   * runs any search; with no ready mirror it is `undefined`, so the live path's own bound applies.
-   * A search filtering on Green-Score, or on a brand, treats a mirror whose last full load predates
-   * the facet, or brand keys, as not ready, in both places: rows built before Green-Score carry no
-   * Green-Score tag, and rows built before brand keys hold a brand under the spelling their record
-   * carries, so its key matches part of its products.
+   * A search from the mirror — by tag filters alone, or carrying a query or nutrient constraints
+   * too — or `undefined` to read it elsewhere: live for a search by tag filters alone, the text
+   * index for one with a query the mirror cannot read as 2.x does (`mirrorQueryMatch`) or with
+   * nutrient constraints. Rows are cut to `SEARCH_FIELDS` and pass the barcode check the live rows
+   * do, so a mirror page lists what the same page read live lists, at the mirror's revision; a
+   * search with nutrient constraints adds each row's stored values for them (`indexed_nutriments`).
+   * The store counts every match, so the total is exact on every page, a page past the last
+   * included. A page past `MIRROR_SEARCH_RESULT_WINDOW` is refused once the mirror is known to
+   * serve the search, before the store runs it; with no ready mirror it is `undefined`, so the other
+   * path's own bound applies. A search filtering on Green-Score, on a brand, or on the
+   * ingredients-completed state, or carrying a query or nutrient constraints, treats a mirror whose
+   * last full load predates the facet, brand keys, the state, or the names and nutrient values, as
+   * not ready, in both places: rows built before then lack them (rows built before brand keys hold
+   * a brand under the spelling their record carries, so its key matches part of its products).
    */
   private async searchProductsOnMirror(
-    params: SearchParams,
+    params: ProductSearch,
     ctx: Context,
   ): Promise<SearchOutcome | undefined> {
-    const search = mirrorTagSearch(params);
+    const text = params.query ? mirrorQueryMatch(params.query) : undefined;
+    if (params.query && text === undefined) return;
+    const search = mirrorTagSearch(params, text);
     const greenScore = search.include.some(({ facet }) => facet === 'environmental_score');
     const brand = search.include.some(({ facet }) => facet === 'brands');
+    const textual = search.text !== undefined || search.nutrients !== undefined;
+    // The `states` facet arrived with the names and nutrient values, so one gate covers all three.
+    const ingredientsState = search.include.some(({ facet }) => facet === 'states');
     /** Whether the store's last full load indexes each facet the search needs a record version for. */
     const indexes = async (store: MirrorStore) =>
       (!greenScore || (await indexesGreenScore(store))) &&
-      (!brand || (await indexesBrandKeys(store)));
+      (!brand || (await indexesBrandKeys(store))) &&
+      (!(textual || ingredientsState) || (await indexesTextSearch(store)));
     if (search.page * search.pageSize > MIRROR_SEARCH_RESULT_WINDOW) {
-      const ready = await this.readMirror(
-        'readiness check',
-        async (store) => ((await indexes(store)) ? true : undefined),
-        ctx,
-      );
-      return ready ? { status: 'page_out_of_range', bound: 'mirror_window' } : undefined;
+      return (await this.mirrorHolds('readiness check', indexes, ctx))
+        ? { status: 'page_out_of_range', bound: 'mirror_window' }
+        : undefined;
     }
     const served = await this.readMirror(
-      'tag search',
+      textual ? 'text search' : 'tag search',
       async (store) => ((await indexes(store)) ? searchByTags(store, search) : undefined),
       ctx,
     );
     if (!served) return;
-    // A builder projection of the live v2 fields, as a live search row is.
+    const constrained = constrainedNutrients(search.nutrients);
+    // A builder projection of the live v2 fields, as a live search row is, plus the stored values
+    // each constrained nutrient was compared against.
     const rows = served.value.docs.map(
-      (doc) => projectDoc(doc, SEARCH_FIELD_SET) as RawSearchProduct,
+      (doc): RawSearchProduct & Pick<SearchRow, 'indexed_nutriments'> => ({
+        ...(projectDoc(doc, SEARCH_FIELD_SET) as RawSearchProduct),
+        ...(constrained.length > 0 && {
+          indexed_nutriments: pickIndexedNutriments(
+            doc.nutriments as RawNutriments | undefined,
+            constrained,
+          ),
+        }),
+      }),
     );
     const products = withBarcodes(rows, ctx);
-    ctx.log.debug('Tag search served from the mirror', {
+    ctx.log.debug(`${textual ? 'Text' : 'Tag'} search served from the mirror`, {
       count: served.value.total,
       page: search.page,
       returned: products.length,
@@ -1789,9 +1849,10 @@ export class OpenFoodFactsService {
 
   /**
    * Text search via search.openfoodfacts.org (search-a-licious 2.x). Serves every search carrying a
-   * query, nutrient constraints, or an ingredient filter, with or without tag filters: the filters
-   * are ANDed into the Lucene `q` as hard clauses, and the query's words both filter and rank the
-   * results (see `buildTextSearchQuery`). Every row the index returns is a match, so the page holds
+   * query, nutrient constraints, or an ingredient filter that the mirror does not (see
+   * `searchProducts`), with or without tag filters: the filters are ANDed into the Lucene `q` as
+   * hard clauses, and the query's words both filter and rank the results (see
+   * `buildTextSearchQuery`). Every row the index returns is a match, so the page holds
    * them all and `count`, `count_is_exact`, and paging are the backend's.
    *
    * Sent as a POST with the parameters in a JSON body, the form search-a-licious offers so a query
@@ -1812,8 +1873,7 @@ export class OpenFoodFactsService {
     params: SearchParams,
     ctx: Context,
   ): Promise<SearchResult & { textIndexAsOf?: string }> {
-    // The nutrients a filter constrains, once each: a range pair names its nutrient twice.
-    const constrained = [...new Set((params.nutrient_filters ?? []).map((f) => f.nutrient))];
+    const constrained = constrainedNutrients(params.nutrient_filters);
     const page = params.page ?? 1;
     const pageSize = params.page_size ?? 20;
     const pageData = { page, page_size: pageSize };
@@ -1821,7 +1881,7 @@ export class OpenFoodFactsService {
     let indexDate: Promise<string | undefined> | undefined;
     const result = await retryRead(
       async ({ signal }) => {
-        this.searchLimiter.check('search');
+        this.textSearchLimiter.check('text search');
         const body = {
           q: buildTextSearchQuery(params),
           langs: TEXT_SEARCH_LANGS,
@@ -1941,9 +2001,9 @@ export class OpenFoodFactsService {
    * The text index's date as one text search reads it, asked once that search's request is sent:
    * the date this service holds while it is under `TEXT_INDEX_DATE_TTL_MS` old, the probe in
    * flight, or a probe this search starts. `undefined`, so the answer goes out undated, within
-   * `TEXT_INDEX_PROBE_BACKOFF_MS` of a failed probe, or when the search budget has fewer than two
-   * slots free, since the probe never takes the last one. One probe runs at a time, however many
-   * searches wait on it.
+   * `TEXT_INDEX_PROBE_BACKOFF_MS` of a failed probe, or when the text-search budget, which the
+   * probe draws on as the request to the same host it is, has fewer than two slots free, since the
+   * probe never takes the last one. One probe runs at a time, however many searches wait on it.
    */
   private textIndexDate(ctx: Context): Promise<string | undefined> | undefined {
     const held = this.textIndex;
@@ -1959,7 +2019,7 @@ export class OpenFoodFactsService {
       case 'unprobed':
         break;
     }
-    return this.searchLimiter.tryAcquireSpare() ? this.startTextIndexProbe(ctx) : undefined;
+    return this.textSearchLimiter.tryAcquireSpare() ? this.startTextIndexProbe(ctx) : undefined;
   }
 
   /**
@@ -2081,8 +2141,11 @@ export class OpenFoodFactsService {
    *
    * Always asks for `MAX_AUTOCOMPLETE_SIZE`, the endpoint's only paging knob: it accepts no offset
    * or cursor, and passing one is ignored rather than rejected, so a `size` above the term's whole
-   * answer is the only way to read all of it. The endpoint is a suggester over display names, not
-   * an enumerator — it reports no match total and answers an empty list for an empty term.
+   * answer is the only way to read all of it. The endpoint is a suggester, not an enumerator:
+   * search-a-licious 2.x completes the term from the start of a tag's name or synonym, so each
+   * suggestion carries `text`, the name or synonym matched, beside `name`, its display name; `text`
+   * comes back only when it differs from `name`. It reports no match total and answers an empty
+   * list for an empty term.
    *
    * `deadlineMs` bounds every attempt and backoff together; a caller that has already spent part
    * of its lookup budget passes what is left of it.
@@ -2092,7 +2155,7 @@ export class OpenFoodFactsService {
     term: string,
     ctx: Context,
     deadlineMs = TAXONOMY_RETRY_DEADLINE_MS,
-  ): Promise<{ id: string; name: string }[]> {
+  ): Promise<{ id: string; name: string; text?: string }[]> {
     const lookup = { taxonomy_name: taxonomyName, term };
     return await retryRead(
       async ({ signal }) => {
@@ -2115,11 +2178,18 @@ export class OpenFoodFactsService {
           throw malformedEnvelope('taxonomy autocomplete', 'an options list', lookup);
         }
 
-        // An option missing either half is unusable as a filter value or a display name, so it is
-        // dropped rather than passed on with an invented placeholder.
-        return data.options.flatMap((option) =>
-          option.id && option.text ? [{ id: option.id, name: option.text }] : [],
-        );
+        // An option missing its ID or the text it matched is unusable as a filter value, so it is
+        // dropped rather than passed on with an invented placeholder. One without a display name is
+        // listed under the text it matched.
+        return data.options.flatMap((option) => {
+          if (!option.id || !option.text) return [];
+          const name = option.name || option.text;
+          return [
+            name === option.text
+              ? { id: option.id, name }
+              : { id: option.id, name, text: option.text },
+          ];
+        });
       },
       {
         operation: `OFF:suggestTaxonomy:${taxonomyName}`,
@@ -2173,6 +2243,8 @@ export class OpenFoodFactsService {
     setTags('nova_groups_tags', anyOf(params.nova_group));
     setTags('environmental_score_tags', anyOf(params.ecoscore_grade));
     setTags('countries_tags', anyOf(params.countries_tag));
+    if (params.ingredients_entered)
+      url.searchParams.set('states_tags', INGREDIENTS_COMPLETED_STATE);
     if (params.sort_by) url.searchParams.set('sort_by', params.sort_by);
     url.searchParams.set('page', String(params.page ?? 1));
     url.searchParams.set('page_size', String(params.page_size ?? 20));
