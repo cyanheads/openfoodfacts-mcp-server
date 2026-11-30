@@ -60,6 +60,7 @@ import { type MirrorTextMatch, mirrorTextMatch } from '@/services/mirror/mirror-
 import { buildMirrorRecord, MIRROR_RECORD_VERSION } from '@/services/mirror/record-builder.js';
 import type { IndexedNutrientKey, NutrientFilter } from '@/services/openfoodfacts/types.js';
 import { USER_AGENT as SERVER_USER_AGENT } from '@/services/openfoodfacts/user-agent.js';
+import { PRE_MIGRATION_2_SQL } from '../../fixtures/mirror/pre-migration-2.js';
 
 const USER_AGENT =
   'openfoodfacts-mcp-server/test (+https://github.com/cyanheads/openfoodfacts-mcp-server)';
@@ -1499,9 +1500,7 @@ describe('mirror refresh', () => {
   it('reloads on a gap as before when the last load recorded no ETag, sending no ETag check', async () => {
     // A store whose load row predates the ETag column: migration 2 adds it empty.
     const handle = await probe.raw();
-    handle.exec('ALTER TABLE mirror_load DROP COLUMN etag');
-    handle.exec('ALTER TABLE mirror_load DROP COLUMN skipped_lines');
-    handle.prepare('UPDATE schema_version SET version = 1').run();
+    for (const sql of PRE_MIGRATION_2_SQL) handle.exec(sql);
     await probe.close();
     probe = openMirrorStore(path);
     expect(readMirrorLoad(await probe.raw())).toEqual({
