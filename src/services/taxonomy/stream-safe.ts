@@ -13,5 +13,5 @@ const OVER_CAP = /\p{M}{30}(?=\p{M})/gu;
  * Text whose runs stay within the cap normalizes exactly as `normalize('NFC')` does.
  */
 export function streamSafeNfc(text: string): string {
-  return text.replace(OVER_CAP, '$&͏').normalize('NFC');
+  return text.replace(OVER_CAP, '$&\u034F').normalize('NFC');
 }
