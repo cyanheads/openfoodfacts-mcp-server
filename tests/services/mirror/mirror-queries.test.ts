@@ -1516,22 +1516,25 @@ describe('text, nutrient, and states search (#97, #106)', () => {
     },
   });
   /**
-   * 40 products: names cycle through four, popularity descends with the index, a sugars figure on
-   * every product but the multiples of 5, `en:ingredients-completed` on the even ones, and the
-   * US on every third.
+   * 40 products: names cycle through four, popularity rises with the index while codes ascend, so
+   * the default order runs against code order, a sugars figure on every product but the multiples
+   * of 5, `en:ingredients-completed` on the even ones, and the US on every third.
    */
   const NAMES = ['Soy sauce', 'Chocolate cookies', 'Jus orange', 'Confiture de fraises'];
   const CORPUS: Line[] = Array.from({ length: 40 }, (_, i) =>
     line(String(10_000_000 + i), {
       product_name: NAMES[i % 4],
-      popularity_key: 1_000 - i,
+      popularity_key: i,
       ...(i % 5 !== 0 && sugars(i === 6 ? 3.5 : i === 7 ? 3.6 : i / 10)),
       states_tags: i % 2 === 0 ? ['en:ingredients-completed'] : ['en:ingredients-to-be-completed'],
       countries_tags: i % 3 === 0 ? ['en:united-states'] : ['en:france'],
     }),
   );
+  /** The codes of the products at `indexes`, in the order given. */
+  const at = (...indexes: number[]) => indexes.map((i) => String(CORPUS[i]?.code));
+  /** The codes of the products `keep` selects, in the default order: most popular first. */
   const codesWhere = (keep: (i: number) => boolean) =>
-    CORPUS.flatMap((l, i) => (keep(i) ? [String(l.code)] : []));
+    CORPUS.flatMap((l, i) => (keep(i) ? [String(l.code)] : [])).reverse();
 
   async function find(
     options: Partial<MirrorTagSearch> & { include?: MirrorTagFilter[] },
@@ -1583,39 +1586,74 @@ describe('text, nutrient, and states search (#97, #106)', () => {
     expect(gte.codes).toContain(String(CORPUS[6]?.code));
   });
 
-  it('combines text, nutrient, tag, states, and exclusion constraints, every sort key and page included', async () => {
-    const expected = codesWhere(
-      (i) => i % 4 === 1 && i % 5 !== 0 && i / 10 < 3 && i % 2 === 0 && i % 3 !== 0,
-    );
-    const options = {
-      text: textMatch('chocolate'),
-      nutrients: [{ nutrient: 'sugars', operator: 'lt', value: 3 }] as NutrientFilter[],
-      include: [{ facet: 'states', value: 'en:ingredients-completed' }] as MirrorTagFilter[],
-      exclude: [{ facet: 'countries', value: 'en:united-states' }] as MirrorTagFilter[],
-    };
-    // Odd indexes cycle through `Chocolate cookies` only at i % 4 === 1, never even: none match.
-    expect(expected).toEqual([]);
-    await expect(find(options)).resolves.toEqual({ codes: [], total: 0 });
-    const loose = codesWhere((i) => i % 4 === 1 && i % 3 !== 0);
-    const looseOptions = { ...options, include: [], nutrients: [] as NutrientFilter[] };
-    await expect(find({ ...looseOptions, text: textMatch('cookies') })).resolves.toEqual({
-      codes: loose,
-      total: loose.length,
+  const FRANCE: MirrorTagFilter = { facet: 'countries', value: 'en:france' };
+  const US: MirrorTagFilter = { facet: 'countries', value: 'en:united-states' };
+  const COMPLETED: MirrorTagFilter = { facet: 'states', value: 'en:ingredients-completed' };
+  const SUGARS_LT_3: NutrientFilter = { nutrient: 'sugars', operator: 'lt', value: 3 };
+  const SUGARS_GT_3_5: NutrientFilter = { nutrient: 'sugars', operator: 'gt', value: 3.5 };
+
+  /**
+   * Each case drives the search from a different constraint, the one selecting fewest products: the
+   * names match (10) under France (26) and a sugars bound (22); the sugars bound (5), with and
+   * without the names match; and the US postings (14), under a sugars bound counting as many. Each
+   * answer is non-empty, so a constraint dropped or bound to the wrong parameter changes it.
+   */
+  it.each<[string, Parameters<typeof find>[0], number[]]>([
+    [
+      'the names match',
+      {
+        text: textMatch('cookies'),
+        nutrients: [SUGARS_LT_3],
+        include: [FRANCE],
+        exclude: [COMPLETED],
+      },
+      [29, 17, 13, 1],
+    ],
+    [
+      'a nutrient bound, the names match checked',
+      {
+        text: textMatch('cookies'),
+        nutrients: [SUGARS_GT_3_5],
+        include: [FRANCE],
+        exclude: [COMPLETED],
+      },
+      [37],
+    ],
+    [
+      'a nutrient bound, tags checked',
+      { nutrients: [SUGARS_GT_3_5], include: [FRANCE], exclude: [COMPLETED] },
+      [37, 7],
+    ],
+    [
+      'tag postings, a nutrient bound checked',
+      { nutrients: [SUGARS_LT_3], include: [US], exclude: [COMPLETED] },
+      [27, 21, 9, 3],
+    ],
+  ])(
+    'combines text, nutrient, tag, states, and exclusion constraints driven by %s',
+    async (_, search, indexes) => {
+      await expect(find(search)).resolves.toEqual({ codes: at(...indexes), total: indexes.length });
+    },
+  );
+
+  it('cuts every sort key and page of a names match under an exclusion', async () => {
+    const search = { text: textMatch('cookies'), exclude: [US] };
+    // Cookies sold outside the US: 1, 5, 13, 17, 25, 29, 37.
+    await expect(find(search)).resolves.toEqual({
+      codes: at(37, 29, 25, 17, 13, 5, 1),
+      total: 7,
     });
     for (const sortBy of SORT_COLUMNS) {
-      const page = await find({
-        ...looseOptions,
-        text: textMatch('cookies'),
-        sortBy,
-        pageSize: 2,
-        page: 2,
+      // No line carries the other sort keys, so those orders fall back to the code.
+      await expect(find({ ...search, sortBy, pageSize: 2, page: 2 })).resolves.toEqual({
+        codes: sortBy === 'popularity_key' ? at(25, 17) : at(13, 17),
+        total: 7,
       });
-      expect(page.total).toBe(loose.length);
-      expect(page.codes).toHaveLength(2);
     }
-    await expect(
-      find({ ...looseOptions, text: textMatch('cookies'), page: 99, pageSize: 10 }),
-    ).resolves.toEqual({ codes: [], total: loose.length });
+    await expect(find({ ...search, page: 99, pageSize: 10 })).resolves.toEqual({
+      codes: [],
+      total: 7,
+    });
   });
 
   it('filters on en:ingredients-completed alone, and matches nothing for a state it never indexes', async () => {
