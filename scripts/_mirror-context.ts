@@ -76,8 +76,8 @@ function isSqliteBusy(err: unknown): boolean {
 
 /**
  * The live sync lock holder, read through a bare connection: it runs no schema statement, so it
- * writes nothing and, under WAL, reads the committed lease row past the write lock the store's own
- * open queues behind. `undefined` when the row names no live holder, or cannot be read, so the busy
+ * writes nothing and, under WAL, reads the committed lease row past the write lock the script's own
+ * write queued behind. `undefined` when the row names no live holder, or cannot be read, so the busy
  * report goes out without it.
  */
 async function readLockHolder(path: string): Promise<MirrorLockHolder | undefined> {

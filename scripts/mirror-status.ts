@@ -4,10 +4,11 @@
  * status, readiness, product count, last sync, the as-of time mirror answers cite, the last full
  * load with the export lines it skipped, the sync lock, and bytes on disk. Exits non-zero unless
  * the store is ready (a sync has completed and it holds products); `--verify` also runs SQLite's
- * integrity check, which reads the whole file, and exits non-zero when it fails. A store whose
- * write lock a sync holds past the open's 5 s wait gets a busy report instead, naming the sync from
- * its lease row, and a non-zero exit. Never creates a store that does not exist; its open runs any
- * pending migration.
+ * integrity check, which reads the whole file, and exits non-zero when it fails. A store at its
+ * schema version is read past a sync's write lock; one whose open must migrate it waits on that
+ * lock and, past the open's 5 s wait, gets a busy report instead, naming the sync from its lease
+ * row, and a non-zero exit. Never creates a store that does not exist; its open runs any pending
+ * migration.
  * @module scripts/mirror-status
  */
 
