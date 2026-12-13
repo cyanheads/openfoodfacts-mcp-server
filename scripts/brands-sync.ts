@@ -17,10 +17,7 @@ import { tagIdOf } from '@/services/taxonomy/tag-id.js';
 
 /** Why a sync wrote nothing. */
 export type BrandsSyncReason =
-  | 'invalid_commit'
-  | 'unreadable_line'
-  | 'missing_id'
-  | 'duplicate_key';
+  'invalid_commit' | 'unreadable_line' | 'missing_id' | 'duplicate_key';
 
 /** A sync that refused to write the module, with the `reason` a caller branches on. */
 export class BrandsSyncError extends Error {

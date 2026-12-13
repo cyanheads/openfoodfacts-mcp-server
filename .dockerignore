@@ -45,12 +45,14 @@ yarn-error.log*
 # TYPESCRIPT & JAVASCRIPT
 # =============================================================================
 *.tsbuildinfo
+.tsbuildinfo.*
 .tscache/
 *.js.map
 *.mjs.map
 *.cjs.map
 *.d.ts.map
 *.d.ts
+!src/**/*.d.ts
 !*.d.ts.template
 *.tgz
 .eslintcache
