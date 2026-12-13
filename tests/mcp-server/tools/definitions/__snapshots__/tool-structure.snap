@@ -28,6 +28,7 @@
               "nutriscore_grade",
               "nutriscore_score",
               "nova_group",
+              "nova_markers",
               "ecoscore_grade",
               "ecoscore_score",
               "nutrient_levels",
@@ -104,6 +105,9 @@
                   "text": {
                     "type": "string"
                   },
+                  "percent": {
+                    "type": "number"
+                  },
                   "percent_estimate": {
                     "type": "number"
                   },
@@ -124,6 +128,9 @@
                         "text": {
                           "type": "string"
                         },
+                        "percent": {
+                          "type": "number"
+                        },
                         "percent_estimate": {
                           "type": "number"
                         },
@@ -143,6 +150,9 @@
                               },
                               "text": {
                                 "type": "string"
+                              },
+                              "percent": {
+                                "type": "number"
                               },
                               "percent_estimate": {
                                 "type": "number"
@@ -206,6 +216,29 @@
             },
             "nova_group": {
               "type": "number"
+            },
+            "nova_markers": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "group": {
+                    "type": "number"
+                  },
+                  "source": {
+                    "type": "string"
+                  },
+                  "tag": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "group",
+                  "source",
+                  "tag"
+                ],
+                "additionalProperties": false
+              }
             },
             "ecoscore_grade": {
               "type": "string"
@@ -518,6 +551,20 @@
           "type": "string"
         },
         "labels_tag": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "maxItems": 10,
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          ]
+        },
+        "origins_tag": {
           "anyOf": [
             {
               "type": "string"
@@ -1214,6 +1261,7 @@
             "allergens",
             "additives",
             "countries",
+            "origins",
             "ingredients",
             "nova_groups",
             "nutrition_grades"

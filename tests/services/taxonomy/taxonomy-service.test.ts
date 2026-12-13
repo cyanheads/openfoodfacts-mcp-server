@@ -50,6 +50,7 @@ const KNOWN_TERMS: Record<string, string> = {
   allergens: 'kiwi',
   additives: 'e171',
   countries: 'kenya',
+  origins: 'italy',
   ingredients: 'inulin',
 };
 
@@ -169,6 +170,20 @@ describe('TaxonomyService.canonicalizeTag', () => {
   });
 
   describe('live autocomplete', () => {
+    it('accepts an exact origin synonym but leaves its prefix unconfirmed', async () => {
+      stubOptions([{ id: 'en:italy', text: 'Italia', name: 'Italy' }]);
+      expect(await taxonomy.canonicalizeTag('origins', 'ital', ctx)).toEqual({
+        resolution: 'normalized',
+        value: 'en:ital',
+        reason: 'no_match',
+      });
+      expect(await taxonomy.canonicalizeTag('origins', 'Italia', ctx)).toEqual({
+        resolution: 'vocabulary',
+        value: 'en:italy',
+      });
+      expect(lookupUrl().searchParams.get('taxonomy_names')).toBe('origins');
+    });
+
     it('accepts the option whose name equals the value — a synonym (live response for "US")', async () => {
       stubOptions([
         { id: 'en:united-states', text: 'US' },

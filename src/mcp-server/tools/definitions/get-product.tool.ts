@@ -15,8 +15,10 @@ import {
   storedAsSoldSchema,
 } from '@/mcp-server/tools/definitions/compare-products.tool.js';
 import {
+  isRenamed,
   mirrorCopyNote,
   mirrorSnapshotTrailer,
+  RENAMED_FIELDS,
   sourceLine,
   unreadFieldsNote,
 } from '@/mcp-server/tools/read-source.js';
@@ -55,6 +57,7 @@ const FIELD_DEPENDENCIES: Record<string, readonly string[]> = {
   ecoscore_score: ['ecoscore_grade'],
   ingredients_text: ['lang'],
   ingredients_text_languages: ['lang'],
+  nova_markers: ['nova_group'],
   nutriscore_score: ['nutriscore_grade'],
   nutriments: ['serving_size', 'serving_quantity', 'serving_quantity_unit'],
   nutrient_levels: ['nutriments', 'serving_size', 'serving_quantity', 'serving_quantity_unit'],
@@ -74,18 +77,8 @@ function expandFields(fields: readonly string[]): string[] {
   return [...expanded];
 }
 
-/**
- * Fields `product` names apart from the upstream field they read, keyed by the upstream name: the
- * record's dates, which Open Food Facts sends as epoch seconds under `_t` names and `product`
- * carries as ISO 8601 times. A `fields` value is the output name; the request asks for the
- * upstream one.
- */
-const RENAMED_FIELDS = { last_modified_t: 'last_modified', created_t: 'created' } as const;
-
 type UpstreamField = (typeof PRODUCT_FIELD_NAMES)[number];
 type RenamedField = keyof typeof RENAMED_FIELDS;
-
-const isRenamed = (field: string): field is RenamedField => Object.hasOwn(RENAMED_FIELDS, field);
 
 /** The `fields` enum: every field a full read requests, in request order, under its output name. */
 const FIELD_OPTIONS = PRODUCT_FIELD_NAMES.map(
@@ -350,6 +343,7 @@ const levelDescription = (nutrient: string) =>
 const ingredientEntryFields = (describe: Record<keyof IngredientEntry, string>) => ({
   id: z.string().optional().describe(describe.id),
   text: z.string().describe(describe.text),
+  percent: z.number().optional().describe(describe.percent),
   percent_estimate: z.number().optional().describe(describe.percent_estimate),
   vegan: z.string().optional().describe(describe.vegan),
   vegetarian: z.string().optional().describe(describe.vegetarian),
@@ -359,6 +353,7 @@ const ingredientEntryFields = (describe: Record<keyof IngredientEntry, string>) 
 const nestedEntryDescriptions = (entry: string, percentEstimate: string) => ({
   id: `Canonical ID of the ${entry}.`,
   text: `Name of the ${entry} as listed.`,
+  percent: `Percentage Open Food Facts parsed for the ${entry}, which it may rescale relative to the whole product.`,
   percent_estimate: percentEstimate,
   vegan: `Vegan verdict for the ${entry}.`,
   vegetarian: `Vegetarian verdict for the ${entry}.`,
@@ -407,6 +402,7 @@ const secondLevelIngredient = z
 type IngredientEntry = {
   id?: string;
   text: string;
+  percent?: number;
   percent_estimate?: number;
   vegan?: string;
   vegetarian?: string;
@@ -426,6 +422,7 @@ function buildIngredients(raw: RawIngredient[], level = 1): IngredientOutput[] {
     const entry: IngredientOutput = {
       ...(ing.id && { id: ing.id }),
       text: ing.text ?? '',
+      ...(typeof ing.percent === 'number' && { percent: ing.percent }),
       ...(typeof ing.percent_estimate === 'number' && {
         percent_estimate: ing.percent_estimate,
       }),
@@ -448,6 +445,7 @@ function buildIngredients(raw: RawIngredient[], level = 1): IngredientOutput[] {
 type RenderedIngredient = {
   id?: string | undefined;
   text: string;
+  percent?: number | undefined;
   percent_estimate?: number | undefined;
   vegan?: string | undefined;
   vegetarian?: string | undefined;
@@ -464,7 +462,10 @@ function ingredientLines(entries: RenderedIngredient[], depth = 0): string[] {
   return entries.flatMap((ing) => {
     const attrs: string[] = [];
     if (ing.id) attrs.push(`id: ${mdInline(ing.id)}`);
-    if (ing.percent_estimate !== undefined) attrs.push(`~${ing.percent_estimate}%`);
+    const estimate = ing.percent_estimate === undefined ? undefined : `~${ing.percent_estimate}%`;
+    if (ing.percent !== undefined) {
+      attrs.push(estimate ? `${ing.percent}% (${estimate})` : `${ing.percent}%`);
+    } else if (estimate) attrs.push(estimate);
     if (ing.vegan) attrs.push(`vegan: ${mdInline(ing.vegan)}`);
     if (ing.vegetarian) attrs.push(`vegetarian: ${mdInline(ing.vegetarian)}`);
     const line = `${'  '.repeat(depth)}- ${mdInline(ing.text)}${attrs.length > 0 ? ` (${attrs.join(', ')})` : ''}`;
@@ -493,7 +494,7 @@ function servingSizeLine(
 export const offGetProductTool = tool('off_get_product', {
   title: 'Get Food Product by Barcode',
   description:
-    'Fetch a packaged food product by barcode (4–40 digits: EAN-13, EAN-8, UPC, and the shorter and longer codes Open Food Facts also holds) from Open Food Facts. Returns name and generic name, brand, quantity, ingredients (raw text and parsed list), declared allergens, trace allergens the label warns about, additives, the vegan/vegetarian/palm-oil analysis, computed scores (Nutri-Score a–e and Green-Score, each with the points behind its grade, and NOVA 1–4), the fat, saturated fat, sugars, and salt levels Open Food Facts computes, nutrition per serving and per 100 g, or per 100 ml for liquids, categories, labels, packaging, origins, countries of sale, image URLs, data completeness, and when the record was last modified and created. The ingredients text is in the record\'s main language and can be a contributor\'s translation. Open Food Facts is a crowd-sourced database — a missing field means "not yet entered by contributors," not that the attribute is absent from the actual product. Nutrition is the exception: Open Food Facts returns one preparation state per read, so a read of prepared figures (_prepared keys) omits as-sold figures the record can still hold; one more product read then fetches the as-sold set the record stores into the as-sold fields, and nutriments.stored_as_sold says how it went. Computed scores carry regional formula caveats and are indicators, not absolute rankings; Nutri-Score points rank products of one kind only. Data is under ODbL 1.0 — cite Open Food Facts in downstream use.',
+    'Fetch a packaged food product by barcode (4–40 digits: EAN-13, EAN-8, UPC, and the shorter and longer codes Open Food Facts also holds) from Open Food Facts. Returns name and generic name, brand, quantity, ingredients (raw text and parsed list with parsed and estimated percentages), declared allergens, trace allergens the label warns about, additives, the vegan/vegetarian/palm-oil analysis, computed scores (Nutri-Score a–e and Green-Score, each with the points behind its grade, and NOVA 1–4 with its markers), the fat, saturated fat, sugars, and salt levels Open Food Facts computes, nutrition per serving and per 100 g, or per 100 ml for liquids, categories, labels, packaging, origins, countries of sale, image URLs, data completeness, and when the record was last modified and created. The ingredients text is in the record\'s main language and can be a contributor\'s translation. Open Food Facts is a crowd-sourced database — a missing field means "not yet entered by contributors," not that the attribute is absent from the actual product. Nutrition is the exception: Open Food Facts returns one preparation state per read, so a read of prepared figures (_prepared keys) omits as-sold figures the record can still hold; one more product read then fetches the as-sold set the record stores into the as-sold fields, and nutriments.stored_as_sold says how it went. Computed scores carry regional formula caveats and are indicators, not absolute rankings; Nutri-Score points rank products of one kind only. Data is under ODbL 1.0 — cite Open Food Facts in downstream use.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
   input: z.object({
@@ -507,7 +508,7 @@ export const offGetProductTool = tool('off_get_product', {
       .array(z.enum(FIELD_OPTIONS))
       .optional()
       .describe(
-        'Subset of fields to return, to cut payload; omitting it returns all standard fields. A field arrives with what it depends on: nutriments brings serving_size, serving_quantity, and serving_quantity_unit; serving_quantity and serving_quantity_unit each bring the other plus serving_size; nutrient_levels brings nutriments and the same serving fields; ingredients_text and ingredients_text_languages bring lang; nutriscore_score brings nutriscore_grade and ecoscore_score brings ecoscore_grade. requested_fields echoes the full set fetched.',
+        'Subset of fields to return, to cut payload; omitting it returns all standard fields. A field arrives with what it depends on: nutriments brings serving_size, serving_quantity, and serving_quantity_unit; serving_quantity and serving_quantity_unit each bring the other plus serving_size; nutrient_levels brings nutriments and the same serving fields; ingredients_text and ingredients_text_languages bring lang; nova_markers brings nova_group; nutriscore_score brings nutriscore_grade and ecoscore_score brings ecoscore_grade. requested_fields echoes the full set fetched.',
       ),
   }),
 
@@ -559,6 +560,8 @@ export const offGetProductTool = tool('off_get_product', {
                 ...ingredientEntryFields({
                   id: 'Canonical ingredient ID (e.g. "en:sugar").',
                   text: 'Ingredient name as it appears in the list.',
+                  percent:
+                    'Percentage Open Food Facts parsed. It may derive this from grams or rescale nested values, so it can differ from the label.',
                   percent_estimate: 'Estimated share of the whole product, in percent.',
                   vegan: 'Vegan verdict: "yes", "no", or "maybe"; absent when unknown.',
                   vegetarian: 'Vegetarian verdict, in the same values.',
@@ -610,6 +613,26 @@ export const offGetProductTool = tool('off_get_product', {
           .optional()
           .describe(
             'NOVA food processing class (1=unprocessed, 2=culinary ingredients, 3=processed, 4=ultra-processed). Absent when not enough data.',
+          ),
+        nova_markers: z
+          .array(
+            z
+              .object({
+                group: z
+                  .number()
+                  .describe(
+                    'NOVA group indicated by this marker, which can differ from the final nova_group.',
+                  ),
+                source: z
+                  .string()
+                  .describe('Marker source as recorded by Open Food Facts, e.g. "categories".'),
+                tag: z.string().describe('Tag identifying the marker, e.g. "en:sodas".'),
+              })
+              .describe('One source and tag pair recorded for a NOVA group.'),
+          )
+          .optional()
+          .describe(
+            'All NOVA markers in ascending group order, preserving source order within a group. An empty list means Open Food Facts recorded no markers. Absent when unavailable.',
           ),
         ecoscore_grade: z
           .string()
@@ -968,6 +991,12 @@ export const offGetProductTool = tool('off_get_product', {
       scores.push(`Green-Score: ${gradeWithPoints(p.ecoscore_grade, p.ecoscore_score)}`);
     }
     if (scores.length > 0) lines.push(`**Scores:** ${scores.join(' | ')}`);
+    if (p.nova_markers) {
+      lines.push(p.nova_markers.length ? '**NOVA markers:**' : '**NOVA markers:** No markers');
+      for (const { group, source, tag } of p.nova_markers) {
+        lines.push(`- Group ${group}: ${mdInline(source)} — ${mdInline(tag)}`);
+      }
+    }
 
     const levels = p.nutrient_levels;
     if (levels) {
@@ -1199,6 +1228,12 @@ export const offGetProductTool = tool('off_get_product', {
   },
 });
 
+/** Only a valid marker map can establish that Open Food Facts recorded no markers. */
+const novaMarkerGroups = z.partialRecord(
+  z.enum(['1', '2', '3', '4']),
+  z.array(z.tuple([z.string(), z.string()])),
+);
+
 /** The normalized `product` payload. Mirrors the `product` field of the output schema. */
 type ProductOutput = {
   product_name?: string;
@@ -1216,6 +1251,7 @@ type ProductOutput = {
   nutriscore_grade?: string;
   nutriscore_score?: number;
   nova_group?: number;
+  nova_markers?: { group: number; source: string; tag: string }[];
   ecoscore_grade?: string;
   ecoscore_score?: number;
   nutrient_levels?: NutrientLevels;
@@ -1304,6 +1340,13 @@ function buildProductOutput(
   // Points are passed through as Open Food Facts computed them, never derived from a grade.
   if (typeof raw.nutriscore_score === 'number') product.nutriscore_score = raw.nutriscore_score;
   if (typeof raw.nova_group === 'number') product.nova_group = raw.nova_group;
+  const markers = raw.nova_groups_markers && novaMarkerGroups.safeParse(raw.nova_groups_markers);
+  if (markers?.success) {
+    // Integer keys enumerate in ascending order. The final class comes from nova_group alone.
+    product.nova_markers = Object.entries(markers.data).flatMap(([group, pairs]) =>
+      pairs.map(([source, tag]) => ({ group: Number(group), source, tag })),
+    );
+  }
   if (raw.ecoscore_grade) product.ecoscore_grade = raw.ecoscore_grade;
   if (typeof raw.ecoscore_score === 'number') product.ecoscore_score = raw.ecoscore_score;
   const levels = normalizeNutrientLevels(raw.nutrient_levels, levelBasis);

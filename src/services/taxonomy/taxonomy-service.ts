@@ -2,7 +2,7 @@
  * @fileoverview Taxonomy service for Open Food Facts tag vocabularies. Resolves a search term
  * against the live search-a-licious autocomplete endpoint and merges the result with an embedded
  * vocabulary, which also serves unfiltered browsing, the two fixed facets, and offline operation —
- * for every facet but ingredients, which resolves only live. Also canonicalizes the tag values a
+ * except for ingredients and origins, which resolve only live. Also canonicalizes the tag values a
  * text search quotes into exact-match clauses.
  * @module services/taxonomy/taxonomy-service
  */
@@ -41,6 +41,7 @@ export type Facet =
   | 'allergens'
   | 'additives'
   | 'countries'
+  | 'origins'
   | 'ingredients'
   | 'nova_groups'
   | 'nutrition_grades';
@@ -50,11 +51,9 @@ export type Facet =
 /* -------------------------------------------------------------------------- */
 
 /**
- * A facet with an embedded vocabulary: every one but `ingredients`. The ingredient taxonomy is large
- * and its IDs singular, so a hand-kept slice would list little a caller needs; its values resolve
- * only against the live autocomplete, and without a search term nothing is listed.
+ * Ingredients and origins resolve only against the live autocomplete.
  */
-type SampledFacet = Exclude<Facet, 'ingredients'>;
+type SampledFacet = Exclude<Facet, 'ingredients' | 'origins'>;
 
 /**
  * Offline sample of each `SampledFacet`, and the whole vocabulary for the two fixed facets. For
@@ -333,6 +332,7 @@ const LIVE_TAXONOMY_NAME = {
   allergens: 'allergens',
   additives: 'additives',
   countries: 'countries',
+  origins: 'origins',
   ingredients: 'ingredients',
 } as const satisfies Partial<Record<Facet, string>>;
 
@@ -341,8 +341,7 @@ export type LiveFacet = keyof typeof LIVE_TAXONOMY_NAME;
 
 /**
  * A term each live facet's vocabulary holds, which `vocabularyAnswers` asks for when a lookup
- * comes back empty. Live 2026-11-30, each answers one option: `en:skyrs`, `en:demeter`, `en:kiwi`,
- * `en:e171`, `en:kenya`, `en:inulin`.
+ * comes back empty. A nonempty answer distinguishes a genuine miss from a silent vocabulary.
  */
 const KNOWN_TERM = {
   categories: 'skyr',
@@ -350,6 +349,7 @@ const KNOWN_TERM = {
   allergens: 'kiwi',
   additives: 'e171',
   countries: 'kenya',
+  origins: 'italy',
   ingredients: 'inulin',
 } as const satisfies Record<LiveFacet, string>;
 
@@ -391,7 +391,7 @@ function isSampled(facet: Facet): facet is SampledFacet {
   return facet in TAXONOMY;
 }
 
-/** The offline sample a live facet's values are checked against first: none for `ingredients`. */
+/** The offline sample a live facet's values are checked against first: none for `ingredients` or `origins`. */
 function sampleOf(facet: LiveFacet): readonly EmbeddedEntry[] {
   return isSampled(facet) ? TAXONOMY[facet] : [];
 }
@@ -1120,8 +1120,7 @@ export class TaxonomyService {
    * Resolve tags for a facet. With a search term, the live Open Food Facts vocabulary is queried
    * and its suggestions merged behind the embedded matches, led by the tag the term names
    * (`confirmedTag`); without one, the embedded sample is listed, because the upstream endpoint
-   * suggests against a term and cannot enumerate a facet — so `ingredients`, which has no sample,
-   * lists nothing and asks for a term.
+   * suggests against a term and cannot enumerate a facet — so live-only facets ask for a term.
    */
   async search(
     facet: Facet,
@@ -1151,7 +1150,9 @@ export class TaxonomyService {
           tags: [],
           matched_in_facet: 0,
           notice:
-            'Open Food Facts cannot list the ingredients vocabulary without a search term, so no tags are returned — pass a search term to resolve one against the live vocabulary (ingredient IDs are singular: "oat" resolves to en:oat).',
+            facet === 'origins'
+              ? 'Open Food Facts cannot list the origins vocabulary without a search term, so pass a search term, for example "sicil" for en:sicily.'
+              : 'Open Food Facts cannot list the ingredients vocabulary without a search term, so no tags are returned — pass a search term to resolve one against the live vocabulary (ingredient IDs are singular: "oat" resolves to en:oat).',
         };
       }
       return {

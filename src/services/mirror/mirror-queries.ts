@@ -44,6 +44,7 @@ import {
   normalizeCodeZeroes,
   toStoredTag,
 } from './record-builder.js';
+import { compileNameMatch } from './search-names.js';
 
 /** What the queries read the store through: `getMirrorStore()` satisfies it. */
 type MirrorReader = Pick<MirrorStore, 'raw'>;
@@ -95,7 +96,7 @@ const POSTINGS_PER_SEEK = 5;
 
 /**
  * A search by tag filters, and optionally by a text match and nutrient constraints. A store serves
- * `text`, `nutrients`, or a `states` filter only once `indexesTextSearch` holds for it.
+ * nutrients and states from record version 5, names and origins from version 6.
  */
 export interface MirrorTagSearch {
   /** Filters a product must match none of. */
@@ -236,7 +237,10 @@ export async function searchByTags(
 
     // Rarest include first: it drives the stream, and a walk checks it first.
     const ranked = included.map(withPostings).sort((a, b) => a.postings - b.postings);
-    const extra = { text: search.text, nutrients: search.nutrients ?? [] };
+    const extra = {
+      text: search.text === undefined ? undefined : compileNameMatch(search.text),
+      nutrients: search.nutrients ?? [],
+    };
     let matches: MatchStream | undefined;
     let total: number;
     if (extra.text === undefined && extra.nutrients.length === 0) {
@@ -452,7 +456,7 @@ function checks(
 /** A search's constraints beyond its tags: a names match and per-100 nutrient bounds. */
 interface ExtraConstraints {
   nutrients: readonly NutrientFilter[];
-  text: MirrorTextMatch | undefined;
+  text: string | undefined;
 }
 
 /** The SQL comparison each nutrient operator names: the whitelist interpolated into `WHERE`. */
@@ -541,11 +545,13 @@ function constrainedStream(
     );
   const [rarest, ...others] = ranked;
   let best:
-    | { kind: 'tags' | 'text' | 'scan'; size: number }
-    | { kind: 'nutrient'; size: number; at: number } =
+    | { kind: 'scan'; size: number }
+    | { kind: 'tags'; size: number; driver: PostingList }
+    | { kind: 'text'; size: number; text: string }
+    | { kind: 'nutrient'; size: number; at: number; driver: NutrientFilter } =
     rarest === undefined
       ? { kind: 'scan', size: Number.POSITIVE_INFINITY }
-      : { kind: 'tags', size: rarest.postings };
+      : { kind: 'tags', size: rarest.postings, driver: rarest };
   if (extra.text !== undefined) {
     const textCount = countOf(
       handle,
@@ -553,7 +559,7 @@ function constrainedStream(
       [extra.text],
     );
     if (textCount === 0) return;
-    if (textCount < best.size) best = { kind: 'text', size: textCount };
+    if (textCount < best.size) best = { kind: 'text', size: textCount, text: extra.text };
   }
   const indexed = presentIndexes(
     handle,
@@ -569,12 +575,12 @@ function constrainedStream(
       [filter.value, cap],
     );
     if (size === 0) return;
-    if (size < best.size) best = { kind: 'nutrient', size, at };
+    if (size < best.size) best = { kind: 'nutrient', size, at, driver: filter };
   }
 
   switch (best.kind) {
     case 'tags': {
-      const base = matchStream([rarest as PostingList], others, excluded);
+      const base = matchStream([best.driver], others, excluded);
       const checked = extraChecks('r.rowid', undefined, extra);
       return {
         // The covering primary-key index gives each code's rowid without its row.
@@ -592,14 +598,14 @@ function constrainedStream(
       return {
         from: `${NAMES_FTS} f CROSS JOIN product_search d ON d.rid = f.rowid`,
         clauses: [`${NAMES_FTS} MATCH ?`, ...checked.clauses],
-        params: [extra.text as MirrorTextMatch, ...checked.params],
+        params: [best.text, ...checked.params],
         cost: best.size * (checked.clauses.length > 0 ? 2 : 1),
         ...(checked.clauses.length === 0 && { count: best.size }),
       };
     }
     case 'nutrient': {
-      const driver = extra.nutrients[best.at] as NutrientFilter;
-      const rest = extra.nutrients.filter((_, at) => at !== best.at);
+      const { at, driver } = best;
+      const rest = extra.nutrients.toSpliced(at, 1);
       const checked = joinChecks(
         tagChecks('d.code'),
         extraChecks('d.rid', 'd', { text: extra.text, nutrients: rest }),

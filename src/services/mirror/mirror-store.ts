@@ -6,8 +6,8 @@
  *
  * | Object | Shape | Maintained by |
  * |---|---|---|
- * | `products` | `code TEXT PRIMARY KEY` (normalized barcode); `popularity_key`, `unique_scans_n`, `created_t`, `last_modified_t` INTEGER (the `sort_by` keys, null when the record lacks one; the two dates are also the only place reads take a record's dates from, since `doc` never holds them); `generation` INTEGER (full load that last stamped the row); `record_version` INTEGER (`MIRROR_RECORD_VERSION` the row was built with); `tag_ids` TEXT (sorted JSON array of `tags.id`); `doc` TEXT (the builder's projected v2 JSON); `names` TEXT (the names a text query matches, newline-separated, null for none); one REAL per `NUTRIENT_COLUMNS` entry (the per-100 value a nutrient constraint compares, null for none) | the framework's per-page upsert and tombstone delete |
- * | `products_fts` (`NAMES_FTS`) | FTS5 external-content index over `products.names`, rowid = `products.rowid`, tokenizer `porter unicode61 remove_diacritics 2` | triggers on `products` insert, `names` change, and delete, each skipping a NULL or unchanged name; `optimizeNamesIndex` after a full load |
+ * | `products` | `code TEXT PRIMARY KEY` (normalized barcode); `popularity_key`, `unique_scans_n`, `created_t`, `last_modified_t` INTEGER (the `sort_by` keys, null when the record lacks one; the two dates are also the only place reads take a record's dates from, since `doc` never holds them); `generation` INTEGER (full load that last stamped the row); `record_version` INTEGER (`MIRROR_RECORD_VERSION` the row was built with); `tag_ids` TEXT (sorted JSON array of `tags.id`); `doc` TEXT (the builder's projected v2 JSON); `names` TEXT (legacy, cleared on rewrite), `name_terms` TEXT (language-tagged terms, null for none); one REAL per `NUTRIENT_COLUMNS` entry (the per-100 value a nutrient constraint compares, null for none) | the framework's per-page upsert and tombstone delete |
+ * | `products_fts_v6` (`NAMES_FTS`) | FTS5 external-content index over non-null `products.name_terms`, rowid = `products.rowid`, tokenizer `ascii` | triggers on insert, term change and delete, `optimizeNamesIndex` after a full load |
  * | `product_search` | `rid INTEGER PRIMARY KEY` (= `products.rowid`), `code` TEXT, one REAL per `NUTRIENT_COLUMNS` entry: a match's code and nutrient values without its product row | triggers on `products` insert, nutrient change (or a row it lacks), and delete |
  * | `product_search_<nutrient>`, one per `NUTRIENT_COLUMNS` entry | partial index `(<nutrient>) WHERE <nutrient> IS NOT NULL` on `product_search` | `ensureNutrientIndexes` in the sync process, then SQLite with `product_search` |
  * | `tags` | `id INTEGER PRIMARY KEY`, `key TEXT UNIQUE` (a `mirrorTagKey(facet, storedTag)`) | the ingester, before each page |
@@ -20,10 +20,10 @@
  *
  * Every auxiliary table and trigger is created by migration 1, which runs on an empty file before
  * any data, and migration 2 adds `mirror_load`'s `etag` and `skipped_lines` columns. Migration 3
- * adds `products.names` and the nutrient columns, `products_fts`, `product_search`, and their
- * triggers: on a populated store all of them start empty, and the record-version reload that
- * `TEXT_SEARCH_RECORD_VERSION` starts fills them as it rewrites each row. No migration
- * builds an index: one built over a populated table when a process opens the store blocks the
+ * adds the nutrient columns and product_search. Migration 4 adds a nullable projection
+ * for the replacement index. On upgrade the old triggers remove postings as the ingester
+ * clears each row's legacy names column.
+ * on rewrite. No migration builds an index over existing rows, which would block readers for minutes.
  * serving process for minutes. The indexes above come from the sync
  * process instead, which a reader keeps reading through under WAL: a full load builds them after
  * its sweep and before it completes, one sorted pass each, and any run on a loaded store first
@@ -55,27 +55,40 @@ import { type MirrorLockHolder, readMirrorLock } from './mirror-lock.js';
 import {
   BRAND_KEY_RECORD_VERSION,
   GREEN_SCORE_RECORD_VERSION,
+  NAMES_AND_ORIGINS_RECORD_VERSION,
   TEXT_SEARCH_RECORD_VERSION,
 } from './record-builder.js';
 
 /** Schema version the store's migrations reach. */
-const STORE_SCHEMA_VERSION = 3;
+const STORE_SCHEMA_VERSION = 4;
 
 /** The `products` and `product_search` column of each `nutrient_filters` nutrient. */
 export const NUTRIENT_COLUMNS: readonly IndexedNutrientKey[] =
   NUTRIENT_FIELDS.map(indexedNutrientKey);
 
-/** The FTS5 index over `products.names`. */
-export const NAMES_FTS = 'products_fts';
+/** The FTS5 index over products.name_terms. */
+export const NAMES_FTS = 'products_fts_v6';
 
 /**
- * How the names index splits text. `unicode61` folds case and, with `remove_diacritics 2`, every
- * diacritic (`crème` reads `creme`); `porter` stems English and the plural endings Romance
- * languages share with it, so `cookie` and `cookies`, `fraise` and `fraises` match alike. A Han,
- * Kana, or Thai run has no separators for it to split on, so it stays one token; those queries are
- * never served here (`mirror-text-query.ts`).
+ * The old names column remains populated until the next rewrite. A separate nullable column
+ * keeps v5 names out of both the delete trigger and the external content view, including during
+ * a mixed-version load. The view gives FTS5's rank=1 integrity check exactly the indexed rows.
+ * ASCII tokenization preserves all non-ASCII letters and marks after language-specific analysis.
  */
-const NAMES_TOKENIZER = 'porter unicode61 remove_diacritics 2';
+const NAMES_DDL = [
+  'CREATE VIEW IF NOT EXISTS indexed_names AS SELECT rowid, name_terms FROM products WHERE name_terms IS NOT NULL',
+  `CREATE VIRTUAL TABLE IF NOT EXISTS ${NAMES_FTS} USING fts5(name_terms, content='indexed_names', content_rowid='rowid', tokenize='ascii')`,
+  `CREATE TRIGGER IF NOT EXISTS ${NAMES_FTS}_ai AFTER INSERT ON products WHEN new.name_terms IS NOT NULL BEGIN
+    INSERT INTO ${NAMES_FTS}(rowid, name_terms) VALUES (new.rowid, new.name_terms);
+  END`,
+  `CREATE TRIGGER IF NOT EXISTS ${NAMES_FTS}_au AFTER UPDATE OF name_terms ON products WHEN old.name_terms IS NOT new.name_terms BEGIN
+    INSERT INTO ${NAMES_FTS}(${NAMES_FTS}, rowid, name_terms) SELECT 'delete', old.rowid, old.name_terms WHERE old.name_terms IS NOT NULL;
+    INSERT INTO ${NAMES_FTS}(rowid, name_terms) SELECT new.rowid, new.name_terms WHERE new.name_terms IS NOT NULL;
+  END`,
+  `CREATE TRIGGER IF NOT EXISTS ${NAMES_FTS}_ad AFTER DELETE ON products WHEN old.name_terms IS NOT NULL BEGIN
+    INSERT INTO ${NAMES_FTS}(${NAMES_FTS}, rowid, name_terms) VALUES ('delete', old.rowid, old.name_terms);
+  END`,
+] as const;
 
 /** The partial index over `product_search` rows carrying a value for `column`. */
 export function nutrientIndexName(column: IndexedNutrientKey): string {
@@ -94,28 +107,10 @@ const WRITE_PRODUCT_SEARCH = `INSERT INTO product_search(rid, code, ${NUTRIENT_C
     ON CONFLICT(rid) DO UPDATE SET code = excluded.code, ${NUTRIENT_COLUMNS.map((c) => `${c} = excluded.${c}`).join(', ')}`;
 
 /**
- * Migration 3: the names a text query matches and the per-100 nutrient values, their FTS5 index,
- * and `product_search`. DDL only: a populated store gains empty structures, which the record-version
- * reload fills row by row, so the serving process's open builds nothing.
+ * Migration 3 adds per-100 nutrient values and product_search.
+ * The reload fills them row by row, so the serving process's open builds nothing.
  */
 const TEXT_SEARCH_DDL = [
-  `CREATE VIRTUAL TABLE IF NOT EXISTS ${NAMES_FTS} USING fts5(names, content='products', content_rowid='rowid', tokenize='${NAMES_TOKENIZER}')`,
-  /**
-   * The framework's upsert rewrites every column, so each trigger is guarded as `products_tags_au`
-   * is: a NULL name is never indexed, and an unchanged one (every product on a reload over
-   * unchanged names) costs the index nothing. An external-content index deletes by the old text,
-   * which `products.names` still holds when the trigger runs.
-   */
-  `CREATE TRIGGER IF NOT EXISTS ${NAMES_FTS}_ai AFTER INSERT ON products WHEN new.names IS NOT NULL BEGIN
-    INSERT INTO ${NAMES_FTS}(rowid, names) VALUES (new.rowid, new.names);
-  END`,
-  `CREATE TRIGGER IF NOT EXISTS ${NAMES_FTS}_au AFTER UPDATE OF names ON products WHEN old.names IS NOT new.names BEGIN
-    INSERT INTO ${NAMES_FTS}(${NAMES_FTS}, rowid, names) SELECT 'delete', old.rowid, old.names WHERE old.names IS NOT NULL;
-    INSERT INTO ${NAMES_FTS}(rowid, names) SELECT new.rowid, new.names WHERE new.names IS NOT NULL;
-  END`,
-  `CREATE TRIGGER IF NOT EXISTS ${NAMES_FTS}_ad AFTER DELETE ON products WHEN old.names IS NOT NULL BEGIN
-    INSERT INTO ${NAMES_FTS}(${NAMES_FTS}, rowid, names) VALUES ('delete', old.rowid, old.names);
-  END`,
   `CREATE TABLE IF NOT EXISTS product_search (rid INTEGER PRIMARY KEY, code TEXT NOT NULL, ${NUTRIENT_COLUMNS.map((c) => `${c} REAL`).join(', ')})`,
   `CREATE TRIGGER IF NOT EXISTS product_search_ai AFTER INSERT ON products BEGIN
     ${WRITE_PRODUCT_SEARCH};
@@ -256,6 +251,7 @@ export function openMirrorStore(path: string, busyTimeoutMs?: number): MirrorSto
       // After `doc`, where migration 3's `ALTER`s append them on an older store: one layout for both.
       names: 'TEXT',
       ...Object.fromEntries(NUTRIENT_COLUMNS.map((column) => [column, 'REAL' as const])),
+      name_terms: 'TEXT',
     },
     version: STORE_SCHEMA_VERSION,
     migrations: [
@@ -293,6 +289,19 @@ export function openMirrorStore(path: string, busyTimeoutMs?: number): MirrorSto
               handle.exec(`ALTER TABLE products ADD COLUMN ${column} ${type}`);
           }
           for (const statement of TEXT_SEARCH_DDL) handle.exec(statement);
+        },
+      },
+      {
+        version: 4,
+        up(handle) {
+          if (
+            !handle
+              .prepare("SELECT 1 FROM pragma_table_info('products') WHERE name = 'name_terms'")
+              .get()
+          ) {
+            handle.exec('ALTER TABLE products ADD COLUMN name_terms TEXT');
+          }
+          for (const statement of NAMES_DDL) handle.exec(statement);
         },
       },
     ],
@@ -469,16 +478,17 @@ export async function indexesBrandKeys(store: MirrorStore): Promise<boolean> {
 }
 
 /**
- * Whether the store serves a search carrying a text query, a nutrient constraint, or the `states`
- * facet: its last completed full load was built at `TEXT_SEARCH_RECORD_VERSION` or later. Until
- * such a load completes some rows lack their names, nutrient values, and state (every row of an
- * older load, and the rows a reload part-way through has not rewritten yet), so such a search would
- * miss products. A reload of a store already at that version keeps it serving: the load it
- * replaces stays the last completed one until it completes.
+ * Nutrient constraints and the states facet need only the v5 product_search and tag data.
  */
 export async function indexesTextSearch(store: MirrorStore): Promise<boolean> {
   const load = readMirrorLoad(await store.raw());
   return load !== undefined && load.recordVersion >= TEXT_SEARCH_RECORD_VERSION;
+}
+
+/** Names and origin postings are complete only after every row has been built with v6 or later. */
+export async function indexesNamesAndOrigins(store: MirrorStore): Promise<boolean> {
+  const load = readMirrorLoad(await store.raw());
+  return load !== undefined && load.recordVersion >= NAMES_AND_ORIGINS_RECORD_VERSION;
 }
 
 /** What `mirror:status` and `mirror:verify` print. */

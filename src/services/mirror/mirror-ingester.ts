@@ -604,7 +604,8 @@ function toRows(records: MirrorRecord[], generation: number, options: IngestOpti
       [...new Set(record.tags.map((key) => ids.get(key) as number))].sort((a, b) => a - b),
     ),
     doc: JSON.stringify(record.doc),
-    names: record.names,
+    names: null,
+    name_terms: record.names,
     ...record.nutrients,
   }));
 }

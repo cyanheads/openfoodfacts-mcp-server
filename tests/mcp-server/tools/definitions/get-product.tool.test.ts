@@ -1521,14 +1521,184 @@ describe('off_get_product', () => {
     }
   });
 
-  // ── #40: sub-ingredients nest under their parent instead of being dropped ──
-  //
-  // Fixtures are the real upstream payloads, so the tree shapes and the percent_estimate values
-  // are what Open Food Facts actually sends. Output assertions go through output.parse(): a raw
-  // handler return bypasses the schema, and an undeclared nested key would pass there and then be
-  // stripped on the wire.
+  describe('NOVA markers (#112)', () => {
+    it('keeps a group-only read independent of markers', async () => {
+      mockGetProductFields.mockResolvedValue(liveRead({ nova_group: 4 }));
+      const result = await runToolContract(offGetProductTool, {
+        barcode: '5449000000996',
+        fields: ['nova_group'],
+      });
+      expect(mockGetProductFields.mock.calls[0]?.[1]).toBe('nova_group');
+      expect(result.structuredContent).toEqual({
+        barcode: '5449000000996',
+        source: 'off_api',
+        requested_fields: ['nova_group'],
+        product: { nova_group: 4 },
+      });
+      expect(contractText(result)).toContain('**Scores:** NOVA: 4');
+      expect(contractText(result)).not.toContain('NOVA markers');
+    });
 
-  describe('nested sub-ingredients (#40)', () => {
+    it('returns all groups in order and keeps pairs in source order on a full read', async () => {
+      mockGetProduct.mockResolvedValue(
+        liveRead({
+          nova_group: 4,
+          nova_groups_markers: {
+            4: [
+              ['additives', 'en:e150d'],
+              ['*other*', 'en:a_b'],
+            ],
+            3: [['categories', 'en:sodas']],
+          },
+        }),
+      );
+      const result = await runToolContract(offGetProductTool, { barcode: '5449000000996' });
+      expect(result.structuredContent).toEqual({
+        barcode: '5449000000996',
+        source: 'off_api',
+        product: {
+          nova_group: 4,
+          nova_markers: [
+            { group: 3, source: 'categories', tag: 'en:sodas' },
+            { group: 4, source: 'additives', tag: 'en:e150d' },
+            { group: 4, source: '*other*', tag: 'en:a_b' },
+          ],
+        },
+      });
+      expect(contractText(result)).toContain(
+        '**NOVA markers:**\n- Group 3: categories — en:sodas\n- Group 4: additives — en:e150d\n- Group 4: \\*other\\* — en:a_b',
+      );
+    });
+
+    it.each([
+      ['0008017310112', 2, 'categories', 'en:vinegars'],
+      ['0016000490949', 3, 'ingredients', 'en:sugar'],
+    ] as const)('expands the marker subset once for %s', async (barcode, group, source, tag) => {
+      mockGetProductFields.mockResolvedValue(
+        liveRead({
+          nova_group: group,
+          nova_groups_markers: { [group]: [[source, tag]] },
+        }),
+      );
+      const result = await runToolContract(offGetProductTool, {
+        barcode,
+        fields: ['nova_markers', 'nova_markers'],
+      });
+      expect(mockGetProductFields.mock.calls[0]?.[1]).toBe('nova_groups_markers,nova_group');
+      expect(result.structuredContent).toMatchObject({
+        requested_fields: ['nova_markers', 'nova_group'],
+        product: { nova_group: group, nova_markers: [{ group, source, tag }] },
+      });
+      expect(contractText(result)).toContain(`- Group ${group}: ${source} — ${tag}`);
+    });
+
+    it.each([[], { 4: ['ingredients'] }, { x: [] }].map((markers) => ({ markers })))(
+      'keeps a malformed marker set unknown ($markers)',
+      async ({ markers }) => {
+        mockGetProduct.mockResolvedValue({
+          source: 'off_api',
+          product: { nova_group: 4, nova_groups_markers: markers },
+        });
+        const result = await runToolContract(offGetProductTool, { barcode: '5449000000996' });
+        expect(result.structuredContent).toEqual({
+          barcode: '5449000000996',
+          source: 'off_api',
+          product: { nova_group: 4 },
+        });
+        expect(contractText(result)).not.toContain('NOVA markers');
+      },
+    );
+
+    it('distinguishes an explicit empty marker set from missing data', async () => {
+      mockGetProduct
+        .mockResolvedValueOnce(liveRead({ nova_group: 1, nova_groups_markers: {} }))
+        .mockResolvedValueOnce(liveRead({}));
+      const empty = await runToolContract(offGetProductTool, { barcode: '0030000010402' });
+      expect(empty.structuredContent).toMatchObject({
+        product: { nova_group: 1, nova_markers: [] },
+      });
+      expect(contractText(empty)).toContain('**NOVA markers:** No markers');
+      const absent = await runToolContract(offGetProductTool, { barcode: '0075779920002' });
+      expect(absent.structuredContent).not.toHaveProperty('product.nova_markers');
+      expect(contractText(absent)).not.toContain('NOVA markers');
+      expect(
+        offGetProductTool.input.safeParse({
+          barcode: '0075779920002',
+          fields: ['nova_groups_markers'],
+        }).success,
+      ).toBe(false);
+    });
+  });
+
+  /** Parse the output at every depth. A handler-only assertion misses keys stripped on the wire. */
+  describe('nested sub-ingredients (#40, #114)', () => {
+    it.each(['full', 'subset'])(
+      'preserves parsed and estimated shares independently down to folded descendants on a %s read',
+      async (mode) => {
+        const leaf = { text: 'cocoa 8%' };
+        const fold = { text: 'salt', percent: 0, percent_estimate: 0.25 };
+        const third = { text: 'silica', percent: 1.2, percent_estimate: 0 };
+        const second = { text: 'hazelnut', percent: 13, percent_estimate: 13.5 };
+        const top = { text: 'spread', percent: 25, percent_estimate: 26 };
+        const read = liveRead({
+          ingredients: [
+            {
+              ...top,
+              ingredients: [
+                {
+                  ...second,
+                  ingredients: [
+                    {
+                      ...third,
+                      ingredients: [
+                        fold,
+                        { text: 'oil', percent_estimate: 1 },
+                        { text: 'fibre', percent: 1 },
+                        leaf,
+                      ],
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+        });
+        const input = { barcode: '3560071507480' };
+        mockGetProduct.mockResolvedValue(read);
+        mockGetProductFields.mockResolvedValue(read);
+        const result = await runToolContract(
+          offGetProductTool,
+          mode === 'full' ? input : { ...input, fields: ['ingredients'] },
+        );
+        expect(result.structuredContent).toEqual({
+          ...input,
+          source: 'off_api',
+          ...(mode === 'subset' && { requested_fields: ['ingredients'] }),
+          product: {
+            ingredients: [
+              {
+                ...top,
+                ingredients: [
+                  {
+                    ...second,
+                    ingredients: [
+                      third,
+                      fold,
+                      { text: 'oil', percent_estimate: 1 },
+                      { text: 'fibre', percent: 1 },
+                      leaf,
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        });
+        expect(contractText(result)).toContain(
+          '- spread (25% (~26%))\n  - hazelnut (13% (~13.5%))\n    - silica (1.2% (~0%))\n    - salt (0% (~0.25%))\n    - oil (~1%)\n    - fibre (1%)\n    - cocoa 8%\n',
+        );
+      },
+    );
     it('leaves a product with no sub-ingredients unchanged on both surfaces', async () => {
       // 3046920022651 parses to four flat entries — the characterization the nesting must not move.
       mockGetProduct.mockResolvedValue(liveRead(fixtureProduct('3046920022651')));
@@ -1619,6 +1789,7 @@ describe('off_get_product', () => {
         {
           id: 'en:wheat-flour',
           text: 'Farine de blé',
+          percent: 34.8,
           percent_estimate: 35.05,
           vegan: 'yes',
           vegetarian: 'yes',
@@ -1626,6 +1797,7 @@ describe('off_get_product', () => {
         {
           id: 'en:whole-wheat-flour',
           text: 'farine de blé complet',
+          percent: 15.2,
           percent_estimate: 12.76,
           vegan: 'yes',
           vegetarian: 'yes',
@@ -1639,9 +1811,9 @@ describe('off_get_product', () => {
       // content[]: each child sits indented directly under its parent.
       const lines = firstText(offGetProductTool.format!(result)).split('\n');
       const at = (text: string) => lines.findIndex((line) => line.includes(text));
-      expect(lines[at('Céréale')]).toMatch(/^- Céréale \(id: en:cereal, ~47\.75%/);
+      expect(lines[at('Céréale')]).toMatch(/^- Céréale \(id: en:cereal, 50% \(~47\.75%\)/);
       expect(lines[at('Céréale') + 1]).toBe(
-        '  - Farine de blé (id: en:wheat-flour, ~35.05%, vegan: yes, vegetarian: yes)',
+        '  - Farine de blé (id: en:wheat-flour, 34.8% (~35.05%), vegan: yes, vegetarian: yes)',
       );
       expect(lines[at('Céréale') + 2]).toMatch(
         /^ {2}- farine de blé complet \(id: en:whole-wheat-flour/,
@@ -3831,6 +4003,7 @@ describe('off_get_product', () => {
         'nutriscore_grade',
         'nutriscore_score',
         'nova_group',
+        'nova_markers',
         'ecoscore_grade',
         'ecoscore_score',
         'nutrient_levels',

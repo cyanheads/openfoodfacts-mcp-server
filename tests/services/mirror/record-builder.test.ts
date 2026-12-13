@@ -647,7 +647,7 @@ describe('buildMirrorRecord', () => {
       traces_tags: ['en:spreads'],
       nova_groups_tags: ['en:4-ultra-processed-food-and-drink-products'],
       packaging_tags: ['en:jar'],
-      origins_tags: ['en:italy'],
+      origins_tags: ['en:italy', 'en:spain', 'en:italy'],
     });
     expect(new Set(tags).size).toBe(tags.length);
     expect([...tags].sort()).toEqual(
@@ -657,6 +657,8 @@ describe('buildMirrorRecord', () => {
         'brands:xx:slimfast',
         'traces:en:spreads',
         'nova_groups:en:4-ultra-processed-food-and-drink-products',
+        'origins:en:italy',
+        'origins:en:spain',
       ].sort(),
     );
   });
@@ -734,6 +736,76 @@ describe('buildMirrorRecord', () => {
   });
 });
 
+describe('ingredient details and origins in the record', () => {
+  it('keeps estimates and origin tags independent of any reported percentages', () => {
+    const { doc } = record({
+      code: '0070796602047',
+      origins_tags: ['en:italy', 'en:spain'],
+      ingredients: [{ percent_estimate: 0, percent_min: 0, percent_max: 1 }],
+    });
+    expect(doc.origins_tags).toEqual(['en:italy', 'en:spain']);
+    expect(doc.ingredients).toEqual([{ percent_estimate: 0 }]);
+    expect(fieldsNewerThan(5, ['origins_tags', 'nova_group', 'ingredients_text'])).toEqual([]);
+  });
+
+  it('distinguishes multiple NOVA groups, no markers and an absent field', () => {
+    expect(record(fixture('7613035530799').line).doc.nova_groups_markers).toEqual({
+      3: [['ingredients', 'en:sugar']],
+      4: [
+        ['additives', 'en:e322'],
+        ['ingredients', 'en:flavouring'],
+        ['ingredients', 'en:vegetable-fiber'],
+      ],
+    });
+    expect(record(fixture('0030000010402').line).doc.nova_groups_markers).toEqual({});
+    expect(record(fixture('0075779920002').line).doc).not.toHaveProperty('nova_groups_markers');
+  });
+
+  it('keeps parsed shares down the tree independently of estimates and bounds', () => {
+    const { doc } = record({
+      code: '0799475327049',
+      ingredients: [
+        {
+          percent: 0,
+          ingredients: [
+            {
+              percent_estimate: 1,
+              ingredients: [
+                {
+                  percent_min: 0,
+                  ingredients: [{ id: 'en:e551', percent: 1.2, percent_estimate: 0 }],
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    });
+    expect(doc.ingredients).toEqual([
+      {
+        percent: 0,
+        ingredients: [
+          {
+            percent_estimate: 1,
+            ingredients: [{ ingredients: [{ id: 'en:e551', percent: 1.2, percent_estimate: 0 }] }],
+          },
+        ],
+      },
+    ]);
+  });
+
+  it('names only the parts missing at each record version, in request order', () => {
+    const fields = ['nova_group', 'nova_groups_markers', 'lang', 'ingredients', 'origins_tags'];
+    expect(fieldsNewerThan(1, fields)).toEqual([
+      'nova_groups_markers',
+      'lang',
+      'ingredients[].percent',
+    ]);
+    expect(fieldsNewerThan(5, fields)).toEqual(['nova_groups_markers', 'ingredients[].percent']);
+    expect(fieldsNewerThan(6, fields)).toEqual([]);
+  });
+});
+
 describe('generic_name and nutrient_levels (#87)', () => {
   it.each<[string, Json, string | undefined]>([
     // 4000417025005: the v2 read answers "" although the English name is set.
@@ -806,13 +878,10 @@ describe('main language, ingredient texts, label photos, and score points (#91, 
   const IMAGES = 'https://images.openfoodfacts.org/images/products/301/762/042/2003';
   const doc = (fields: Json) => record({ code: CODE, schema_version: 1004, ...fields }).doc;
 
-  it('builds at record version 5 through the seam the sync reads, past 3, the version that added the six fields', () => {
-    // The sync reloads a store whose last load is older than the builder it is handed
-    // (mirror-sync.test.ts); the production builder is this module, at 3 since #91 and #93, at
-    // 4 since #98 keyed brands, and at 5 since #97 and #106 added names, nutrients, and states.
+  it('exposes the version that triggers a full reload through the sync builder', () => {
     const builder: MirrorBuilder = recordBuilder;
-    expect(builder.MIRROR_RECORD_VERSION).toBe(5);
-    expect(MIRROR_RECORD_VERSION).toBe(5);
+    expect(builder.MIRROR_RECORD_VERSION).toBe(6);
+    expect(recordBuilder.NAMES_AND_ORIGINS_RECORD_VERSION).toBe(6);
     expect(fieldsNewerThan(3, ['lang', 'nutriscore_score', 'image_nutrition_url'])).toEqual([]);
   });
 
@@ -1164,6 +1233,7 @@ describe('mirrorTagKey and toStoredTag', () => {
       'nova_groups',
       'environmental_score',
       'countries',
+      'origins',
       'states',
     ]);
   });
@@ -1194,6 +1264,7 @@ describe('mirrorTagKey and toStoredTag', () => {
     ['ingredients_analysis', 'en:palm-oil-free', 'en:palm-oil-free'],
     ['nutrition_grades', 'a', 'a'],
     ['countries', 'en:france', 'en:france'],
+    ['origins', 'en:sicily', 'en:sicily'],
   ])('maps %s %s to %s', (facet, canonical, stored) => {
     expect(toStoredTag(facet, canonical)).toBe(stored);
   });
@@ -1205,7 +1276,7 @@ describe('mirrorTagKey and toStoredTag', () => {
     },
   );
 
-  it.each(['origins', 'packaging', 'brands_tags', '', 'constructor', '__proto__'])(
+  it.each(['origin', 'packaging', 'brands_tags', '', 'constructor', '__proto__'])(
     'throws for the facet %j outside MIRROR_TAG_FACETS',
     (facet) => {
       expect(() => toStoredTag(facet, 'en:x')).toThrow(`Unknown mirror tag facet: ${facet}`);
@@ -1396,32 +1467,46 @@ describe('serving scanner timing', () => {
 describe('the names, nutrients, and state a text search reads (#97, #106)', () => {
   const CODE = '3017620422003';
 
-  it('starts at record version 5, the version the builder writes', () => {
+  it('keeps nutrient and state indexes available from record version 5', () => {
     expect(TEXT_SEARCH_RECORD_VERSION).toBe(5);
     expect(TEXT_SEARCH_RECORD_VERSION).toBeLessThanOrEqual(MIRROR_RECORD_VERSION);
   });
 
-  it('holds the product and generic name of the main language and of each searched language, trimmed, each once', () => {
+  it('retains different analyses of identical names in different languages', () => {
+    const english = record({ code: CODE, product_name_en: 'Carrots' }).names;
+    const french = record({ code: CODE, generic_name_fr: 'Carrots' }).names;
+    const both = record({
+      code: CODE,
+      product_name_en: 'Carrots',
+      generic_name_fr: 'Carrots',
+    }).names;
+    expect(english).toBe('encarrot');
+    expect(french).toBe('frcarot');
+    expect(both).toBe('encarrot z frcarot');
+  });
+
+  it('indexes both name families, preserving equal translations and ignoring unsearched fields', () => {
     const { names } = record(fixture('7613035530799').line);
     // product_name_zh is a language the text path does not search; empty generic names are skipped.
-    expect(names).toBe(
-      [
-        'NESQUIK Moins de Sucres',
-        'NESQUIK Moins de Sucres Poudre Cacaotée Boîte 350g',
-        'Nesquik',
-        'Préparation en poudre instantanée pour boisson cacaotée',
-      ].join('\n'),
-    );
+    expect(names?.split(' z ')).toEqual([
+      'ennesquik enmoin ende ensucr',
+      'frnesquik frmoin frde frsucr frpoudr frcacaot frboit fr350g',
+      'frprepa fren frpoudr frinstantan frpour frboison frcacaot',
+      'itnesquik',
+      'esnesquik',
+      'mainnesquik mainmoins mainde mainsucres',
+    ]);
     expect(
       record({
         code: CODE,
-        product_name: '  Jus d’orange ',
-        product_name_fr: 'Jus d’orange',
+        product_name: '  Jus orange ',
+        product_name_fr: 'Jus orange',
+        generic_name_fr: '  Jus orange ',
         product_name_ja: 'オレンジジュース',
         generic_name_de: 'Orangensaft',
         product_name_en_imported: 'Orange juice',
       }).names,
-    ).toBe('Jus d’orange\nOrangensaft');
+    ).toBe('frjus frorang z deorangensaft z mainjus mainorange');
   });
 
   it('holds no names for a product with none, or with only blank ones', () => {

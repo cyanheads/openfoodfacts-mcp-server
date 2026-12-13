@@ -457,8 +457,7 @@ export function holdsOnlyPreparedFigures(nutriments: Record<string, unknown> | u
  * qualifies.
  */
 export type AsSoldSelection =
-  | { status: 'read'; nutriments: Record<string, number> }
-  | { status: 'none' };
+  { status: 'read'; nutriments: Record<string, number> } | { status: 'none' };
 
 /**
  * Source rank, Product Opener's `%source_priority`; any other source ranks after these three. A

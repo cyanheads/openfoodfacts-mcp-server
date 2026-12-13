@@ -2210,7 +2210,7 @@ describe('OpenFoodFactsService', () => {
     it('charges the search budget per attempt on a tag-only search, and names it on refusal', async () => {
       const limited = withSearchBudgets(2, 100);
       const ctx = createMockContext({ errors: offSearchProductsTool.errors });
-      global.fetch = vi.fn().mockResolvedValue(mockResponse('Service Unavailable', 503));
+      global.fetch = vi.fn().mockResolvedValue(mockResponse('Bad Gateway', 502));
 
       const error = await settle(() =>
         limited.searchProducts({ categories_tag: 'en:pizzas', page: 1, page_size: 20 }, ctx),
@@ -2579,11 +2579,20 @@ describe('OpenFoodFactsService', () => {
         'tag search',
         (s) => s.searchProducts({ categories_tag: 'en:pizzas', page: 1 }, createMockContext()),
       ],
+      [
+        'live brand count',
+        (s) =>
+          s.searchProducts(
+            { brands_tag: 'lindt', page: 1, page_size: 1 },
+            createMockContext(),
+            'live_count',
+          ),
+      ],
       ['text search', (s) => s.searchProducts({ query: 'pizza', page: 1 }, createMockContext())],
       ['taxonomy lookup', (s) => s.suggestTaxonomy('category', 'pizza', createMockContext())],
     ];
 
-    describe.each(UPSTREAM_PATHS)('a refusal on the %s (#102)', (_path, run) => {
+    describe.each(UPSTREAM_PATHS)('a refusal on the %s (#102)', (path, run) => {
       it.each([
         [400, { detail: 'page_size * page must be <= 10000' }],
         [501, 'Not Implemented'],
@@ -2610,7 +2619,7 @@ describe('OpenFoodFactsService', () => {
         [425, 'upstream_timeout', JsonRpcErrorCode.Timeout],
         [429, 'rate_limited', JsonRpcErrorCode.RateLimited],
         [500, 'upstream_error', JsonRpcErrorCode.ServiceUnavailable],
-        [503, 'upstream_error', JsonRpcErrorCode.ServiceUnavailable],
+        [path === 'tag search' ? 502 : 503, 'upstream_error', JsonRpcErrorCode.ServiceUnavailable],
         [504, 'upstream_timeout', JsonRpcErrorCode.Timeout],
       ])('keeps a %i a retryable %s, retried for the full budget', async (status, reason, code) => {
         global.fetch = besideProbe(async () => mockResponse('Upstream failure', status));
@@ -2680,12 +2689,24 @@ describe('OpenFoodFactsService', () => {
       },
     );
 
-    it('keeps an HTML-bodied 503 an upstream_error that names load, retried for the full budget', async () => {
+    it('hands a 503 on a tag result to the text index after a transient error', async () => {
+      global.fetch = vi
+        .fn()
+        .mockResolvedValueOnce(mockResponse('Bad gateway', 502))
+        .mockResolvedValue(mockResponse({ detail: 'unavailable' }, 503));
+      const result = await onFakeTimers(() =>
+        svc.searchProducts({ categories_tag: 'en:pizzas' }, createMockContext()),
+      );
+      expect(result).toEqual({ status: 'use_text_index' });
+      expect(global.fetch).toHaveBeenCalledTimes(2);
+    });
+
+    it('keeps an HTML-bodied 503 on a live count an upstream_error that names load, retried for the full budget', async () => {
       const ctx = createMockContext({ errors: offSearchProductsTool.errors });
       global.fetch = vi.fn().mockResolvedValue(mockResponse(refusalPage, 503));
 
       const error = await settle(() =>
-        svc.searchProducts({ categories_tag: 'en:pizzas', page: 2, page_size: 50 }, ctx),
+        svc.searchProducts({ brands_tag: 'lindt', page: 1, page_size: 1 }, ctx, 'live_count'),
       );
 
       expect(global.fetch).toHaveBeenCalledTimes(4);
@@ -6000,6 +6021,60 @@ describe('OpenFoodFactsService', () => {
         ]);
       });
 
+      it.each([
+        ['/autocomplete', { origins_tag: 'en:italy' }],
+        ['/search', { ingredients_entered: true }],
+      ] as const)('cancels the fallback during %s', async (path, input) => {
+        scriptFetch({ status: 503 }, 'hang');
+        const controller = new AbortController();
+        const { result } = await clockedTool(() => {
+          setTimeout(() => controller.abort(), 100);
+          return runToolContract(offSearchProductsTool, input, {
+            context: { signal: controller.signal },
+          });
+        });
+        expect(result.structuredContent).toMatchObject({
+          error: { code: JsonRpcErrorCode.RequestCancelled },
+        });
+        expect(requestedPaths()).toEqual(['/api/v2/search', path]);
+      });
+
+      it('bounds delayed aliases and text retries by the time left after the live read', async () => {
+        scriptFetch('hang', { status: 503, afterMs: 10000 }, 'hang');
+        const { settledAtMs, result } = await clockedTool(() =>
+          runToolContract(offSearchProductsTool, { origins_tag: 'en:italy' }),
+        );
+        expect(settledAtMs).toBe(55000);
+        expect(requestedPaths()).toEqual([
+          '/api/v2/search',
+          '/api/v2/search',
+          '/autocomplete',
+          '/autocomplete',
+          '/search',
+        ]);
+        expect(result.structuredContent).toMatchObject({
+          error: { data: { reason: 'upstream_timeout', retryable: true } },
+        });
+        expect(JSON.stringify(result.content)).toContain('smaller page_size');
+      });
+
+      it('exhausts retries only on the index when both hosts return 503', async () => {
+        scriptFetch({ status: 503 });
+        const { result } = await clockedTool(() =>
+          runToolContract(offSearchProductsTool, { categories_tag: 'en:olive-oils' }),
+        );
+        expect(requestedPaths()).toEqual([
+          '/api/v2/search',
+          '/search',
+          '/search',
+          '/search',
+          '/search',
+        ]);
+        expect(result.structuredContent).toMatchObject({
+          error: { data: { reason: 'upstream_error', status: 503, retryAttempts: 4 } },
+        });
+      });
+
       it('settles a search with tag filters at 55 s: parallel lookups, then one search', async () => {
         scriptFetch('hang');
 
@@ -7032,6 +7107,7 @@ describe('OpenFoodFactsService', () => {
       'nutriscore_grade',
       'nutriscore_score',
       'nova_group',
+      'nova_groups_markers',
       'ecoscore_grade',
       'ecoscore_score',
       'nutrient_levels',
@@ -8538,9 +8614,23 @@ describe('OpenFoodFactsService', () => {
         return vi.mocked(searchByTags).mock.calls.map(([, search]) => search);
       }
 
-      describe('on a version-5 store', () => {
+      it('declines a confirmed origin on a mixed v5 load even when tool preflight passed', async () => {
+        await writeMirror(CORPUS, { sql: [loadAt(5)], recordVersion: 6 });
+        forbidFetch();
+        const search = { ...HUMMUS, origins_tag: 'en:italy', page: 11 };
+        expect(await svc.searchProducts(search, createMockContext())).toEqual({
+          status: 'page_out_of_range',
+          bound: 'live_max_page',
+        });
+        expect(
+          await svc.searchProducts({ ...search, query: 'classic', page: 501 }, createMockContext()),
+        ).toEqual({ status: 'page_out_of_range', bound: 'text_window' });
+        expect(global.fetch).not.toHaveBeenCalled();
+      });
+
+      describe('on a version-6 store', () => {
         beforeEach(async () => {
-          await writeMirror(CORPUS, { sql: [loadAt(5)] });
+          await writeMirror(CORPUS, { sql: [loadAt(6)] });
           forbidFetch();
         });
 
@@ -8553,7 +8643,7 @@ describe('OpenFoodFactsService', () => {
           ]);
           expect(
             await storeSearches(() => svc.searchProducts({ ...HUMMUS, query: 'classic' }, ctx)),
-          ).toEqual([{ ...HUMMUS_SEARCH, text: '"classic"' }]);
+          ).toEqual([{ ...HUMMUS_SEARCH, text: ['classic'] }]);
           expect(
             await storeSearches(() =>
               svc.searchProducts({ ...HUMMUS, nutrient_filters: FAT_BELOW_10 }, ctx),
@@ -8568,7 +8658,7 @@ describe('OpenFoodFactsService', () => {
           expect(await storeSearches(() => svc.searchProducts(off, ctx))).toEqual([HUMMUS_SEARCH]);
           expect(
             await storeSearches(() => svc.searchProducts({ ...off, query: 'classic' }, ctx)),
-          ).toEqual([{ ...HUMMUS_SEARCH, text: '"classic"' }]);
+          ).toEqual([{ ...HUMMUS_SEARCH, text: ['classic'] }]);
           expect(
             await storeSearches(() =>
               svc.searchProducts({ ...off, nutrient_filters: FAT_BELOW_10 }, ctx),
@@ -8589,7 +8679,7 @@ describe('OpenFoodFactsService', () => {
           ]);
           expect(
             await storeSearches(() => svc.searchProducts({ ...on, query: 'classic' }, ctx)),
-          ).toEqual([{ ...HUMMUS_SEARCH, include, text: '"classic"' }]);
+          ).toEqual([{ ...HUMMUS_SEARCH, include, text: ['classic'] }]);
           expect(
             await storeSearches(() =>
               svc.searchProducts({ ...on, nutrient_filters: FAT_BELOW_10 }, ctx),
@@ -8750,14 +8840,14 @@ describe('OpenFoodFactsService', () => {
       const PER_100ML = '0008017310112';
 
       /**
-       * The product fields a row built at record version 1 lacks, in the order a full read requests
-       * them: record version 2 added generic_name and nutrient_levels, and 3 added the other six.
+       * Top-level product fields a row built at record version 1 lacks.
        */
       const VERSION_1_LACKS = [
         'generic_name',
         'lang',
         'ingredients_text_languages',
         'nutriscore_score',
+        'nova_groups_markers',
         'ecoscore_score',
         'nutrient_levels',
         'image_ingredients_url',
@@ -8780,6 +8870,7 @@ describe('OpenFoodFactsService', () => {
         expect(sent).toEqual(PRODUCT_FIELD_LIST);
         // The enum names the record's dates as the output does, and asks for their `_t` fields.
         const upstream: Record<string, string> = {
+          nova_markers: 'nova_groups_markers',
           last_modified: 'last_modified_t',
           created: 'created_t',
         };
@@ -8982,6 +9073,87 @@ describe('OpenFoodFactsService', () => {
           .join('\n');
       }
 
+      describe('a row built at record version 5 (#112, #114)', () => {
+        it('serves a group alone locally and reads markers and percentages live together', async () => {
+          const fixture = mirrorFixture(BOTH);
+          await writeMirror(
+            [{ ...fixture.line, nova_groups_markers: undefined, ingredients: [] }],
+            {
+              recordVersion: 5,
+            },
+          );
+          const requests = stubLive([fixture]);
+          const group = await runToolContract(offGetProductTool, {
+            barcode: BOTH,
+            fields: ['nova_group'],
+          });
+          expect(group.structuredContent).toMatchObject({
+            source: 'off_mirror',
+            product: { nova_group: 4 },
+          });
+          expect(requests).toEqual([]);
+
+          const result = await runToolContract(offGetProductTool, {
+            barcode: BOTH,
+            fields: ['ingredients', 'nova_markers'],
+          });
+          expect(requests).toEqual([`/api/v2/product/${BOTH}.json`]);
+          expect(result.structuredContent).toMatchObject({
+            source: 'off_api',
+            product: {
+              nova_markers: expect.arrayContaining([
+                { group: 4, source: 'ingredients', tag: 'en:flavouring' },
+              ]),
+              ingredients: expect.arrayContaining([
+                expect.objectContaining({ percent: 30, percent_estimate: 29.5 }),
+              ]),
+            },
+          });
+          expect(runText(result)).toContain('30% (~29.5%)');
+          expect(runText(result)).toContain('Group 4: ingredients — en:flavouring');
+        });
+
+        it.each([
+          [['ingredients'], 404, 'ingredients[].percent is absent'],
+          [['nova_markers'], 403, 'nova_markers is absent'],
+          [
+            ['ingredients', 'nova_markers'],
+            403,
+            'ingredients[].percent and nova_markers are absent',
+          ],
+          [undefined, 404, 'ingredients[].percent and nova_markers are absent'],
+        ] as const)(
+          'keeps stored data and identifies only missing parts for %j on HTTP %i',
+          async (fields, status, missing) => {
+            const ingredients = [
+              { text: 'mix', ingredients: [{ text: 'cocoa', percent_estimate: 7.5 }] },
+            ];
+            await writeMirror(
+              [{ ...mirrorFixture(OATS).line, nova_groups_markers: undefined, ingredients }],
+              { recordVersion: 5 },
+            );
+            const requests = stubProductRoute(OATS, async () => mockResponse('', status));
+            const result = await runToolContract(offGetProductTool, {
+              barcode: OATS,
+              ...(fields && { fields: [...fields] }),
+            });
+            expect(requests).toEqual([`/api/v2/product/${OATS}.json`]);
+            const { product, source, mirror_fields_unread } = result.structuredContent as Degraded;
+            expect(source).toBe('off_mirror');
+            expect(mirror_fields_unread?.startsWith(missing)).toBe(true);
+            expect(mirror_fields_unread).toContain(
+              status === 404 ? 'found no product' : 'upstream_rejected',
+            );
+            expect(runText(result)).toContain(missing.replace('[]', '\\[\\]'));
+            expect(product).not.toHaveProperty('nova_markers');
+            if (fields?.[0] !== 'nova_markers') {
+              expect(product.ingredients).toEqual(ingredients);
+              expect(runText(result)).toContain('  - cocoa (~7.5%)');
+            } else expect(product).toEqual({ nova_group: 1 });
+          },
+        );
+      });
+
       describe('a row built at record version 1 whose live read fails or finds nothing', () => {
         /** A complete store holding `code` as a row built at record version 1. */
         function writeVersion1Row(code: string): Promise<void> {
@@ -9001,7 +9173,9 @@ describe('OpenFoodFactsService', () => {
           expect((live.structuredContent as Degraded).source).toBe('off_api');
           const { product } = live.structuredContent as Degraded;
           const stored = Object.fromEntries(
-            Object.entries(product).filter(([field]) => !VERSION_1_LACKS.includes(field)),
+            Object.entries(product).filter(
+              ([field]) => field !== 'nova_markers' && !VERSION_1_LACKS.includes(field),
+            ),
           );
           return {
             stored,
@@ -9011,7 +9185,7 @@ describe('OpenFoodFactsService', () => {
         }
 
         const VERSION_1_UNREAD =
-          "generic_name, lang, ingredients_text_languages, nutriscore_score, ecoscore_score, nutrient_levels, image_ingredients_url, and image_nutrition_url are absent because they were not read, not because Open Food Facts lacks them: this server's local copy of this product predates them, and the live read for them";
+          "generic_name, lang, ingredients_text_languages, ingredients[].percent, nutriscore_score, nova_markers, ecoscore_score, nutrient_levels, image_ingredients_url, and image_nutrition_url are absent because they were not read, not because Open Food Facts lacks them: this server's local copy of this product predates them, and the live read for them";
 
         const FAILURES: [string, (signal: AbortSignal) => Promise<Response>, string][] = [
           ['HTTP 429', async () => mockResponse('', 429), 'rate_limited'],
@@ -9065,7 +9239,7 @@ describe('OpenFoodFactsService', () => {
             expect(note.startsWith(`${VERSION_1_UNREAD} failed (${reason}: "`)).toBe(true);
             expect(note.endsWith('"). Retry later to read them.')).toBe(true);
             const text = runText(result);
-            expect(text).toContain(`**Unread fields:** ${note}`);
+            expect(text).toContain(`**Unread fields:** ${note.replace('[]', '\\[\\]')}`);
             expect(text).toContain('Other missing fields = not yet entered.');
             expect(text).not.toMatch(/\*\*Generic name:\*\*|\*\*Nutrient levels/);
           },
@@ -9081,7 +9255,7 @@ describe('OpenFoodFactsService', () => {
 
           const note = `${VERSION_1_UNREAD} failed (upstream_error: "Open Food Facts is unavailable (HTTP 503). (failed after 4 attempts)"). Retry later to read them.`;
           expect((result.structuredContent as Degraded).mirror_fields_unread).toBe(note);
-          expect(runText(result)).toContain(`**Unread fields:** ${note}`);
+          expect(runText(result)).toContain(`**Unread fields:** ${note.replace('[]', '\\[\\]')}`);
         });
 
         it.each([
@@ -9106,7 +9280,7 @@ describe('OpenFoodFactsService', () => {
               mirror_as_of: AS_OF,
               mirror_fields_unread: note,
             });
-            expect(runText(result)).toContain(`**Unread fields:** ${note}`);
+            expect(runText(result)).toContain(`**Unread fields:** ${note.replace('[]', '\\[\\]')}`);
           },
         );
 
@@ -9226,15 +9400,15 @@ describe('OpenFoodFactsService', () => {
           return writeMirror([mirrorFixture(OATS).line], {
             recordVersion: 2,
             sql: [
-              `UPDATE products SET doc = json_remove(doc, ${VERSION_3_FIELDS.map((field) => `'$.${field}'`).join(', ')})`,
+              `UPDATE products SET doc = json_remove(doc, '$.nova_groups_markers', ${VERSION_3_FIELDS.map((field) => `'$.${field}'`).join(', ')})`,
             ],
           });
         }
 
         const VERSION_2_UNREAD =
-          "lang, ingredients_text_languages, nutriscore_score, ecoscore_score, image_ingredients_url, and image_nutrition_url are absent because they were not read, not because Open Food Facts lacks them: this server's local copy of this product predates them, and the live read for them";
+          "lang, ingredients_text_languages, ingredients[].percent, nutriscore_score, nova_markers, ecoscore_score, image_ingredients_url, and image_nutrition_url are absent because they were not read, not because Open Food Facts lacks them: this server's local copy of this product predates them, and the live read for them";
 
-        it('reads a full off_get_product live for the six fields the row predates', async () => {
+        it('reads a full off_get_product live for the missing fields the row predates', async () => {
           await writeVersion2Row();
           const requests = stubLive([mirrorFixture(OATS)]);
 
@@ -9269,7 +9443,7 @@ describe('OpenFoodFactsService', () => {
             `${VERSION_2_UNREAD} found no product under this barcode, which Open Food Facts may have removed at any time since the copy's last full reload (about every 30 days): only a full reload brings a removal, so the copy's edits through ${AS_OF} do not bound it.`,
           ],
         ])(
-          'answers from the row, the six fields named unread, when the live read answers %s',
+          'answers from the row, the missing fields named unread, when the live read answers %s',
           async (_label, answer, note) => {
             await writeVersion2Row();
             const requests = stubProductRoute(OATS, answer);
@@ -9292,7 +9466,7 @@ describe('OpenFoodFactsService', () => {
             });
             for (const field of VERSION_3_FIELDS) expect(product).not.toHaveProperty(field);
             const text = runText(result);
-            expect(text).toContain(`**Unread fields:** ${note}`);
+            expect(text).toContain(`**Unread fields:** ${note.replace('[]', '\\[\\]')}`);
             expect(text).not.toMatch(/\*\*Main language:\*\*|Ingredients photo|Nutrition photo/);
           },
         );
@@ -9677,7 +9851,7 @@ describe('OpenFoodFactsService', () => {
       });
 
       it('answers nothing on a store error during the check, logging it', async () => {
-        await writeMirror(BRANDS, { sql: ['DROP TABLE tags'] });
+        await writeMirror(BRANDS, { sql: ['ALTER TABLE tags RENAME TO unavailable_tags'] });
         const ctx = createMockContext();
 
         await expect(svc.mirrorHeldBrand(['nestle'], ctx)).resolves.toBeUndefined();

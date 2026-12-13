@@ -16,7 +16,7 @@ const TAXONOMY_LIMIT_CAP = 200;
 export const offBrowseTaxonomyTool = tool('off_browse_taxonomy', {
   title: 'Browse Food Facts Taxonomy',
   description:
-    'Resolve a human term to the canonical Open Food Facts tag ID that off_search_products filters on. Covers categories, labels/certifications, allergens, additives, countries, ingredients, NOVA groups, and Nutri-Score grades. Pass a search term to resolve against the Open Food Facts vocabulary, which holds tens of thousands of tags; omitting it returns only a small reference list for each facet except NOVA groups and Nutri-Score grades, which are complete, and ingredients, which has no reference list and returns nothing. Most tag IDs use the "en:" prefix (e.g. "en:organic", "en:no-gluten"); NOVA groups return bare digits "1"-"4" and Nutri-Score grades bare letters "a"-"e". Category tags are frequently plural ("kombucha" resolves to "en:kombuchas") and ingredient tags singular ("oat" resolves to "en:oat", "oats" to nothing), so pass the returned id to off_search_products exactly as returned rather than constructing one.',
+    'Resolve a human term to the canonical Open Food Facts tag ID that off_search_products filters on. Covers categories, labels/certifications, allergens, additives, countries, ingredient origins, ingredients, NOVA groups, and Nutri-Score grades. Pass a search term to resolve against the Open Food Facts vocabulary, which holds tens of thousands of tags; omitting it returns only a small reference list for each facet except NOVA groups and Nutri-Score grades, which are complete, and origins and ingredients, which require a term. Most tag IDs use the "en:" prefix (e.g. "en:organic", "en:no-gluten"); NOVA groups return bare digits "1"-"4" and Nutri-Score grades bare letters "a"-"e". Category tags are frequently plural ("kombucha" resolves to "en:kombuchas") and ingredient tags singular ("oat" resolves to "en:oat", "oats" to nothing), so pass the returned id to off_search_products exactly as returned rather than constructing one.',
   annotations: {
     readOnlyHint: true,
     idempotentHint: true,
@@ -31,18 +31,19 @@ export const offBrowseTaxonomyTool = tool('off_browse_taxonomy', {
         'allergens',
         'additives',
         'countries',
+        'origins',
         'ingredients',
         'nova_groups',
         'nutrition_grades',
       ])
       .describe(
-        '"categories" covers food categories (en:cheeses, en:breakfast-cereals). "labels" covers certifications (en:organic, en:fair-trade). "allergens" covers declared allergens (en:milk, en:gluten). "additives" covers E-numbers (en:e322). "countries" covers country-of-sale tags (en:france). "ingredients" covers the ingredients Open Food Facts parses from ingredient lists (en:inulin, en:oat); it has no reference list, so pass a search term. "nova_groups" and "nutrition_grades" are closed vocabularies returned complete; the other six are resolved against the Open Food Facts taxonomy.',
+        '"categories" covers food categories (en:cheeses, en:breakfast-cereals). "labels" covers certifications (en:organic, en:fair-trade). "allergens" covers declared allergens (en:milk, en:gluten). "additives" covers E-numbers (en:e322). "countries" covers country-of-sale tags (en:france). "origins" covers ingredient origins (en:italy, en:sicily) and requires a search term. "ingredients" covers the ingredients Open Food Facts parses from ingredient lists (en:inulin, en:oat); it has no reference list, so pass a search term. "nova_groups" and "nutrition_grades" are closed vocabularies returned complete; the other seven are resolved against the Open Food Facts taxonomy.',
       ),
     search: z
       .string()
       .optional()
       .describe(
-        'Term to resolve. Open Food Facts completes it from the start of a tag\'s name or one of its synonyms, ignoring case, accents, and spacing or punctuation, so a word from inside a longer name does not find that tag ("milk" finds en:dairies through its synonym "Milk products"). A suggestion is kept when the term, compared the same way, appears in its tag ID or in the name or synonym it matched, a term typed without a space or hyphen counting from the start of a word ("creme" keeps "Crème brûlée", "plantbased" keeps "Plant-based foods"); the reference list matches the same way on the tag ID, display name, or a common synonym ("shellfish" resolves to en:crustaceans, "gluten free" to en:no-gluten). Fewer words, from the start of a name, work best ("hummus", not "hummus dip"). Omit only to see a small reference list (none for ingredients): Open Food Facts cannot list the full vocabulary without a term.',
+        'Term to resolve. Open Food Facts completes it from the start of a tag\'s name or one of its synonyms, ignoring case, accents, and spacing or punctuation, so a word from inside a longer name does not find that tag ("milk" finds en:dairies through its synonym "Milk products"). A suggestion is kept when the term, compared the same way, appears in its tag ID or in the name or synonym it matched, a term typed without a space or hyphen counting from the start of a word ("creme" keeps "Crème brûlée", "plantbased" keeps "Plant-based foods"); the reference list matches the same way on the tag ID, display name, or a common synonym ("shellfish" resolves to en:crustaceans, "gluten free" to en:no-gluten). Fewer words, from the start of a name, work best ("hummus", not "hummus dip"). Omit only to see a small reference list (none for ingredients or origins): Open Food Facts cannot list the full vocabulary without a term.',
       ),
     // `.int()` would advertise a `maximum` of 2^53 - 1 for a value the handler clamps to the cap.
     limit: z

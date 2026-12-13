@@ -52,6 +52,7 @@ const KNOWN_TERMS: Record<string, string> = {
   allergens: 'kiwi',
   additives: 'e171',
   countries: 'kenya',
+  origins: 'italy',
   ingredients: 'inulin',
 };
 
@@ -140,6 +141,42 @@ describe('off_browse_taxonomy', () => {
   afterEach(() => {
     global.fetch = globalFetch;
     vi.restoreAllMocks();
+  });
+
+  it('resolves a prefix only through origins autocomplete, on both surfaces', async () => {
+    stubAutocomplete([{ id: 'en:sicily', text: 'Sicily' }]);
+    const result = await runToolContract(offBrowseTaxonomyTool, {
+      facet: 'origins',
+      search: 'sicil',
+    });
+    expect(result.structuredContent).toMatchObject({
+      facet: 'origins',
+      tags: [{ id: 'en:sicily', name: 'Sicily' }],
+    });
+    expect(fetchedUrl().searchParams.get('taxonomy_names')).toBe('origins');
+    expect(contractText(result)).toContain('en:sicily');
+  });
+
+  it.each(['no term', 'miss', 'silent'])('explains an empty origins listing (%s)', async (mode) => {
+    if (mode === 'silent') stubSilentVocabulary();
+    const result = await runToolContract(offBrowseTaxonomyTool, {
+      facet: 'origins',
+      search: mode === 'no term' ? ' ' : 'xyz',
+    });
+    const phrase =
+      mode === 'no term'
+        ? 'pass a search term'
+        : mode === 'silent'
+          ? 'does not mean the term has no tag'
+          : 'No origins tag matched';
+    expect(result.structuredContent).toMatchObject({
+      tags: [],
+      notice: expect.stringContaining(phrase),
+    });
+    expect(contractText(result)).toContain(phrase);
+    expect(contractText(result)).not.toContain('ingredient IDs');
+    if (mode === 'no term') expect(global.fetch).not.toHaveBeenCalled();
+    else expect(fetchedUrl(1).searchParams.get('q')).toBe('italy');
   });
 
   it('returns tags for the labels facet', async () => {

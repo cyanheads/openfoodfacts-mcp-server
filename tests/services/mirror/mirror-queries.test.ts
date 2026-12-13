@@ -34,6 +34,7 @@ import {
 import { type MirrorTextMatch, mirrorTextMatch } from '@/services/mirror/mirror-text-query.js';
 import { buildMirrorRecord } from '@/services/mirror/record-builder.js';
 import type { NutrientFilter } from '@/services/openfoodfacts/types.js';
+import { partialSortIndexes } from '../../fixtures/mirror/partial-sort-indexes.js';
 
 type Line = Record<string, unknown>;
 
@@ -97,7 +98,7 @@ async function write(lines: Line[], recordVersion = 1): Promise<void> {
         [...new Set(record.tags.map((key) => ids.get(key) as number))].sort((a, b) => a - b),
       ),
       doc: JSON.stringify(record.doc),
-      names: record.names,
+      name_terms: record.names,
       ...record.nutrients,
     })),
     [],
@@ -142,6 +143,90 @@ async function search(
   });
   return { codes: page.docs.map((doc) => doc.code as string), total: page.total };
 }
+
+describe('searching by name language', () => {
+  it('keeps apostrophes, decimals and other joiners inside a token except for actual elisions', async () => {
+    await write(
+      [
+        line('30000007', {
+          product_name: "Chicken'N Rib Seasoning",
+          product_name_en: "Chicken'N Rib Seasoning",
+        }),
+        line('30000008', {
+          product_name: 'Chicken',
+          product_name_fr: 'L’orange',
+          generic_name_it: "dell'arachide",
+        }),
+        line('30000009', { product_name: 'Lait 1,5% choco.latte milk_bar' }),
+        line('30000010', { product_name: 'Lait 1 5 choco latte milk bar' }),
+      ],
+      6,
+    );
+    for (const [query, code] of [
+      ['chicken', '30000008'],
+      ["chicken'n", '30000007'],
+      ['orange arachidi', '30000008'],
+      ['dell’arachidi', '30000008'],
+      ['1,5', '30000009'],
+      ['choco.latte', '30000009'],
+      ['milk_bar', '30000009'],
+      ['1 5', '30000010'],
+      ['milk', '30000010'],
+    ] as const) {
+      expect({ query, ...(await search([], { text: textMatch(query) })) }).toEqual({
+        query,
+        codes: [code],
+        total: 1,
+      });
+    }
+  });
+
+  it('requires a joined phrase within one name but accepts separate words across fields', async () => {
+    await write([
+      line('30000001', { product_name: 'Choco.latte', generic_name_fr: 'Avoine' }),
+      line('30000002', { product_name: 'Choco bio latte', generic_name_fr: 'Avoine' }),
+    ]);
+    await expect(search([], { text: textMatch('choco.latte avoine') })).resolves.toEqual({
+      codes: ['30000001'],
+      total: 1,
+    });
+  });
+
+  it('analyzes both name families in their own languages even for identical translations', async () => {
+    await write(
+      [
+        line('30000001', {
+          product_name_en: 'Carrots',
+          product_name_fr: 'Carrots',
+          generic_name_it: 'Arachidi',
+        }),
+        line('30000002', { generic_name_fr: 'Carottes', product_name_it: 'Arachidi' }),
+        line('30000003', { product_name_en: 'Carrots', generic_name_en: 'Arachidi' }),
+        line('30000004', { product_name: 'Rojo', product_name_es: 'Rojo' }),
+        line('30000005', { product_name_pt: 'Rojões' }),
+        line('30000006', { product_name_fr: 'Carottes' }),
+      ],
+      6,
+    );
+    await expect(search([], { text: textMatch('carote') })).resolves.toEqual({
+      codes: ['30000001', '30000002', '30000006'],
+      total: 3,
+    });
+    for (const [page, codes] of [
+      [1, ['30000001']],
+      [2, ['30000002']],
+      [3, []],
+    ] as const) {
+      await expect(
+        search([], { text: textMatch("carote d'arachide"), pageSize: 1, page }),
+      ).resolves.toEqual({ codes, total: 2 });
+    }
+    await expect(search([], { text: textMatch('Rojões') })).resolves.toEqual({
+      codes: ['30000005'],
+      total: 1,
+    });
+  });
+});
 
 describe('getByCodes', () => {
   beforeEach(async () => {
@@ -863,12 +948,9 @@ describe('searchByTags cuts', () => {
     ],
   ];
 
-  /** Drops `names`, by default every index `ensureSortIndexes` builds. */
-  async function dropIndexes(
-    names: readonly string[] = [...SORT_COLUMNS.map(sortIndexName), SORT_KEYS_INDEX],
-  ): Promise<void> {
-    const handle = await store.raw();
-    for (const name of names) handle.exec(`DROP INDEX ${name}`);
+  async function indexedReader() {
+    await ensureSortIndexes(await store.raw());
+    return recordingReader();
   }
 
   /** The statement that cut the page: the one reading documents. */
@@ -897,11 +979,10 @@ describe('searchByTags cuts', () => {
 
   beforeEach(async () => {
     await write(lines);
-    await ensureSortIndexes(await store.raw());
   });
 
   it('walks the sort index forward for an early page of a common include', async () => {
-    const { reader, statements } = await recordingReader();
+    const { reader, statements } = await indexedReader();
     const page = await searchByTags(reader, {
       include: [common],
       exclude: [],
@@ -920,7 +1001,7 @@ describe('searchByTags cuts', () => {
     const order = expected(labeled('en:common'), 'created_t');
     const last = Math.ceil(order.length / 15);
     for (const pageNumber of [last - 1, last]) {
-      const { reader, statements } = await recordingReader();
+      const { reader, statements } = await indexedReader();
       const page = await searchByTags(reader, {
         include: [common],
         exclude: [],
@@ -939,7 +1020,7 @@ describe('searchByTags cuts', () => {
   });
 
   it('reads the postings of an include few products carry, their sort keys from the sort-keys index', async () => {
-    const { reader, statements } = await recordingReader();
+    const { reader, statements } = await indexedReader();
     const page = await searchByTags(reader, {
       include: [rare],
       exclude: [],
@@ -956,7 +1037,7 @@ describe('searchByTags cuts', () => {
   });
 
   it('reads sort keys from the product rows on a store that lacks the sort-keys index', async () => {
-    await dropIndexes([SORT_KEYS_INDEX]);
+    partialSortIndexes(await store.raw(), [SORT_KEYS_INDEX]);
     const { reader, statements } = await recordingReader();
     const page = await searchByTags(reader, {
       include: [rare, common],
@@ -976,7 +1057,7 @@ describe('searchByTags cuts', () => {
   });
 
   it('walks the sort index for a search no include drives', async () => {
-    const { reader, statements } = await recordingReader();
+    const { reader, statements } = await indexedReader();
     const page = await searchByTags(reader, { include: [], exclude: [x], page: 3, pageSize: 10 });
     expect(page.docs.map((doc) => doc.code)).toEqual(
       expected((l) => !hasX(l), 'popularity_key').slice(20, 30),
@@ -985,7 +1066,7 @@ describe('searchByTags cuts', () => {
   });
 
   it('reads postings, or scans with no include, on a store that lacks the sort index', async () => {
-    await dropIndexes([sortIndexName('popularity_key')]);
+    partialSortIndexes(await store.raw(), [sortIndexName('popularity_key')]);
     const driven = await recordingReader();
     const page = await searchByTags(driven.reader, {
       include: [common],
@@ -1016,7 +1097,7 @@ describe('searchByTags cuts', () => {
   });
 
   it('counts includes and an exclusion of like sizes in one ordered pass over their postings', async () => {
-    const { reader, statements } = await recordingReader();
+    const { reader, statements } = await indexedReader();
     const page = await searchByTags(reader, {
       include: [common, pair],
       exclude: [x],
@@ -1036,7 +1117,7 @@ describe('searchByTags cuts', () => {
   });
 
   it('seeks an include whose postings outnumber the driving one’s many times over', async () => {
-    const { reader, statements } = await recordingReader();
+    const { reader, statements } = await indexedReader();
     const page = await searchByTags(reader, {
       include: [common, rare],
       exclude: [],
@@ -1053,7 +1134,7 @@ describe('searchByTags cuts', () => {
   });
 
   it('merges the filters near the driving include’s size and seeks the rest, in one count', async () => {
-    const { reader, statements } = await recordingReader();
+    const { reader, statements } = await indexedReader();
     const page = await searchByTags(reader, {
       include: [common, few, pair],
       exclude: [x],
@@ -1070,7 +1151,7 @@ describe('searchByTags cuts', () => {
   });
 
   it('counts what exclusions take away as one union of their postings', async () => {
-    const included = await recordingReader();
+    const included = await indexedReader();
     const less = await searchByTags(included.reader, {
       include: [pair],
       exclude: [x, common],
@@ -1116,7 +1197,7 @@ describe('searchByTags cuts', () => {
   });
 
   it('counts an include few products carry directly, seeking an exclusion far larger than it', async () => {
-    const { reader, statements } = await recordingReader();
+    const { reader, statements } = await indexedReader();
     const page = await searchByTags(reader, {
       include: [rare],
       exclude: [common],
@@ -1134,7 +1215,7 @@ describe('searchByTags cuts', () => {
   it('walks a page when the postings cut would seek an include once per driving posting', async () => {
     // few (30) drives and common (160) is sought for each of its postings, which costs more than a
     // walk past 4 of the 20 matches spread through 240 products.
-    const { reader, statements } = await recordingReader();
+    const { reader, statements } = await indexedReader();
     const page = await searchByTags(reader, {
       include: [few, common],
       exclude: [],
@@ -1151,7 +1232,7 @@ describe('searchByTags cuts', () => {
   });
 
   it('cuts a page from the merged postings of two includes when a walk would pass many products', async () => {
-    const { reader, statements } = await recordingReader();
+    const { reader, statements } = await indexedReader();
     const page = await searchByTags(reader, {
       include: [pair, few],
       exclude: [],
@@ -1169,7 +1250,7 @@ describe('searchByTags cuts', () => {
   it('walks that page instead on a store lacking the sort-keys index, whose sort keys cost a product row each', async () => {
     // The same 30 matches: their merged postings cost 30 entries and a walk to 20 passes 160. Sort
     // keys from the sort-keys index bring the postings cut to 75; from product rows, to 330.
-    await dropIndexes([SORT_KEYS_INDEX]);
+    partialSortIndexes(await store.raw(), [SORT_KEYS_INDEX]);
     const { reader, statements } = await recordingReader();
     const page = await searchByTags(reader, {
       include: [pair, few],
@@ -1195,7 +1276,7 @@ describe('searchByTags cuts', () => {
     keep: (l: Line) => boolean,
     pageSize: number,
   ): Promise<{ cuts: string[]; statements: string[]; total: number }> {
-    const { reader, statements } = await recordingReader();
+    const { reader, statements } = await indexedReader();
     const order = expected(keep, 'popularity_key');
     const last = Math.ceil(order.length / pageSize);
     for (let pageNumber = 1; pageNumber <= last + 1; pageNumber++) {
@@ -1276,7 +1357,7 @@ describe('searchByTags cuts', () => {
   it('seeks a list beside a driving include where a single filter of its size is merged', async () => {
     // few (30) drives, and a filter of up to 150 postings costs less to merge than to seek: pair
     // (120) alone is merged, rare ∪ pair (122) sought.
-    const single = await recordingReader();
+    const single = await indexedReader();
     await searchByTags(single.reader, { include: [few, pair], exclude: [], page: 1, pageSize: 10 });
     expect(matchCounts(single.statements)).toEqual([
       `SELECT COUNT(*) AS n FROM (${POSTINGS_OF} INTERSECT ${POSTINGS_OF}) AS d`,
@@ -1300,7 +1381,7 @@ describe('searchByTags cuts', () => {
   });
 
   it('merges single filters with a driving list in one ordered pass over their postings', async () => {
-    const { reader, statements } = await recordingReader();
+    const { reader, statements } = await indexedReader();
     const page = await searchByTags(reader, {
       include: [anyOf('en:rare', 'en:few'), pair],
       exclude: [x],
@@ -1326,7 +1407,7 @@ describe('searchByTags cuts', () => {
   it('ranks a list by every value’s postings summed, so a single include below the sum drives it', async () => {
     // few ∪ pair sums to 150 postings, more than x's 48, though few alone (30) carries fewer: x
     // drives, and the list is sought for each x posting.
-    const { reader, statements } = await recordingReader();
+    const { reader, statements } = await indexedReader();
     const page = await searchByTags(reader, {
       include: [anyOf('en:few', 'en:pair'), x],
       exclude: [],
@@ -1342,13 +1423,12 @@ describe('searchByTags cuts', () => {
   });
 
   it.each([
-    ['with the sort indexes', false],
-    ['without them', true],
+    ['with the sort indexes', true],
+    ['without them', false],
   ])(
     'serves every page of every sort key in the order computed from the lines, %s',
-    async (_label, drop) => {
-      if (drop) await dropIndexes();
-      const { reader, statements } = await recordingReader();
+    async (_label, indexed) => {
+      const { reader, statements } = await (indexed ? indexedReader() : recordingReader());
       const pageSize = 7;
       for (const sortBy of SORT_KEYS) {
         for (const [, include, exclude, keep] of cases) {
@@ -1373,7 +1453,7 @@ describe('searchByTags cuts', () => {
       const cuts = statements.filter((sql) => sql.includes(PAGE_JOIN));
       const ran = (fragment: string) => cuts.some((sql) => sql.includes(fragment));
       expect(ran('CROSS JOIN')).toBe(true);
-      expect(ran('INDEXED BY')).toBe(!drop);
+      expect(ran('INDEXED BY')).toBe(indexed);
       expect(ran('ASC NULLS FIRST')).toBe(true);
       expect(ran('DESC NULLS LAST, w.code')).toBe(true);
       // And each way of counting: merged postings, a union of exclusions, a sought exclusion.
@@ -1550,7 +1630,7 @@ describe('text, nutrient, and states search (#97, #106)', () => {
   }
 
   beforeEach(async () => {
-    await write(CORPUS, 5);
+    await write(CORPUS, 6);
     const handle = await store.raw();
     await ensureSortIndexes(handle);
     await ensureNutrientIndexes(handle);

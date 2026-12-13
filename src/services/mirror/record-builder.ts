@@ -33,7 +33,6 @@ import {
   perlNumber,
   printfSignificant,
 } from '@/services/openfoodfacts/nutrition-sets.js';
-import { TEXT_SEARCH_LANGS } from '@/services/openfoodfacts/text-search-langs.js';
 import {
   BARCODE_PATTERN,
   type IndexedNutrientKey,
@@ -41,15 +40,16 @@ import {
   NUTRIENT_FIELDS,
 } from '@/services/openfoodfacts/types.js';
 import { brandKey } from '@/services/taxonomy/brand-keys.js';
+import { searchNames } from './search-names.js';
 
 /** Bumped whenever the projection or tag set changes; the store re-ingests every row stamped with an older version. */
-export const MIRROR_RECORD_VERSION = 5;
+export const MIRROR_RECORD_VERSION = 6;
 
 /**
  * The record version that added each doc field a version-1 row lacks: 2 added `generic_name` and
  * `nutrient_levels`; 3 added `lang`, `ingredients_text_languages`, `nutriscore_score`,
- * `ecoscore_score`, `image_ingredients_url`, and `image_nutrition_url`. A `Map`, since the fields
- * it is asked about come from a read's request.
+ * `ecoscore_score`, `image_ingredients_url`, and `image_nutrition_url`. Version 6 added NOVA
+ * markers and the parsed share within each ingredient. Older rows still have the ingredient tree.
  */
 const FIELD_SINCE: ReadonlyMap<string, number> = new Map([
   ['generic_name', 2],
@@ -60,6 +60,8 @@ const FIELD_SINCE: ReadonlyMap<string, number> = new Map([
   ['ecoscore_score', 3],
   ['image_ingredients_url', 3],
   ['image_nutrition_url', 3],
+  ['nova_groups_markers', 6],
+  ['ingredients', 6],
 ]);
 
 /**
@@ -69,7 +71,14 @@ const FIELD_SINCE: ReadonlyMap<string, number> = new Map([
  * doc never holds, is never listed.
  */
 export function fieldsNewerThan(recordVersion: number, fields: Iterable<string>): string[] {
-  return [...fields].filter((field) => (FIELD_SINCE.get(field) ?? 1) > recordVersion);
+  const missing: string[] = [];
+  for (const field of fields) {
+    const since = FIELD_SINCE.get(field);
+    if (since !== undefined && since > recordVersion) {
+      missing.push(field === 'ingredients' ? 'ingredients[].percent' : field);
+    }
+  }
+  return missing;
 }
 
 export interface MirrorRecord {
@@ -86,8 +95,8 @@ export interface MirrorRecord {
   doc: Record<string, unknown>;
   lastModifiedT: number | null;
   /**
-   * The names a text query matches (`searchNames`): newline-separated, each distinct name once;
-   * `null` for a product with none. From `TEXT_SEARCH_RECORD_VERSION`.
+   * Language-specific terms from the product and generic names, or `null` when there are none.
+   * Searchable after a full load at `NAMES_AND_ORIGINS_RECORD_VERSION`.
    */
   names: string | null;
   /**
@@ -110,7 +119,8 @@ export interface MirrorRecord {
  * Green-Score reads `environmental_score_tags`, the field `/api/v2/search` filters on, not the
  * `ecoscore_tags` copy an older record may hold alone; rows carry it from
  * `GREEN_SCORE_RECORD_VERSION`. `states` indexes one value of `states_tags`,
- * `INGREDIENTS_COMPLETED_STATE`, from `TEXT_SEARCH_RECORD_VERSION`.
+ * `INGREDIENTS_COMPLETED_STATE`, from `TEXT_SEARCH_RECORD_VERSION`. Ingredient origins are
+ * indexed from `NAMES_AND_ORIGINS_RECORD_VERSION`.
  */
 export const MIRROR_TAG_FACETS = [
   'categories',
@@ -124,6 +134,7 @@ export const MIRROR_TAG_FACETS = [
   'nova_groups',
   'environmental_score',
   'countries',
+  'origins',
   'states',
 ] as const;
 
@@ -150,35 +161,15 @@ export const GREEN_SCORE_RECORD_VERSION = 2;
 export const BRAND_KEY_RECORD_VERSION = 4;
 
 /**
- * The record version from which rows carry the names a text query matches, the per-100 values a
- * nutrient constraint compares, and the `states` facet. A row built earlier holds none of them,
- * and only a full load rewrites every row, so a store serves a text, nutrient, or
- * ingredients-entered search only once a full load built at this version or later has completed.
+ * The first full load that supports nutrient constraints and the `states` facet. These remain
+ * usable while a version-5 store replaces its original language-independent name index.
  */
 export const TEXT_SEARCH_RECORD_VERSION = 5;
 
+/** Both language-specific name terms and origin keys require a full load at this version. */
+export const NAMES_AND_ORIGINS_RECORD_VERSION = 6;
+
 const TAG_FACETS: ReadonlySet<string> = new Set(MIRROR_TAG_FACETS);
-
-/**
- * The name fields a text query matches, in `TEXT_SEARCH_LANGS` order: `product_name_<lc>` and
- * `generic_name_<lc>` for each code, and the unsuffixed main-language fields for `main`.
- */
-const NAME_FIELDS: readonly string[] = ['product_name', 'generic_name'].flatMap((field) =>
-  TEXT_SEARCH_LANGS.map((lc) => (lc === 'main' ? field : `${field}_${lc}`)),
-);
-
-/**
- * The names a text query matches: each non-empty name field (`NAME_FIELDS`) as stored, trimmed,
- * each distinct value once, newline-separated in field order; `null` when there is none.
- */
-function searchNames(p: Raw): string | null {
-  const names = new Set<string>();
-  for (const field of NAME_FIELDS) {
-    const value = p[field];
-    if (typeof value === 'string' && value.trim() !== '') names.add(value.trim());
-  }
-  return names.size > 0 ? [...names].join('\n') : null;
-}
 
 /**
  * The per-100 value of each `nutrient_filters` nutrient in the projected `nutriments`, as stored:
@@ -456,7 +447,14 @@ function v2Ecoscore(p: Raw, from: number): { grade: unknown; score: unknown } {
 }
 
 /** Ingredient keys the tools read. */
-const INGREDIENT_KEYS = ['id', 'text', 'percent_estimate', 'vegan', 'vegetarian'] as const;
+const INGREDIENT_KEYS = [
+  'id',
+  'text',
+  'percent',
+  'percent_estimate',
+  'vegan',
+  'vegetarian',
+] as const;
 
 /** The parsed-ingredient tree, cut to the keys the tools read, sub-ingredients projected alike. */
 function projectIngredients(list: unknown[]): unknown[] {
@@ -1257,6 +1255,7 @@ export function buildMirrorRecord(p: unknown): MirrorRecord | null {
   set('nutriscore_grade', p.nutriscore_grade);
   set('nutriscore_score', withPerlNumbers(p.nutriscore_score));
   set('nova_group', p.nova_group);
+  set('nova_groups_markers', p.nova_groups_markers);
   const ecoscore = v2Ecoscore(p, from);
   set('ecoscore_grade', ecoscore.grade);
   set('ecoscore_score', withPerlNumbers(ecoscore.score));

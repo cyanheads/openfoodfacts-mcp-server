@@ -45,6 +45,7 @@ import {
   encodeCheckpoint,
   indexesBrandKeys,
   indexesGreenScore,
+  indexesNamesAndOrigins,
   indexesTextSearch,
   isMirrorReady,
   mirrorAsOf,
@@ -54,12 +55,15 @@ import {
   SORT_COLUMNS,
   SORT_KEYS_INDEX,
   sortIndexName,
+  writeMirrorLoad,
 } from '@/services/mirror/mirror-store.js';
 import { runMirrorSync } from '@/services/mirror/mirror-sync.js';
 import { type MirrorTextMatch, mirrorTextMatch } from '@/services/mirror/mirror-text-query.js';
 import { buildMirrorRecord, MIRROR_RECORD_VERSION } from '@/services/mirror/record-builder.js';
+import { searchNames } from '@/services/mirror/search-names.js';
 import type { IndexedNutrientKey, NutrientFilter } from '@/services/openfoodfacts/types.js';
 import { USER_AGENT as SERVER_USER_AGENT } from '@/services/openfoodfacts/user-agent.js';
+import { partialSortIndexes } from '../../fixtures/mirror/partial-sort-indexes.js';
 import { PRE_MIGRATION_2_SQL } from '../../fixtures/mirror/pre-migration-2.js';
 
 const USER_AGENT =
@@ -102,7 +106,7 @@ function fakeBuilder(version = 1, onBuild?: (code: string) => void): MirrorBuild
         lastModifiedT: line.t ?? null,
         tags: line.tags ?? [],
         doc: { product_name: line.name ?? null, version },
-        names: line.name ?? null,
+        names: version >= 5 ? searchNames({ product_name: line.name }) : null,
         nutrients: {
           ...(Object.fromEntries(NUTRIENT_COLUMNS.map((column) => [column, null])) as Record<
             IndexedNutrientKey,
@@ -930,6 +934,36 @@ describe('mirror:init', () => {
   });
 });
 
+it('builds a sort index the loaded store lacks before anything else, a run that then fails included', async () => {
+  const handle = await probe.raw();
+  handle.exec(
+    "INSERT INTO products(code, generation, record_version, tag_ids, doc) VALUES ('A', 1, 1, '[]', '{}')",
+  );
+  const completedAt = '2026-11-01T06:25:32.000Z';
+  writeMirrorLoad(handle, {
+    generation: 1,
+    recordVersion: 1,
+    loadedAt: completedAt,
+    skippedLines: 0,
+  });
+  await probe.writeState({
+    status: 'complete',
+    completedAt,
+    checkpoint: encodeCheckpoint({ generation: 1, asOfSeconds: 1_793_514_332 }),
+  });
+  partialSortIndexes(handle, ['products_unique_scans_n_sort']);
+  expect(sortIndexes(handle)).not.toContain('products_unique_scans_n_sort');
+  host.statuses.set('/data/delta/index.txt', 503);
+  const atRequest: string[][] = [];
+  host.onRequest = () => atRequest.push(sortIndexes(handle));
+
+  await expect(sync('refresh')).rejects.toMatchObject({ data: { reason: 'upstream_status' } });
+
+  // Built before the run's first upstream request, not on its way out.
+  expect(atRequest).toEqual([SORT_INDEXES]);
+  expect(sortIndexes(handle)).toEqual(SORT_INDEXES);
+});
+
 describe('mirror refresh', () => {
   const exportMax = 1_793_000_000 + 99;
 
@@ -1010,21 +1044,6 @@ describe('mirror refresh', () => {
     expect(again.deltaResult.recordsApplied).toBe(0);
     expect(host.paths()).toEqual(['/data/delta/index.txt']);
     expect(await checkpoint()).toEqual({ generation: 1, asOfSeconds: exportMax + 300 });
-  });
-
-  it('builds a sort index the loaded store lacks before anything else, a run that then fails included', async () => {
-    const handle = await probe.raw();
-    handle.exec('DROP INDEX products_unique_scans_n_sort');
-    expect(sortIndexes(handle)).not.toContain('products_unique_scans_n_sort');
-    host.statuses.set('/data/delta/index.txt', 503);
-    const atRequest: string[][] = [];
-    host.onRequest = () => atRequest.push(sortIndexes(handle));
-
-    await expect(sync('refresh')).rejects.toMatchObject({ data: { reason: 'upstream_status' } });
-
-    // Built before the run's first upstream request, not on its way out.
-    expect(atRequest).toEqual([SORT_INDEXES]);
-    expect(sortIndexes(handle)).toEqual(SORT_INDEXES);
   });
 
   it('stops on a non-2xx index with the checkpoint unchanged', async () => {
@@ -1257,8 +1276,9 @@ describe('mirror refresh', () => {
     for (const [code, rowid] of stale) insert.run(rowid, code);
     // Deleting TRIP fails the second window's batch, ending the run between two sweep pages as a
     // crash would.
+    handle.exec('CREATE TABLE resumed (id INTEGER PRIMARY KEY)');
     handle.exec(
-      "CREATE TRIGGER trip BEFORE DELETE ON products WHEN old.code = 'TRIP' BEGIN SELECT RAISE(ABORT, 'interrupted'); END",
+      "CREATE TRIGGER trip BEFORE DELETE ON products WHEN old.code = 'TRIP' AND NOT EXISTS (SELECT 1 FROM resumed) BEGIN SELECT RAISE(ABORT, 'interrupted'); END",
     );
     const kept = products(100)
       .filter((line) => line.code !== 'P00042')
@@ -1279,7 +1299,7 @@ describe('mirror refresh', () => {
     );
     expect(existsSync(`${path}.export.jsonl.gz`)).toBe(false);
 
-    handle.exec('DROP TRIGGER trip');
+    handle.exec('INSERT INTO resumed VALUES (1)');
     host.requests = [];
     const built: string[] = [];
     const report = await sync(
@@ -2105,8 +2125,9 @@ describe('the as-of a reload cites', () => {
   it('ends a reload whose first page failed after the as-of lowered ahead of it committed where an uninterrupted one ends', async () => {
     await reloadDue();
     const handle = await probe.raw();
+    handle.exec('CREATE TABLE resumed (id INTEGER PRIMARY KEY)');
     handle.exec(
-      "CREATE TRIGGER trip BEFORE UPDATE ON products WHEN new.code = 'P00100' AND new.generation = 2 BEGIN SELECT RAISE(ABORT, 'interrupted'); END",
+      "CREATE TRIGGER trip BEFORE UPDATE ON products WHEN new.code = 'P00100' AND new.generation = 2 AND NOT EXISTS (SELECT 1 FROM resumed) BEGIN SELECT RAISE(ABORT, 'interrupted'); END",
     );
 
     await expect(sync('refresh')).rejects.toThrow('interrupted');
@@ -2123,7 +2144,7 @@ describe('the as-of a reload cites', () => {
     expect(await stampedCount(2)).toBe(0);
     expect(await isMirrorReady(probe)).toBe(true);
 
-    handle.exec('DROP TRIGGER trip');
+    handle.exec('INSERT INTO resumed VALUES (1)');
     const report = await sync('refresh');
 
     expect(report.fullLoad).toMatchObject({ reason: 'resume', generation: 2 });
@@ -2471,21 +2492,23 @@ describe('the record version a full load records (#98)', () => {
 
     const report = await sync('refresh', fakeBuilder(MIRROR_RECORD_VERSION));
 
-    expect(MIRROR_RECORD_VERSION).toBe(5);
+    expect(MIRROR_RECORD_VERSION).toBe(6);
     expect(report.fullLoad).toMatchObject({ reason: 'record_version', generation: 2 });
     // A record-version reload runs whatever the export: it sends no ETag check.
     expect(host.requests.filter((r) => r.method === 'HEAD')).toEqual([]);
-    expect(await versions()).toEqual({ 5: 100 });
-    expect(readMirrorLoad(await probe.raw())).toMatchObject({ recordVersion: 5 });
+    expect(await versions()).toEqual({ 6: 100 });
+    expect(readMirrorLoad(await probe.raw())).toMatchObject({ recordVersion: 6 });
     expect(await indexesBrandKeys(probe)).toBe(true);
     expect(await indexesGreenScore(probe)).toBe(true);
     // The same reload fills the names index and product_search, builds the nutrient indexes, and
     // leaves an index that passes FTS5's own check.
     expect(await indexesTextSearch(probe)).toBe(true);
     const handle = await probe.raw();
-    handle.exec("INSERT INTO products_fts(products_fts) VALUES ('integrity-check')");
+    handle.exec("INSERT INTO products_fts_v6(products_fts_v6, rank) VALUES ('integrity-check', 1)");
     expect(
-      handle.prepare("SELECT COUNT(*) AS n FROM products_fts WHERE products_fts MATCH 'p1'").get(),
+      handle
+        .prepare("SELECT COUNT(*) AS n FROM products_fts_v6 WHERE products_fts_v6 MATCH 'mainp1'")
+        .get(),
     ).toEqual({ n: 1 });
     expect(handle.prepare('SELECT COUNT(*) AS n FROM product_search').get()).toEqual({ n: 100 });
     expect(
@@ -2527,7 +2550,7 @@ describe('text search through a reload and a delta (#97)', () => {
   async function namesIndexBytes(): Promise<number | undefined> {
     return (await probe.raw())
       .prepare<{ bytes: number }>(
-        'SELECT COALESCE(SUM(length(block)), 0) AS bytes FROM products_fts_data',
+        'SELECT COALESCE(SUM(length(block)), 0) AS bytes FROM products_fts_v6_data',
       )
       .get()?.bytes;
   }
@@ -2566,41 +2589,72 @@ describe('text search through a reload and a delta (#97)', () => {
     const EXPECTED = SEARCHES.map(([, answer]) => answer);
     const answers = () => Promise.all(SEARCHES.map(([search]) => find(search)));
 
-    it('keeps a version-5 store serving before, during, and after its 30-day reload, the names index untouched', async () => {
+    it('keeps names and origins gated through a mixed 5/6 load and the interrupted full rewrite', async () => {
       host.exportBody = jsonl(LINES);
-      await sync('init', fakeBuilder(5));
+      await interruptedIngest('init', 'P02500', 5);
+      await sync('init', fakeBuilder(6));
+      const handle = await probe.raw();
+      expect(readMirrorLoad(handle)).toMatchObject({ recordVersion: 5 });
+      expect(await indexesNamesAndOrigins(probe)).toBe(false);
+      expect(await indexesTextSearch(probe)).toBe(true);
+      handle.exec(
+        "INSERT INTO products_fts_v6(products_fts_v6, rank) VALUES ('integrity-check', 1)",
+      );
+      await interruptedIngest('refresh', 'P02500', 6);
+      expect(await stampedCount(2)).toBe(2000);
+      expect(await indexesNamesAndOrigins(probe)).toBe(false);
+      expect(await indexesTextSearch(probe)).toBe(true);
+      handle.exec(
+        "INSERT INTO products_fts_v6(products_fts_v6, rank) VALUES ('integrity-check', 1)",
+      );
+      await sync('refresh', fakeBuilder(6));
+      expect(await indexesNamesAndOrigins(probe)).toBe(true);
+      expect(await answers()).toEqual(EXPECTED);
+      handle.exec(
+        "INSERT INTO products_fts_v6(products_fts_v6, rank) VALUES ('integrity-check', 1)",
+      );
+    });
+
+    it('keeps a version-6 store serving before, during, and after its 30-day reload, the names index untouched', async () => {
+      host.exportBody = jsonl(LINES);
+      await sync('init', fakeBuilder(6));
       const handle = await probe.raw();
       const bytes = await namesIndexBytes();
       expect(await indexesTextSearch(probe)).toBe(true);
+      expect(await indexesNamesAndOrigins(probe)).toBe(true);
       expect(await answers()).toEqual(EXPECTED);
 
       // The same export republished: the last load is 30 days old and the ETag has changed.
       handle.prepare('UPDATE mirror_load SET loaded_at = ?').run('2000-01-01T00:00:00.000Z');
       host.etag = '"e2"';
-      await interruptedIngest('refresh', 'P02500', 5);
+      await interruptedIngest('refresh', 'P02500', 6);
 
       // Mid-load: the reload's first page is in under generation 2, and the completed load on
-      // record is still generation 1's, built at version 5.
+      // record is still generation 1's, built at version 6.
       expect(await stampedCount(2)).toBe(2_000);
       expect(await stampedCount(1)).toBe(2_500);
-      expect(readMirrorLoad(handle)).toMatchObject({ generation: 1, recordVersion: 5 });
+      expect(readMirrorLoad(handle)).toMatchObject({ generation: 1, recordVersion: 6 });
       expect(await indexesTextSearch(probe)).toBe(true);
+      expect(await indexesNamesAndOrigins(probe)).toBe(true);
       expect(await answers()).toEqual(EXPECTED);
       expect(await namesIndexBytes()).toBe(bytes);
 
-      const report = await sync('refresh', fakeBuilder(5));
+      const report = await sync('refresh', fakeBuilder(6));
 
       expect(report.fullLoad).toMatchObject({ reason: 'resume', generation: 2 });
       expect(readMirrorLoad(handle)).toMatchObject({
         generation: 2,
-        recordVersion: 5,
+        recordVersion: 6,
         etag: '"e2"',
       });
       expect(await indexesTextSearch(probe)).toBe(true);
+      expect(await indexesNamesAndOrigins(probe)).toBe(true);
       expect(await answers()).toEqual(EXPECTED);
       // A reload over unchanged names leaves the segments the first load's optimize merged.
       expect(await namesIndexBytes()).toBe(bytes);
-      handle.exec("INSERT INTO products_fts(products_fts) VALUES ('integrity-check')");
+      handle.exec(
+        "INSERT INTO products_fts_v6(products_fts_v6, rank) VALUES ('integrity-check', 1)",
+      );
     });
 
     it('reads false on a version-4 store through its 4 → 5 reload, until that load completes', async () => {
@@ -2705,7 +2759,7 @@ describe('text search through a reload and a delta (#97)', () => {
     expect(await sugarsOf('10000002')).toEqual({ doc: 1, stored: 1 });
     const renamed = await namesIndexBytes();
     expect(renamed).not.toBe(bytes);
-    handle.exec("INSERT INTO products_fts(products_fts) VALUES ('integrity-check')");
+    handle.exec("INSERT INTO products_fts_v6(products_fts_v6, rank) VALUES ('integrity-check', 1)");
 
     // Neither changes: the delta lands, and the index and product_search stay as they were.
     const neither = host.addDelta(M + 200, M + 300, [

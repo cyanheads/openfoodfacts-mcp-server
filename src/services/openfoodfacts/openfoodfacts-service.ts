@@ -32,6 +32,7 @@ import {
   getMirrorStore,
   indexesBrandKeys,
   indexesGreenScore,
+  indexesNamesAndOrigins,
   indexesTextSearch,
   isMirrorReady,
   mirrorAsOf,
@@ -567,7 +568,8 @@ type TextIndexDate =
   | { status: 'failed'; failedAt: number };
 
 /**
- * How a search settled: served, or refused with nothing sent and no search run, naming the bound
+ * A live 503 on results returns `use_text_index` so the caller can prepare text clauses. Other
+ * searches are served, or refused with nothing sent and no search run, naming the bound
  * the page passed. `live_max_page`: a `tags_confirmed` search the mirror could not serve after all
  * (not ready, not yet indexing a Green-Score or ingredients-completed filter it carries, or a store
  * error) asks for a page past `TAG_SEARCH_MAX_PAGE`, which the live API refuses; the search tool
@@ -578,6 +580,7 @@ type TextIndexDate =
  * refuses with an HTTP 422.
  */
 export type SearchOutcome =
+  | { status: 'use_text_index' }
   | ({ status: 'served' } & SearchRead)
   | { status: 'page_out_of_range'; bound: 'live_max_page' | 'mirror_window' | 'text_window' };
 
@@ -891,6 +894,7 @@ export function buildTextSearchQuery(params: SearchParams): string {
   addClause('categories', tagTerms(params.categories_tag));
   addClause('brands', tagTerms(params.brands_tag));
   for (const label of [params.labels_tag ?? []].flat()) addClause('labels', tagTerms(label));
+  for (const origin of [params.origins_tag ?? []].flat()) addClause('origins', tagTerms(origin));
   addClause('allergens', tagTerms(params.allergens_tag));
   addClause('traces', tagTerms(params.traces_tag));
   addClause('ingredients_analysis_tags', tagTerms(params.ingredients_analysis_tag));
@@ -967,6 +971,7 @@ function mirrorTagSearch(params: ProductSearch, text?: MirrorTextMatch): MirrorT
   add('categories', params.categories_tag);
   add('brands', params.mirror_brands_tag ?? params.brands_tag);
   for (const label of [params.labels_tag ?? []].flat()) add('labels', label);
+  for (const origin of [params.origins_tag ?? []].flat()) add('origins', origin);
   add('allergens', params.allergens_tag);
   add('traces', params.traces_tag);
   add('ingredients_analysis', params.ingredients_analysis_tag);
@@ -1294,6 +1299,11 @@ export class OpenFoodFactsService {
    */
   mirrorIndexesIngredientsState(ctx: Context): Promise<boolean> {
     return this.mirrorHolds('ingredients-state check', indexesTextSearch, ctx);
+  }
+
+  /** Origins and language-specific names must cover the entire loaded export. */
+  mirrorIndexesNamesAndOrigins(ctx: Context): Promise<boolean> {
+    return this.mirrorHolds('names and origins check', indexesNamesAndOrigins, ctx);
   }
 
   /**
@@ -1702,8 +1712,8 @@ export class OpenFoodFactsService {
    *   /api/v2/search, which filters on them, serves a tag-only search through `TAG_SEARCH_MAX_PAGE`
    *   only.
    * - `query`, `nutrient_filters`, or both, every tag value confirmed (`tags_confirmed`): the local
-   *   mirror, when it is ready, its last full load was built at `TEXT_SEARCH_RECORD_VERSION`
-   *   (`indexesTextSearch`), and it reads the query as 2.x would (`mirrorQueryMatch`) — the query's
+   *   mirror, when its last full load indexed all requested fields and it reads the query as 2.x
+   *   would (`mirrorQueryMatch`) — the query's
    *   words matched against the names it indexes, each nutrient bound compared as given against the
    *   stored value, tag filters as on a search by tag filters alone, an exact total, and the
    *   mirror's default order with no `sort_by`. Such an answer sends no request, spends no budget
@@ -1738,7 +1748,11 @@ export class OpenFoodFactsService {
    * Every answer carries its `source` so the tool discloses which one answered rather than
    * presenting them as interchangeable.
    */
-  async searchProducts(params: ProductSearch, ctx: Context): Promise<SearchOutcome> {
+  async searchProducts(
+    params: ProductSearch,
+    ctx: Context,
+    purpose: 'results' | 'live_count' = 'results',
+  ): Promise<SearchOutcome> {
     // `ingredients_tag` is a string or an array; either one empty is no filter.
     const ingredients = Boolean(params.ingredients_tag?.length);
     if (params.query || params.nutrient_filters?.length || ingredients) {
@@ -1762,11 +1776,7 @@ export class OpenFoodFactsService {
         return { status: 'page_out_of_range', bound: 'live_max_page' };
       }
     }
-    return {
-      status: 'served',
-      source: 'off_api',
-      ...(await this.searchProductsByTags(params, ctx)),
-    };
+    return this.searchProductsByTags(params, ctx, purpose);
   }
 
   /**
@@ -1795,13 +1805,14 @@ export class OpenFoodFactsService {
     const greenScore = search.include.some(({ facet }) => facet === 'environmental_score');
     const brand = search.include.some(({ facet }) => facet === 'brands');
     const textual = search.text !== undefined || search.nutrients !== undefined;
-    // The `states` facet arrived with the names and nutrient values, so one gate covers all three.
+    // Nutrients and the states facet predate the language-specific names and origins index.
     const ingredientsState = search.include.some(({ facet }) => facet === 'states');
     /** Whether the store's last full load indexes each facet the search needs a record version for. */
     const indexes = async (store: MirrorStore) =>
       (!greenScore || (await indexesGreenScore(store))) &&
       (!brand || (await indexesBrandKeys(store))) &&
-      (!(textual || ingredientsState) || (await indexesTextSearch(store)));
+      (!(search.text || params.origins_tag?.length) || (await indexesNamesAndOrigins(store))) &&
+      (!(search.nutrients || ingredientsState) || (await indexesTextSearch(store)));
     if (search.page * search.pageSize > MIRROR_SEARCH_RESULT_WINDOW) {
       return (await this.mirrorHolds('readiness check', indexes, ctx))
         ? { status: 'page_out_of_range', bound: 'mirror_window' }
@@ -1845,6 +1856,44 @@ export class OpenFoodFactsService {
       source: 'off_mirror',
       mirrorAsOf: served.mirrorAsOf,
     };
+  }
+
+  /**
+   * Spend only the time left from the original taxonomy + read budget. The same signal bounds
+   * delayed alias lookups, text retries and this caller's wait on the shared date probe.
+   */
+  async searchTextAfter503(
+    startedAt: number,
+    ctx: Context,
+    resolve: (context: Context) => Promise<SearchParams>,
+  ): Promise<Extract<SearchOutcome, { status: 'served' }>> {
+    const remainingMs =
+      startedAt + TAXONOMY_RETRY_DEADLINE_MS + READ_RETRY_DEADLINE_MS - Date.now();
+    const timeout = () =>
+      contractError(
+        'upstream_timeout',
+        'Open Food Facts did not respond within the search deadline after HTTP 503.',
+        { operation: 'OFF:searchProductsByText' },
+      );
+    ctx.signal.throwIfAborted();
+    if (remainingMs <= 0) throw timeout();
+    const deadline = new AbortController();
+    const timer = setTimeout(() => deadline.abort(), remainingMs);
+    const context = { ...ctx, signal: AbortSignal.any([ctx.signal, deadline.signal]) };
+    try {
+      const params = await resolve(context);
+      context.signal.throwIfAborted();
+      return {
+        status: 'served',
+        source: 'off_api',
+        ...(await this.searchProductsByText(params, context)),
+      };
+    } catch (error) {
+      if (deadline.signal.aborted && !ctx.signal.aborted) throw timeout();
+      throw error;
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   /**
@@ -1977,7 +2026,7 @@ export class OpenFoodFactsService {
           // fell on. Read the flag rather than comparing the count against a local constant: the
           // two are different limits, and only the backend knows when it stopped counting.
           count_is_exact: data.is_count_exact,
-          page: data.page ?? 1,
+          page: data.page ?? page,
           // page_count in text search response is TOTAL PAGES; normalize to products-on-page
           page_count: products.length,
           page_size: pageSize,
@@ -2083,21 +2132,34 @@ export class OpenFoodFactsService {
    * text query nor nutrient constraints. Those route through searchProductsByText instead, which
    * folds the tag facets into the Lucene `q`.
    */
-  private async searchProductsByTags(params: SearchParams, ctx: Context): Promise<SearchResult> {
+  private async searchProductsByTags(
+    params: SearchParams,
+    ctx: Context,
+    purpose: 'results' | 'live_count',
+  ): Promise<SearchOutcome> {
     const pageData = { page: params.page ?? 1, page_size: params.page_size ?? 20 };
-    return await retryRead(
+    return await retryRead<SearchOutcome>(
       async ({ signal }) => {
         this.searchLimiter.check('search');
         const url = this.buildSearchUrl(params);
         ctx.log.debug('Searching products by tags', { params });
 
-        const response = await this.fetchSearch(
-          url,
-          ctx,
-          signal,
-          'OFF:searchProductsByTags',
-          pageData,
-        );
+        let response: Response;
+        try {
+          response = await this.fetchSearch(url, ctx, signal, 'OFF:searchProductsByTags', pageData);
+        } catch (error) {
+          // Only a live count settles a deep brand page. Results can switch to the index,
+          // but the caller must resolve its original inputs before building text clauses.
+          if (
+            purpose === 'results' &&
+            !signal.aborted &&
+            error instanceof McpError &&
+            error.data?.status === 503
+          ) {
+            return { status: 'use_text_index' };
+          }
+          throw error;
+        }
 
         const data = await parseJsonBody<unknown>(response, pageData);
         if (!isTagSearchEnvelope(data)) {
@@ -2113,6 +2175,8 @@ export class OpenFoodFactsService {
         const rows = data.products;
         const products = withBarcodes(rows, ctx);
         return {
+          status: 'served',
+          source: 'off_api',
           count: data.count,
           // This endpoint counts every match — live-verified returning totals more than twenty
           // times the ceiling the text backend stops counting at — so its count is never a floor.
@@ -2227,6 +2291,7 @@ export class OpenFoodFactsService {
     setTags('categories_tags', anyOf(params.categories_tag));
     setTags('brands_tags', anyOf(params.brands_tag));
     setTags('labels_tags', tagList([params.labels_tag ?? []].flat().map(anyOf)));
+    setTags('origins_tags', tagList([params.origins_tag ?? []].flat().map(anyOf)));
     setTags('allergens_tags', tagList([anyOf(params.allergens_tag)], params.exclude_allergens));
     setTags('traces_tags', tagList([anyOf(params.traces_tag)], params.exclude_traces));
     if (params.ingredients_analysis_tag) {

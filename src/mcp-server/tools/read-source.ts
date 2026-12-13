@@ -9,6 +9,17 @@
 import type { ReadSource, UnreadFields } from '@/services/openfoodfacts/openfoodfacts-service.js';
 import { mdInline } from '@/utils/markdown.js';
 
+/** Public names used both in product field selection and when disclosing unread fields. */
+export const RENAMED_FIELDS = {
+  last_modified_t: 'last_modified',
+  created_t: 'created',
+  nova_groups_markers: 'nova_markers',
+} as const;
+
+/** Whether this upstream key has a public alias. */
+export const isRenamed = (field: string): field is keyof typeof RENAMED_FIELDS =>
+  Object.hasOwn(RENAMED_FIELDS, field);
+
 /** How the text surface names each answer's source. */
 const SOURCE_LABELS = {
   off_api: 'Open Food Facts',
@@ -94,6 +105,8 @@ function unreadOutcome(unread: UnreadFields, them: string, mirrorAsOf: string): 
 export function unreadFieldsNote(unread: UnreadFields, mirrorAsOf: string): string {
   const one = unread.fields.length === 1;
   const them = one ? 'it' : 'them';
-  const named = new Intl.ListFormat('en', { type: 'conjunction' }).format(unread.fields);
+  const named = new Intl.ListFormat('en', { type: 'conjunction' }).format(
+    unread.fields.map((field) => (isRenamed(field) ? RENAMED_FIELDS[field] : field)),
+  );
   return `${named} ${one ? 'is' : 'are'} absent because ${one ? 'it was' : 'they were'} not read, not because Open Food Facts lacks ${them}: this server's local copy of this product predates ${them}, and ${unreadOutcome(unread, them, mirrorAsOf)}`;
 }

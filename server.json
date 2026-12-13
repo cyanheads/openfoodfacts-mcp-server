@@ -44,7 +44,7 @@
         },
         {
           "name": "OFF_RATE_LIMIT_TEXT_SEARCH",
-          "description": "Text search rate limit (requests/min). Applies to searches carrying a query, nutrient filters, or an ingredient filter, which read search.openfoodfacts.org, and to the text index date check sent beside them.",
+          "description": "Text search rate limit (requests/min) on search.openfoodfacts.org. Covers searches with a query, nutrient filters or an ingredient filter, tag searches routed here after HTTP 503, and the text index date check.",
           "format": "string",
           "isRequired": false,
           "default": "10"
@@ -104,7 +104,7 @@
         },
         {
           "name": "OFF_RATE_LIMIT_TEXT_SEARCH",
-          "description": "Text search rate limit (requests/min). Applies to searches carrying a query, nutrient filters, or an ingredient filter, which read search.openfoodfacts.org, and to the text index date check sent beside them.",
+          "description": "Text search rate limit (requests/min) on search.openfoodfacts.org. Covers searches with a query, nutrient filters or an ingredient filter, tag searches routed here after HTTP 503, and the text index date check.",
           "format": "string",
           "isRequired": false,
           "default": "10"

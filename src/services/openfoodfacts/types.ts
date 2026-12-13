@@ -17,6 +17,8 @@ export type RawNutriments = Record<string, number | string | undefined>;
 export type RawIngredient = {
   id?: string;
   text?: string;
+  /** Parsed by Product Opener, which can rescale a sub-ingredient's share. */
+  percent?: number;
   percent_estimate?: number;
   vegan?: string;
   vegetarian?: string;
@@ -54,6 +56,8 @@ export type RawProduct = {
   /** Nutri-Score points behind `nutriscore_grade`; lower is better. */
   nutriscore_score?: number;
   nova_group?: number;
+  /** Group numbers map to the contributing [source, tag] pairs. An empty object means none. */
+  nova_groups_markers?: Record<string, [string, string][]>;
   ecoscore_grade?: string;
   /** Green-Score points behind `ecoscore_grade` (the world score); higher means lower impact. */
   ecoscore_score?: number;
@@ -98,7 +102,8 @@ export type RawProduct = {
 /**
  * The fields a product read asks Open Food Facts for, in request order: the `fields=` list of a
  * full `off_get_product` read, and the values its `fields` input accepts, under the names its
- * output gives them (`last_modified_t` and `created_t` are `last_modified` and `created` there).
+ * output gives them (`last_modified_t`, `created_t` and `nova_groups_markers` become
+ * `last_modified`, `created` and `nova_markers`).
  */
 export const PRODUCT_FIELD_NAMES = [
   'product_name',
@@ -116,6 +121,7 @@ export const PRODUCT_FIELD_NAMES = [
   'nutriscore_grade',
   'nutriscore_score',
   'nova_group',
+  'nova_groups_markers',
   'ecoscore_grade',
   'ecoscore_score',
   'nutrient_levels',
@@ -382,7 +388,7 @@ export type TagValue = string | string[];
 /**
  * Search parameters shared by both search backends. A `query`, a nutrient constraint, or an
  * ingredient filter (with or without tag filters) routes to search.openfoodfacts.org, where any tag
- * filters are folded into the Lucene `q`; tag filters alone route to /api/v2/search. `sort_by`
+ * filters are folded into the Lucene `q`. Tag filters alone try /api/v2/search first. `sort_by`
  * applies on both paths, in each one's spelling. The text path quotes tag values verbatim into
  * exact-match clauses, so a caller routing there passes canonical values (the search tool
  * canonicalizes them first).
@@ -393,6 +399,8 @@ export type SearchParams = {
   brands_tag?: TagValue;
   /** One label, or a list of labels that must all apply, each one `TagValue`. */
   labels_tag?: string | TagValue[];
+  /** Ingredient origins must all match. Each origin may have several equivalent tag IDs. */
+  origins_tag?: string | TagValue[];
   allergens_tag?: TagValue;
   /** An allergen the label warns the product may contain as a trace. */
   traces_tag?: TagValue;
@@ -437,10 +445,9 @@ export type SearchParams = {
    */
   ingredients_entered?: boolean;
   /**
-   * Numeric per-100 g / 100 ml nutrient constraints, ANDed with every other filter. Served only by
-   * the text backend — /api/v2/search documents the equivalent comparison parameters but ignores
-   * them, so a request carrying one routes to search.openfoodfacts.org whether or not it also
-   * carries `query`.
+   * Numeric per-100 g / 100 ml nutrient constraints, ANDed with every other filter. A ready
+   * nutrient index can answer locally. Otherwise use search.openfoodfacts.org even without a
+   * query, since /api/v2/search ignores its documented comparison parameters.
    */
   nutrient_filters?: NutrientFilter[];
   /**

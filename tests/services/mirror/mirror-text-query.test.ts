@@ -1,6 +1,6 @@
 /**
  * @fileoverview Tests for the mirror's reading of a text query (#97): stop words of any searched
- * language dropped, elided words kept as one phrase of their non-stop parts, Han, Kana, and Thai
+ * language dropped, joined words intact for per-language analysis, Han, Kana, and Thai
  * left to 2.x, no-word and all-stop-word queries never turned into an empty match, and a scan
  * linear in the query's length.
  * @module tests/services/mirror/mirror-text-query.test
@@ -8,20 +8,65 @@
 
 import { describe, expect, it } from 'vitest';
 import { isStopWord, mirrorTextMatch } from '@/services/mirror/mirror-text-query.js';
+import { compileNameMatch, searchNames } from '@/services/mirror/search-names.js';
+import { TEXT_SEARCH_LANGS } from '@/services/openfoodfacts/text-search-langs.js';
+
+describe('language-specific name terms', () => {
+  it('searches both name families in every requested language and retains every copy', () => {
+    const fields: Record<string, string> = {};
+    for (const lang of TEXT_SEARCH_LANGS) {
+      const suffix = lang === 'main' ? '' : `_${lang}`;
+      fields[`product_name${suffix}`] = '123456';
+      fields[`generic_name${suffix}`] = '654321';
+    }
+    const projected = searchNames(fields)?.split(' z ');
+    expect(projected).toHaveLength(64);
+    const match = mirrorTextMatch('123456 654321');
+    if (!match) throw new Error('Missing numeric query');
+    const compiled = compileNameMatch(match);
+    for (const lang of TEXT_SEARCH_LANGS) {
+      for (const term of ['123456', '654321']) {
+        expect(projected).toContain(lang + term);
+        expect(compiled).toContain(`"${lang}${term}"`);
+      }
+    }
+  });
+
+  it.each([
+    ['en', 'Farmer’s', 'farmer'],
+    ['de', 'Häuser', 'haus'],
+    ['de', 'Haeuser', 'haus'],
+    ['pt', 'Corações', 'coraca'],
+    ['it', 'mele', 'mele'],
+    ['it', 'arachidi', 'arachid'],
+    ['es', 'rojo', 'rojo'],
+    ['es', 'luces', 'luz'],
+    ['nl', 'kind', 'kinder'],
+    ['ar', 'التفاح', 'تفاح'],
+    ['fa', 'کیک', 'كيك'],
+    ['lv', 'maizes', 'maiz'],
+    ['bg', 'хлябове', 'хляб'],
+    ['bn', 'আমগুলো', 'আম'],
+    ['hi', 'दूध', 'दुध'],
+    ['gl', 'casas', 'cas'],
+  ])('applies the %s analyzer to %s', (lang, name, stem) => {
+    expect(searchNames({ [`product_name_${lang}`]: name })).toBe(lang + stem);
+  });
+});
 
 describe('mirrorTextMatch', () => {
   it.each([
-    ['soy sauce', '"sauce"'],
-    ['just mayo', '"mayo"'],
-    ['macaroni and cheese', '"macaroni" AND "cheese"'],
-    ['confiture de fraise', '"confiture" AND "fraise"'],
-    ["jus d'orange", '"orange"'],
-    ['Cookies', '"cookies"'],
-    ['lait 1,5%', '"lait" AND "1 5"'],
-    ['milk-chocolate', '"milk" AND "chocolate"'],
-    ['AND OR NOT milk', '"milk"'],
-  ])('reads %j as %s', (query, match) => {
-    expect(mirrorTextMatch(query)).toBe(match);
+    ['soy sauce', ['sauce']],
+    ['just mayo', ['mayo']],
+    ['macaroni and cheese', ['macaroni', 'cheese']],
+    ['confiture de fraise', ['confiture', 'fraise']],
+    ["jus d'orange", ["d'orange"]],
+    ['Cookies', ['cookies']],
+    ['lait 1,5%', ['lait', '1,5']],
+    ['milk-chocolate', ['milk', 'chocolate']],
+    ['AND OR NOT milk', ['milk']],
+  ])('keeps the required words of %j intact', (query, match) => {
+    expect(mirrorTextMatch(query)).toEqual(match);
   });
 
   it('drops a word that is a stop word in any searched language, not only the five largest', () => {

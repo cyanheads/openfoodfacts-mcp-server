@@ -1,6 +1,6 @@
 # openfoodfacts-mcp-server - Directory Structure
 
-Generated on: 2026-11-30 10:46:15
+Generated on: 2026-12-13 21:09:12
 
 ```text
 openfoodfacts-mcp-server/
@@ -168,6 +168,8 @@ openfoodfacts-mcp-server/
 │   ├── services/
 │   │   ├── mirror/
 │   │   │   ├── analyzer-stop-words.ts
+│   │   │   ├── galician.ts
+│   │   │   ├── light-stemmers.ts
 │   │   │   ├── mirror-feeds.ts
 │   │   │   ├── mirror-ingester.ts
 │   │   │   ├── mirror-job.ts
@@ -177,7 +179,10 @@ openfoodfacts-mcp-server/
 │   │   │   ├── mirror-store.ts
 │   │   │   ├── mirror-sync.ts
 │   │   │   ├── mirror-text-query.ts
-│   │   │   └── record-builder.ts
+│   │   │   ├── record-builder.ts
+│   │   │   ├── script-stemmers.ts
+│   │   │   ├── search-names.ts
+│   │   │   └── snowball-stemmers-js.d.ts
 │   │   ├── openfoodfacts/
 │   │   │   ├── nutrition-sets.ts
 │   │   │   ├── openfoodfacts-service.ts
@@ -247,6 +252,7 @@ openfoodfacts-mcp-server/
 │   │   │   ├── le1000-per-100ml-0008295661012.json
 │   │   │   ├── le1000-per-serving-0000651041025.json
 │   │   │   ├── le1000-prepared-only-0799475327049.json
+│   │   │   ├── partial-sort-indexes.ts
 │   │   │   ├── pre-migration-2.ts
 │   │   │   └── pre-migration-3.ts
 │   │   ├── as-sold-captures.ts
@@ -311,6 +317,7 @@ openfoodfacts-mcp-server/
 ├── server.json
 ├── tsconfig.build.json
 ├── tsconfig.json
+├── tsconfig.scripts.json
 └── vitest.config.ts
 ```
 

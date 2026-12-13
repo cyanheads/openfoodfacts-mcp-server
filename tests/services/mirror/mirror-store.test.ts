@@ -32,6 +32,7 @@ import {
   ensureSortIndexes,
   indexesBrandKeys,
   indexesGreenScore,
+  indexesNamesAndOrigins,
   indexesTextSearch,
   isMirrorReady,
   mirrorAsOf,
@@ -44,8 +45,11 @@ import {
   sortIndexName,
   writeMirrorLoad,
 } from '@/services/mirror/mirror-store.js';
+import { mirrorTextMatch } from '@/services/mirror/mirror-text-query.js';
+import { compileNameMatch, searchNames } from '@/services/mirror/search-names.js';
+import { partialSortIndexes } from '../../fixtures/mirror/partial-sort-indexes.js';
 import { PRE_MIGRATION_2_SQL } from '../../fixtures/mirror/pre-migration-2.js';
-import { PRE_MIGRATION_3_SQL } from '../../fixtures/mirror/pre-migration-3.js';
+import { legacyStore } from '../../fixtures/mirror/pre-migration-3.js';
 
 let dir: string;
 let path: string;
@@ -90,7 +94,7 @@ const TRIGGER_COLUMN_VALUES: ReadonlyMap<string, SqlValue> = new Map([
   ['code', 'A'],
   ['tag_ids', '[1,2]'],
   ['rowid', 1],
-  ['names', 'Oat milk'],
+  ['name_terms', 'mainoat mainmilk'],
   ...NUTRIENT_COLUMNS.map((column): [string, SqlValue] => [column, 1.5]),
 ]);
 
@@ -272,9 +276,14 @@ describe('sort indexes', () => {
     expect(await ensureSortIndexes(handle)).toEqual(ALL);
     expect(productIndexes(handle)).toEqual([...ALL].sort());
     expect(await ensureSortIndexes(handle)).toEqual([]);
-    handle.exec(`DROP INDEX products_created_t_sort`);
-    handle.exec(`DROP INDEX ${SORT_KEYS_INDEX}`);
+  });
+
+  it('completes a partial set of sort indexes', async () => {
+    await store.applyBatch([row('A', [1]), row('B', [], { popularity_key: 9 })], []);
+    const handle = await store.raw();
+    partialSortIndexes(handle, ['products_created_t_sort', SORT_KEYS_INDEX]);
     expect(await ensureSortIndexes(handle)).toEqual(['products_created_t_sort', SORT_KEYS_INDEX]);
+    expect(productIndexes(handle)).toEqual([...ALL].sort());
   });
 
   it('list products in search order, so a walk of one reads no product row and sorts nothing', async () => {
@@ -622,7 +631,7 @@ describe('getMirrorStore', () => {
       (await serving.raw())
         .prepare<{ version: number }>('SELECT version FROM schema_version')
         .get(),
-    ).toEqual({ version: 3 });
+    ).toEqual({ version: 4 });
     await closeMirrorStore();
   });
 
@@ -666,36 +675,35 @@ describe('the names index and product_search (#97)', () => {
       NUTRIENT_COLUMNS.map((column) => [column, column === 'sugars_100g' ? sugars : null]),
     );
   const named = (code: string, names: string | null, sugars: number | null = null) =>
-    row(code, [], { names, ...nutrients(sugars) });
+    row(code, [], { name_terms: searchNames({ product_name: names }), ...nutrients(sugars) });
 
   async function ftsDataBytes(handle: SqliteHandle): Promise<number> {
     return (
       handle
         .prepare<{ bytes: number }>(
-          'SELECT COALESCE(SUM(length(block)), 0) AS bytes FROM products_fts_data',
+          'SELECT COALESCE(SUM(length(block)), 0) AS bytes FROM products_fts_v6_data',
         )
         .get()?.bytes ?? 0
     );
   }
   const integrity = (handle: SqliteHandle) =>
-    handle.exec("INSERT INTO products_fts(products_fts) VALUES ('integrity-check')");
+    handle.exec("INSERT INTO products_fts_v6(products_fts_v6, rank) VALUES ('integrity-check', 1)");
   const matches = (handle: SqliteHandle, match: string) =>
     handle
       .prepare<{ code: string }>(
-        'SELECT s.code FROM products_fts f JOIN product_search s ON s.rid = f.rowid WHERE products_fts MATCH ? ORDER BY s.code',
+        'SELECT s.code FROM products_fts_v6 f JOIN product_search s ON s.rid = f.rowid WHERE products_fts_v6 MATCH ? ORDER BY s.code',
       )
-      .all(match)
+      .all(compileNameMatch(mirrorTextMatch(match)!))
       .map(({ code }) => code);
 
   it('upgrades a populated store built before migration 3 with DDL alone, then fills both from the reload', async () => {
+    store = legacyStore(path, 2);
     await store.applyBatch([row('A', []), row('B', [])], []);
-    const old = await store.raw();
-    for (const sql of PRE_MIGRATION_3_SQL) old.exec(sql);
     await store.close();
 
     store = openMirrorStore(path);
     const handle = await store.raw();
-    expect(handle.prepare('SELECT version FROM schema_version').get()).toEqual({ version: 3 });
+    expect(handle.prepare('SELECT version FROM schema_version').get()).toEqual({ version: 4 });
     // Nothing indexed and no product_search row until the reload rewrites each row.
     expect(matches(handle, 'oat')).toEqual([]);
     expect(handle.prepare('SELECT COUNT(*) AS n FROM product_search').get()).toEqual({ n: 0 });
@@ -709,6 +717,58 @@ describe('the names index and product_search (#97)', () => {
       { code: 'A', sugars_100g: 3.6 },
       { code: 'B', sugars_100g: null },
     ]);
+  });
+
+  it('migrates populated v5 names without reading them as new terms or deleting absent postings', async () => {
+    store = legacyStore(path, 3);
+    await store.applyBatch(
+      [
+        row('A', [], { names: 'Carrots', record_version: 5 }),
+        row('B', [], { names: 'Butter', record_version: 5 }),
+      ],
+      [],
+    );
+    const old = await store.raw();
+    const load = { generation: 1, loadedAt: '2026-11-08T00:00:00.000Z', skippedLines: 0 };
+    writeMirrorLoad(old, { ...load, recordVersion: 5 });
+    await store.close();
+    store = openMirrorStore(path);
+    const handle = await store.raw();
+    expect(handle.prepare('SELECT names,name_terms FROM products ORDER BY code').all()).toEqual([
+      { names: 'Carrots', name_terms: null },
+      { names: 'Butter', name_terms: null },
+    ]);
+    expect(
+      handle
+        .prepare("SELECT count(*) AS n FROM products_fts WHERE products_fts MATCH 'carrots'")
+        .get(),
+    ).toEqual({ n: 1 });
+    expect(matches(handle, 'carrots')).toEqual([]);
+    expect(await indexesNamesAndOrigins(store)).toBe(false);
+    expect(await indexesTextSearch(store)).toBe(true);
+    integrity(handle);
+    await store.applyBatch(
+      [
+        row('A', [], {
+          record_version: 6,
+          names: null,
+          name_terms: searchNames({ product_name_fr: 'Carrots' }),
+        }),
+      ],
+      ['B'],
+    );
+    integrity(handle);
+    expect(matches(handle, 'carote')).toEqual(['A']);
+    expect(
+      handle
+        .prepare(
+          "SELECT count(*) AS n FROM products_fts WHERE products_fts MATCH 'carrots OR butter'",
+        )
+        .get(),
+    ).toEqual({ n: 0 });
+    expect(await indexesNamesAndOrigins(store)).toBe(false);
+    writeMirrorLoad(handle, { ...load, recordVersion: 6 });
+    expect(await indexesNamesAndOrigins(store)).toBe(true);
   });
 
   it('leaves the index bytes unchanged on an unchanged rewrite, follows a changed name, and drops a deleted product', async () => {
@@ -747,7 +807,8 @@ describe('the names index and product_search (#97)', () => {
     ).toEqual(['SEARCH d USING COVERING INDEX product_search_sugars_100g (sugars_100g>?)']);
   });
 
-  it('serves text search only once a full load at record version 5 or later has completed', async () => {
+  it('serves nutrients and states only once a full load at record version 5 or later has completed', async () => {
+    expect(await indexesNamesAndOrigins(store)).toBe(false);
     expect(await indexesTextSearch(store)).toBe(false);
     const handle = await store.raw();
     const load = { generation: 1, loadedAt: '2026-11-30T00:00:00.000Z', skippedLines: 0 };
