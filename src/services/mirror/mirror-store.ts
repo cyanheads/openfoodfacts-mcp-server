@@ -18,16 +18,15 @@
  * | `products_<column>_sort`, one per `SORT_COLUMNS` entry | index `(<column> DESC, code)`: every product in a tag search's order for that sort key | `ensureSortIndexes` in the sync process, then SQLite with `products` |
  * | `products_code_sort_keys` (`SORT_KEYS_INDEX`) | index `(code, popularity_key, unique_scans_n, created_t, last_modified_t)`: a code's sort keys without its product row | the same |
  *
- * Every auxiliary table and trigger is created by migration 1, which runs on an empty file before
- * any data, and migration 2 adds `mirror_load`'s `etag` and `skipped_lines` columns. Migration 3
- * adds the nutrient columns and product_search. Migration 4 adds a nullable projection
- * for the replacement index. On upgrade the old triggers remove postings as the ingester
- * clears each row's legacy names column.
- * on rewrite. No migration builds an index over existing rows, which would block readers for minutes.
- * serving process for minutes. The indexes above come from the sync
- * process instead, which a reader keeps reading through under WAL: a full load builds them after
- * its sweep and before it completes, one sorted pass each, and any run on a loaded store first
- * builds one it lacks. Maintained through the ingest instead, they slow it and come out larger.
+ * Migration 1 creates the tag tables and triggers, load record and sync lock. Migration 2 adds
+ * `etag` and `skipped_lines` to `mirror_load`. Migration 3 adds the legacy `names` and nutrient
+ * columns and maintains `product_search` with triggers. Migration 4 adds `name_terms` and an
+ * empty names index. As the ingester rewrites each row, the new triggers index its terms and
+ * any legacy triggers remove the old postings when `names` is cleared.
+ *
+ * Building indexes over existing rows at open would block readers for minutes. The sync process
+ * builds the sort and nutrient indexes after the full load's sweep, one sorted pass each, while
+ * readers continue under WAL. On a loaded store each sync first builds any missing indexes.
  *
  * The sync checkpoint is `<generation:6>:<as-of epoch seconds:12>`. Its as-of half is a time up to
  * which the data reflects every product contributed or edited: the end of the last applied delta,
