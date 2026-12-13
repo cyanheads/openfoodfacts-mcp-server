@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.5.2](changelog/0.5.x/0.5.2.md) — 2026-12-13
+
+Multilingual search, ingredient origins and NOVA markers
+
 ## [0.5.1](changelog/0.5.x/0.5.1.md) — 2026-11-30 · 🛡️ Security
 
 off_search_products answers query and nutrient_filters searches from the local mirror, filters to records with an ingredient list via ingredients_entered, and gets its own text-search rate limit; taxonomy lookups work against search-a-licious 2.x again.
