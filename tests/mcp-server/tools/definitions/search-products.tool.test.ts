@@ -219,6 +219,7 @@ describe('off_search_products', () => {
           rateLimitSearch: 1,
           rateLimitTextSearch: budget,
           rateLimitTaxonomy: 10,
+          clampLimits: true,
         }),
       );
       initTaxonomyService();
@@ -441,6 +442,628 @@ describe('off_search_products', () => {
       });
       expect(result.structuredContent).not.toHaveProperty('text_index_snapshot');
       expect(contractText(result)).not.toContain('text-search index');
+    });
+  });
+
+  describe('a value that is not one tag, and a query with nothing to match (#118, #126)', () => {
+    /** The taxonomy tag inputs, and whether each takes an array. */
+    const TAXONOMY_FIELDS = [
+      ['categories_tag', false],
+      ['labels_tag', true],
+      ['origins_tag', true],
+      ['ingredients_tag', true],
+      ['allergens_tag', false],
+      ['traces_tag', false],
+      ['countries_tag', false],
+      ['additives_tag', false],
+    ] as const;
+    /** What a refused call left behind: nothing asked of the store, the vocabulary, or a search. */
+    const expectNothingSent = () => {
+      expect(mockMirrorReady).not.toHaveBeenCalled();
+      expect(mockMirrorHeldBrand).not.toHaveBeenCalled();
+      expect(mockSuggestTaxonomy).not.toHaveBeenCalled();
+      expect(mockSearchProducts).not.toHaveBeenCalled();
+    };
+    /** Runs `input`, expects `reason` on both surfaces with nothing sent, and returns the error. */
+    async function refusal(input: Record<string, unknown>, reason: string) {
+      const result = await runToolContract(offSearchProductsTool, input);
+      const { error } = result.structuredContent as {
+        error: {
+          message: string;
+          data: { refused: unknown; retryable: boolean; recovery: { hint: string } };
+        };
+      };
+      expect(result.isError).toBe(true);
+      expect(error).toMatchObject({
+        code: JsonRpcErrorCode.ValidationError,
+        data: { reason, retryable: false },
+      });
+      // The text surface writes the same sentences with Markdown's own characters escaped.
+      const unescaped = (text: string) => text.replaceAll('\\', '');
+      const text = unescaped(contractText(result));
+      expect(text).toContain(unescaped(error.message));
+      expect(text).toContain(unescaped(error.data.recovery.hint));
+      expectNothingSent();
+      return {
+        message: error.message,
+        refused: error.data.refused,
+        hint: error.data.recovery.hint,
+      };
+    }
+
+    describe('a tag value holding no tag', () => {
+      it.each(
+        TAXONOMY_FIELDS.flatMap(([field, list]) =>
+          ['-', ',', '!!!', 'en:', '<>'].map((value) => [field, value, list] as const),
+        ),
+      )(
+        'refuses %s %j, alone and as a list member, sending nothing',
+        async (field, value, list) => {
+          const { message, refused, hint } = await refusal(
+            { [field]: value },
+            'no_searchable_term',
+          );
+          expect(message).toContain(`${field} "${value}"`);
+          expect(refused).toEqual([{ field, value }]);
+          expect(hint).toContain(`Omit ${field}`);
+
+          await refusal({ [field]: value, query: 'chocolate' }, 'no_searchable_term');
+          if (list) {
+            const member = await refusal({ [field]: ['en:x', value] }, 'no_searchable_term');
+            expect(member.refused).toEqual([{ field, value }]);
+          }
+        },
+      );
+
+      it.each([['xx:'], [','], ['|']])('refuses brands_tag %j on both routes', async (value) => {
+        for (const input of [{ brands_tag: value }, { brands_tag: value, query: 'soda' }]) {
+          const { message, hint } = await refusal(input, 'no_searchable_term');
+          expect(message).toContain(`brands_tag "${value}"`);
+          expect(hint).toContain('brands_tag: "nutella"');
+        }
+      });
+
+      it('names every such value in one refusal, each with a call that works', async () => {
+        const { message, refused, hint } = await refusal(
+          { categories_tag: '-', labels_tag: ['!!!', 'en:organic'], brands_tag: 'xx:' },
+          'no_searchable_term',
+        );
+        expect(refused).toEqual([
+          { field: 'categories_tag', value: '-' },
+          { field: 'brands_tag', value: 'xx:' },
+          { field: 'labels_tag', value: '!!!' },
+        ]);
+        expect(message).toBe(
+          'categories_tag "-" names no category; brands_tag "xx:" names no brand; labels_tag "!!!" names no label: nothing is left of it once punctuation and any language prefix are dropped.',
+        );
+        expect(hint).toBe(
+          'Omit categories_tag, or pass a value such as categories_tag: "en:cheeses". Omit brands_tag, or pass a value such as brands_tag: "nutella". Keep labels_tag: ["en:organic"], without "!!!".',
+        );
+      });
+
+      it('leaves a blank value unset, as before', async () => {
+        const result = await runToolContract(offSearchProductsTool, { categories_tag: '  ' });
+        expect(result.structuredContent).toMatchObject({
+          error: { data: { reason: 'no_filters' } },
+        });
+      });
+    });
+
+    describe('a query with no letter or digit', () => {
+      it.each([['!!!'], ['🍫'], ['½'], ['Ⅳ'], ['_'], ['❤️']])(
+        'refuses %j beside another filter, sending nothing',
+        async (query) => {
+          const { message, refused, hint } = await refusal(
+            { query, brands_tag: 'nutella' },
+            'no_searchable_term',
+          );
+          expect(message).toBe(
+            `query "${query}" holds no letter or digit, and beside another filter the text index matches such a query to every product.`,
+          );
+          expect(refused).toEqual([{ field: 'query', value: query }]);
+          expect(hint).toBe(
+            'Omit query, or search for a word of the product\'s name, such as query: "chocolate".',
+          );
+        },
+      );
+
+      it.each<[string, Record<string, unknown>]>([
+        ['a grade', { nutrition_grade: 'a' }],
+        [
+          'a nutrient constraint',
+          { nutrient_filters: [{ nutrient: 'salt', operator: 'lt', value: 1 }] },
+        ],
+        ['an ingredient', { ingredients_tag: ['en:oat'] }],
+        ['an additive', { additives_tag: 'en:e322' }],
+        ['an exclusion', { exclude_allergens: ['en:milk'] }],
+        ['a verdict', { ingredients_analysis_tag: 'en:vegan' }],
+        ['ingredients_entered', { ingredients_entered: true }],
+        [
+          'facets and a larger page too',
+          { nova_group: '4', facets: ['nova_group'], page_size: 500 },
+        ],
+      ])('refuses it beside %s', async (_label, filter) => {
+        await refusal({ query: '🍫', ...filter }, 'no_searchable_term');
+      });
+
+      it.each([['🍫 🍪'], ['! !'], ['🍫　🍪'], ['🍫\u0085🍪'], ['❤️ ❤️']])(
+        'refuses %j, several symbols, with no other filter',
+        async (query) => {
+          const { message, hint } = await refusal({ query }, 'no_searchable_term');
+          expect(message).toBe(
+            `query "${query}" holds no letter or digit, and the text index matches several symbols searched together to every product.`,
+          );
+          expect(hint).toBe(
+            'Search for one symbol by itself, such as query: "🍫", or for a word of the product\'s name, such as query: "chocolate".',
+          );
+          await refusal({ query, facets: ['nova_group'], page_size: 500 }, 'no_searchable_term');
+        },
+      );
+
+      it('comes before the word bound, so a run of fractions is not called too long', async () => {
+        await refusal({ query: Array(30).fill('½').join(' ') }, 'no_searchable_term');
+      });
+
+      // `facets` adds counts beside the query and no clause to it, so the symbol is still alone.
+      it.each<[Record<string, unknown>]>([
+        [{ query: '🍫' }],
+        [{ query: '!!!' }],
+        [{ query: '🍫', facets: ['nova_group'] }],
+        [{ query: '🍫', ingredients_entered: false, labels_tag: [], sort_by: 'created_t' }],
+        [{ query: '🍫 100%', brands_tag: 'nutella' }],
+        [{ query: "l'eau", brands_tag: 'nutella' }],
+        [{ query: '7-Up', brands_tag: 'nutella' }],
+        [{ query: '1,5', brands_tag: 'nutella' }],
+        [{ query: 'チーズ', brands_tag: 'nutella' }],
+        [{ query: 'with the', brands_tag: 'nutella' }],
+      ])('sends %j', async (input) => {
+        mockSearch({ count: 1, page: 1, page_count: 1, page_size: 20, products: [] });
+        const result = await runToolContract(offSearchProductsTool, input);
+        expect(result.isError).toBeFalsy();
+        expect(mockSearchProducts.mock.calls[0]?.[0]).toMatchObject({ query: input.query });
+      });
+    });
+
+    describe('a tag value asking for more than one tag', () => {
+      it.each(
+        TAXONOMY_FIELDS.flatMap(([field, list]) =>
+          [
+            '-en:milk',
+            '-milk',
+            '–milk',
+            'en:a,en:b',
+            'en:a|en:b',
+            'en:a,-en:b',
+            'coconut,-milk',
+          ].map((value) => [field, value, list] as const),
+        ),
+      )(
+        'refuses %s %j on every route and in a list, sending nothing',
+        async (field, value, list) => {
+          // The refusal precedes the question of whether a mirror could serve the call.
+          for (const extra of [
+            {},
+            { query: 'chocolate' },
+            { facets: ['nova_group'], page_size: 500 },
+          ]) {
+            const { message, refused } = await refusal(
+              { [field]: value, ...extra },
+              'tag_operator',
+            );
+            expect(message).toContain(`${field} "${value}"`);
+            expect(refused).toEqual([{ field, value }]);
+          }
+          if (list) await refusal({ [field]: ['en:x', value] }, 'tag_operator');
+        },
+      );
+
+      /**
+       * Each of these has the tag ID `en:milk`, so a search would return the products that declare
+       * milk to a caller asking for those without it.
+       */
+      it.each([
+        ['-milk'],
+        ['- milk'],
+        ['!milk'],
+        ['—milk'],
+        ['​-milk'],
+        ['\u0085-milk'],
+        [',-milk'],
+        ['"-milk"'],
+        ['<>-milk'],
+        ['en:-milk'],
+        ['EN: – milk'],
+      ])('never sends allergens_tag or traces_tag %j as milk', async (value) => {
+        for (const [field, exclude] of [
+          ['allergens_tag', 'exclude_allergens'],
+          ['traces_tag', 'exclude_traces'],
+        ] as const) {
+          for (const extra of [{}, { query: 'chocolate' }]) {
+            const { hint } = await refusal({ [field]: value, ...extra }, 'tag_operator');
+            expect(hint).toMatch(new RegExp(`^Leave products out with ${exclude}: \\["`));
+          }
+        }
+      });
+
+      it.each<[Record<string, unknown>, string, string]>([
+        [
+          { allergens_tag: '-en:milk' },
+          'allergens_tag "-en:milk" is not one tag: a value selects the products carrying the tag it names, and a mark such as "-" in front does not leave them out.',
+          'Leave products out with exclude_allergens: ["en:milk"].',
+        ],
+        [
+          { traces_tag: 'en:nuts,-en:milk' },
+          'traces_tag "en:nuts,-en:milk" is not one tag: a value selects the products carrying the tag it names, a mark such as "-" in front does not leave them out, and a comma or vertical bar does not separate tags.',
+          'Leave products out with exclude_traces: ["en:milk"]. Keep traces_tag: "en:nuts" for the tag to select.',
+        ],
+        [
+          { labels_tag: 'en:organic,en:fair-trade' },
+          'labels_tag "en:organic,en:fair-trade" is not one tag: a value selects the products carrying the tag it names, and a comma or vertical bar does not separate tags.',
+          'Require several tags with an array, labels_tag: ["en:organic", "en:fair-trade"].',
+        ],
+        [
+          { labels_tag: '-organic' },
+          'labels_tag "-organic" is not one tag: a value selects the products carrying the tag it names, and a mark such as "-" in front does not leave them out.',
+          'No input leaves products out by label; only exclude_allergens and exclude_traces leave any out. Omit labels_tag, or pass the tag to select, such as labels_tag: "en:organic".',
+        ],
+        [
+          { categories_tag: 'en:teas|en:coffees' },
+          'categories_tag "en:teas|en:coffees" is not one tag: a value selects the products carrying the tag it names, and a comma or vertical bar does not separate tags.',
+          'No input matches any one of several tags. Search once per tag, starting with categories_tag: "en:teas".',
+        ],
+        [
+          { countries_tag: 'en:france,en:spain' },
+          'countries_tag "en:france,en:spain" is not one tag: a value selects the products carrying the tag it names, and a comma or vertical bar does not separate tags.',
+          'countries_tag takes one tag and no input requires several. Search by one of them, such as countries_tag: "en:france", and check the rest on each product with off_get_product.',
+        ],
+        [
+          { categories_tag: 'coconut,-milk' },
+          'categories_tag "coconut,-milk" is not one tag: a value selects the products carrying the tag it names, a mark such as "-" in front does not leave them out, and a comma or vertical bar does not separate tags.',
+          'No input leaves products out by category; only exclude_allergens and exclude_traces leave any out. Keep categories_tag: "coconut" for the tag to select.',
+        ],
+        [
+          { labels_tag: ['en:organic,en:fair-trade', 'en:vegan'] },
+          'labels_tag "en:organic,en:fair-trade" is not one tag: a value selects the products carrying the tag it names, and a comma or vertical bar does not separate tags.',
+          'Require several tags with an array, labels_tag: ["en:vegan", "en:organic", "en:fair-trade"].',
+        ],
+        [
+          { labels_tag: ['en:a,en:b', 'en:c,en:d'] },
+          'labels_tag "en:a,en:b" is not one tag; labels_tag "en:c,en:d" is not one tag: a value selects the products carrying the tag it names, and a comma or vertical bar does not separate tags.',
+          'Require several tags with an array, labels_tag: ["en:a", "en:b", "en:c", "en:d"].',
+        ],
+        [
+          { ingredients_tag: ['en:sugar', '-en:salt'] },
+          'ingredients_tag "-en:salt" is not one tag: a value selects the products carrying the tag it names, and a mark such as "-" in front does not leave them out.',
+          'No input leaves products out by ingredient; only exclude_allergens and exclude_traces leave any out. Keep ingredients_tag: ["en:sugar"] for the tag to select.',
+        ],
+        [
+          { labels_tag: ['en:vegan', 'en:organic|en:fair-trade'] },
+          'labels_tag "en:organic|en:fair-trade" is not one tag: a value selects the products carrying the tag it names, and a comma or vertical bar does not separate tags.',
+          'No input matches any one of several tags. Search once per tag, starting with labels_tag: ["en:vegan", "en:organic"].',
+        ],
+      ])(
+        'refuses %j, saying what does the job and where nothing does',
+        async (input, text, advice) => {
+          const { message, hint } = await refusal(input, 'tag_operator');
+          expect(message).toBe(text);
+          expect(hint).toBe(advice);
+        },
+      );
+
+      it('offers an array no longer than the input takes', async () => {
+        const ids = Array.from({ length: 12 }, (_, i) => `en:l${i}`);
+        const { hint } = await refusal({ labels_tag: ids.join(',') }, 'tag_operator');
+        const offered = JSON.parse(/labels_tag: (\[.*\])/.exec(hint)?.[1] ?? '[]');
+        expect(offered).toEqual(ids.slice(0, 10));
+        expect(hint).toContain('an array of up to 10');
+      });
+
+      it('declares both reasons, each with a recovery naming inputs that exist', () => {
+        const inputs = Object.keys(
+          (offSearchProductsTool.input as unknown as { shape: Record<string, unknown> }).shape,
+        );
+        for (const reason of ['no_searchable_term', 'tag_operator']) {
+          const entry = offSearchProductsTool.errors?.find((e) => e.reason === reason);
+          expect(entry).toMatchObject({
+            code: JsonRpcErrorCode.ValidationError,
+            retryable: false,
+            severity: 'warning',
+          });
+          const named = entry?.recovery.match(/\b[a-z]+_[a-z_]+\b/g) ?? [];
+          expect(named.length).toBeGreaterThan(0);
+          for (const name of named) expect(inputs).toContain(name);
+        }
+      });
+    });
+
+    describe('what each backend is sent', () => {
+      const original = global.fetch;
+      /** Each request sent but the index-date probe: the live URL's parameters, or the text `q`. */
+      let live: Record<string, string>[];
+      let queries: string[];
+      /**
+       * The real service over a stub upstream: `/api/v2/search` answers `tags`, or HTTP 503 when
+       * it is null; the text index answers `text`; the vocabulary holds en:e621 by its name.
+       */
+      function install(tags: unknown, text: unknown = TEXT_SEARCH_EMPTY) {
+        live = [];
+        queries = [];
+        vi.mocked(getOpenFoodFactsService).mockReturnValue(
+          new OpenFoodFactsService({
+            baseUrl: 'https://world.openfoodfacts.org',
+            rateLimitProduct: 1,
+            rateLimitSearch: 10,
+            rateLimitTextSearch: 10,
+            rateLimitTaxonomy: 100,
+            clampLimits: true,
+          }),
+        );
+        initTaxonomyService();
+        global.fetch = vi.fn(async (input: unknown, init?: RequestInit) => {
+          const url = new URL(String(input));
+          if (url.pathname === '/api/v2/search') {
+            live.push(Object.fromEntries(url.searchParams));
+            return tags === null
+              ? new Response('<html>Unavailable</html>', { status: 503 })
+              : Response.json(tags);
+          }
+          if (url.pathname === '/autocomplete') {
+            const term = url.searchParams.get('q') ?? '';
+            const named = 'L Glutamic acid, monosodium salt';
+            return Response.json({
+              options:
+                term === named
+                  ? [{ id: 'en:e621', text: 'L-Glutamic acid, monosodium salt', name: 'E621' }]
+                  : knownTermAnswer(url.searchParams.get('taxonomy_names') ?? '', term).map(
+                      ({ id, name }) => ({ id, text: name }),
+                    ),
+            });
+          }
+          const body = JSON.parse(String(init?.body));
+          if (!('q' in body)) return Response.json({ hits: [{ last_modified_t: 1700000000 }] });
+          queries.push(body.q);
+          return Response.json(text);
+        }) as typeof fetch;
+      }
+      afterEach(() => {
+        global.fetch = original;
+      });
+
+      it.each<[string, string, string]>([
+        ['categories_tag', '<cheeses>', 'en:cheeses'],
+        ['additives_tag', 'L-Glutamic acid, monosodium salt', 'en:l-glutamic-acid-monosodium-salt'],
+        ['labels_tag', '-50% de sucre', 'en:50-de-sucre'],
+        ['labels_tag', 'organic,fair-trade', 'en:organic-fair-trade'],
+        ['countries_tag', 'Bonaire, Saba', 'en:bonaire-saba'],
+        ['origins_tag', 'EL:ΝΗΣΟΣ, ΚΩΣ', 'el:νησοσ-κωσ|el:νησος-κως'],
+        [
+          'brands_tag',
+          'Dolce, Gusto',
+          'xx:dolce-gusto!|xx:nescafe-dolce-gusto!|xx:by-nescafe-dolce-gusto!',
+        ],
+        ['brands_tag', 'GOOD | PROTEIN', 'xx:good-protein!'],
+        ['brands_tag', '-196', 'xx:-196!|xx:196!'],
+        ['brands_tag', '-', 'xx:-!'],
+        // Values the live search reads as one tag on its own go as typed.
+        ['labels_tag', 'fr:-50% de sucre', 'fr:-50% de sucre'],
+        ['categories_tag', 'it:-schiacciatine', 'it:-schiacciatine'],
+        ['categories_tag', 'チーズ', 'チーズ'],
+        ['allergens_tag', 'Milk', 'Milk'],
+      ])('sends %s %j to the live search as %j', async (field, value, sent) => {
+        install(TAG_SEARCH_HITS);
+        const result = await runToolContract(offSearchProductsTool, { [field]: value });
+        expect(result.isError).toBeFalsy();
+        expect(live).toHaveLength(1);
+        expect(live[0]?.[`${field}s`]).toBe(sent);
+        expect(queries).toEqual([]);
+        // A populated page says nothing of how the value was read.
+        expect(contractText(result)).not.toContain('does not separate');
+      });
+
+      it('keeps each member of a list one tag, between the commas the server writes', async () => {
+        install(TAG_SEARCH_HITS);
+        await runToolContract(offSearchProductsTool, {
+          labels_tag: ['Kefir 3,2%', 'en:organic', '-50% de sucre'],
+          exclude_allergens: ['en:milk'],
+          allergens_tag: '<nuts>',
+        });
+        expect(live[0]).toMatchObject({
+          labels_tags: 'en:kefir-3-2,en:organic,en:50-de-sucre',
+          allergens_tags: 'en:nuts,-en:milk',
+        });
+      });
+
+      it('gives the text index the same single tags after HTTP 503, a name with a comma confirmed', async () => {
+        install(null);
+        await runToolContract(offSearchProductsTool, {
+          additives_tag: 'L-Glutamic acid, monosodium salt',
+          labels_tag: 'organic,fair-trade',
+          brands_tag: '-',
+        });
+        expect(live).toHaveLength(1);
+        expect(queries).toEqual([
+          'brands:"xx:-" labels:"en:organic-fair-trade" additives:"en:e621"',
+        ]);
+      });
+
+      it('never reaches a backend with an allergen the value asks to leave out', async () => {
+        for (const tags of [TAG_SEARCH_HITS, null]) {
+          for (const allergens_tag of ['-milk', '-en:milk', '–milk', 'en:-milk']) {
+            const routes: Record<string, unknown>[] = [
+              {},
+              { query: 'chocolate' },
+              { facets: ['nova_group'] },
+            ];
+            for (const extra of routes) {
+              install(tags, TEXT_SEARCH_HITS);
+              const result = await runToolContract(offSearchProductsTool, {
+                allergens_tag,
+                countries_tag: 'en:france',
+                ...extra,
+              });
+              expect(result.isError).toBe(true);
+              expect(global.fetch).not.toHaveBeenCalled();
+            }
+          }
+        }
+      });
+
+      const NOT_SEPARATED = 'a comma or vertical bar does not separate values';
+      /** The notice and text of an empty answer to `input`. */
+      async function emptyNotice(input: Record<string, unknown>) {
+        const result = await runToolContract(offSearchProductsTool, input);
+        expect(result.structuredContent).toMatchObject({ total: 0 });
+        const { notice = '' } = result.structuredContent as { notice?: string };
+        expect(contractText(result)).toContain(mdInline(notice));
+        return notice;
+      }
+
+      it.each([
+        ['the live search', TAG_SEARCH_EMPTY, {}],
+        ['the text index after HTTP 503', null, {}],
+        ['the text index', TAG_SEARCH_EMPTY, { query: 'honey' }],
+      ])(
+        'says on an empty answer from %s that a list was read as one tag',
+        async (_label, tags, extra) => {
+          install(tags);
+          await expect(
+            emptyNotice({ labels_tag: 'organic,fair-trade', countries_tag: 'en:france', ...extra }),
+          ).resolves.toContain(
+            `labels_tag "organic,fair-trade" was read as one tag, "en:organic-fair-trade": ${NOT_SEPARATED}. To require several, pass an array: labels_tag: ["organic", "fair-trade"].`,
+          );
+          const category = await emptyNotice({ categories_tag: 'teas|coffees', ...extra });
+          expect(category).toContain(
+            `categories_tag "teas|coffees" was read as one tag, "en:teas-coffees": ${NOT_SEPARATED}, and categories_tag takes one.`,
+          );
+          expect(category).not.toContain('array');
+          const brand = await emptyNotice({ brands_tag: 'Ferrero,Nutella', ...extra });
+          expect(brand).toContain(
+            `brands_tag "Ferrero,Nutella" was read as one brand: ${NOT_SEPARATED}, and brands_tag takes one.`,
+          );
+          expect(brand).not.toContain('array');
+        },
+      );
+
+      it('reads a list member holding a comma as one tag too', async () => {
+        install(TAG_SEARCH_EMPTY);
+        await expect(
+          emptyNotice({ origins_tag: ['en:italy', 'Bretagne, France'] }),
+        ).resolves.toContain(
+          `origins_tag "Bretagne, France" was read as one tag, "en:bretagne-france": ${NOT_SEPARATED}. To require several, pass an array: origins_tag: ["en:italy", "Bretagne", "France"].`,
+        );
+      });
+
+      it('never splits a decimal comma', async () => {
+        install(TAG_SEARCH_EMPTY);
+        await expect(emptyNotice({ labels_tag: 'Kefir 3,2%, Bio' })).resolves.toContain(
+          'pass an array: labels_tag: ["Kefir 3,2%", "Bio"].',
+        );
+      });
+
+      describe('a brand with a hyphen in front of its name', () => {
+        const READ_AS_BRAND = (brand: string) =>
+          `brands_tag "${brand}" was read as a brand's name: a mark such as "-" leaves no brand out, and no input does.`;
+
+        it.each([
+          ['the live search', TAG_SEARCH_EMPTY, {}],
+          ['the text index after HTTP 503', null, {}],
+          ['the text index', TAG_SEARCH_EMPTY, { query: 'honey' }],
+        ])('is said to be one on an empty answer from %s', async (_label, tags, extra) => {
+          install(tags);
+          await expect(emptyNotice({ brands_tag: '-quaker', ...extra })).resolves.toContain(
+            READ_AS_BRAND('-quaker'),
+          );
+        });
+
+        it.each([
+          ['every match', 1],
+          ['one page of several', 900],
+        ])('is said to be one beside %s', async (_label, count) => {
+          install({
+            ...TAG_SEARCH_EMPTY,
+            count,
+            page_count: 1,
+            products: [{ code: '4571401995128' }],
+          });
+          const result = await runToolContract(offSearchProductsTool, { brands_tag: '-PLOSION' });
+          const { notice = '' } = result.structuredContent as { notice?: string };
+          expect(result.structuredContent).toMatchObject({ total: count });
+          expect(notice).toContain(READ_AS_BRAND('-PLOSION'));
+          expect(contractText(result)).toContain(mdInline(READ_AS_BRAND('-PLOSION')));
+        });
+
+        it.each([['-196'], ['-'], ['quaker'], ['Coca-Cola'], ['Dolce, Gusto']])(
+          'is not claimed of %j',
+          async (brand) => {
+            install(TAG_SEARCH_EMPTY);
+            await expect(emptyNotice({ brands_tag: brand })).resolves.not.toContain(
+              'leaves no brand out',
+            );
+          },
+        );
+      });
+
+      it.each<[string, Record<string, unknown>]>([
+        [
+          'a name with a comma the vocabulary confirmed',
+          { query: 'honey', additives_tag: 'L-Glutamic acid, monosodium salt' },
+        ],
+        ['a brand its Open Food Facts entry names', { brands_tag: 'Dolce, Gusto' }],
+        ['a value with nothing after its comma', { labels_tag: 'organic,' }],
+        ['a value with neither', { labels_tag: 'organic' }],
+        ['a comma of another script', { categories_tag: '黄豆，大豆' }],
+      ])('says nothing of it for %s', async (_label, input) => {
+        install(TAG_SEARCH_EMPTY);
+        await expect(emptyNotice(input)).resolves.not.toContain(NOT_SEPARATED);
+      });
+
+      it('says nothing of it on a page past the end, whose filters match', async () => {
+        install({ ...TAG_SEARCH_EMPTY, count: 3, page: 2 });
+        const result = await runToolContract(offSearchProductsTool, {
+          labels_tag: 'organic,fair-trade',
+          page: 2,
+        });
+        expect(result.structuredContent).toMatchObject({ total: 3 });
+        expect(contractText(result)).not.toContain(NOT_SEPARATED);
+      });
+
+      it('does not claim a brand split by a comma was matched as given on the live search', async () => {
+        install(TAG_SEARCH_EMPTY);
+        const listed = await emptyNotice({ brands_tag: 'Ferrero,Nutella' });
+        expect(listed).toContain('A brand is matched under its slug, and under every other name');
+        const plain = await emptyNotice({ brands_tag: '-196' });
+        expect(plain).toContain(
+          'A brand is matched as given, under its slug, and under every other',
+        );
+      });
+
+      it.each<[string[], string | null]>([
+        // The allergen vocabulary settles an exclusion, whatever mark the value carries.
+        [['-milk'], '-en:milk'],
+        [['milk,'], '-en:milk'],
+        [['<milk>'], '-en:milk'],
+        [['-en:milk'], null],
+        [['en:nuts,en:milk'], null],
+        [['nuts, milk'], null],
+        [['en:nuts|en:milk'], null],
+        [['-'], null],
+        [['!!!'], null],
+        [['en:milk', ','], null],
+      ])('settles exclude_allergens %j against the vocabulary, as before', async (values, sent) => {
+        install(TAG_SEARCH_HITS);
+        const result = await runToolContract(offSearchProductsTool, {
+          exclude_allergens: values,
+          categories_tag: 'en:teas',
+        });
+        if (sent === null) {
+          expect(result.structuredContent).toMatchObject({
+            error: { data: { reason: 'unrecognized_exclusion' } },
+          });
+          expect(live).toEqual([]);
+        } else {
+          expect(live[0]?.allergens_tags).toBe(sent);
+        }
+      });
     });
   });
 
@@ -1196,9 +1819,34 @@ describe('off_search_products', () => {
       );
 
       expect(text).toBe(
-        '**No products found** (total: 0)\n\n**Source:** off_api (Open Food Facts)',
+        '**No products found** (total: 0, page 1, 20 per page, showing 0)\n\n**Source:** off_api (Open Food Facts)',
       );
     });
+
+    it.each([
+      ['the text index', { source: 'off_api', text_index_as_of: '2026-12-14T06:00:00.000Z' }],
+      ['the live search', { source: 'off_api' }],
+      ['the local copy', { source: 'off_mirror', mirror_as_of: '2026-12-14T06:00:00.000Z' }],
+    ] as const)(
+      'gives a zero-match page its page, size and count in text, read from %s (#123)',
+      (_label, origin) => {
+        const text = firstText(
+          offSearchProductsTool.format!({
+            total: 0,
+            total_is_lower_bound: false,
+            page: 3,
+            page_size: 7,
+            page_count: 0,
+            products: [],
+            ...origin,
+          }),
+        );
+
+        expect(text.split('\n')[0]).toBe(
+          '**No products found** (total: 0, page 3, 7 per page, showing 0)',
+        );
+      },
+    );
 
     it('sends no brand-only zero to off_browse_taxonomy on either surface (#94)', async () => {
       mockSearch({ count: 0, page: 1, page_count: 0, page_size: 20, products: [] });
@@ -1214,7 +1862,7 @@ describe('off_search_products', () => {
         'No products found for brand="nutell". Try broader terms, check the brand\'s spelling, or remove some filters. A brand is matched as given, under its slug, and under every other name of its Open Food Facts brand entry, any of which matches, never as part of a name.';
       expect(structured.notice).toBe(notice);
       expect(contractText(result)).toBe(
-        `**No products found** (total: 0)\n\n**Source:** off_api (Open Food Facts)\n\n\n> ${notice}`,
+        `**No products found** (total: 0, page 1, 20 per page, showing 0)\n\n**Source:** off_api (Open Food Facts)\n\n\n> ${notice}`,
       );
     });
 
@@ -2006,7 +2654,7 @@ describe('off_search_products', () => {
       [
         'a page every match left',
         { page_count: 0, omitted: 1, products: [] },
-        '**Page 1 of 1 lists no products** (1 total product, 20 per page)',
+        '**Page 1 of 1 lists no products** (1 total product, 20 per page, showing 0)',
       ],
     ])('renders a total of one in the singular on %s', (_label, page, heading) => {
       const text = firstText(
@@ -2223,7 +2871,7 @@ describe('off_search_products', () => {
 
   describe('upstream refusals (#101)', () => {
     const HINT =
-      'Do not resend the same request. Read data.status and the upstream explanation in the message, and change an input only when that explanation names a value this call supplied; otherwise Open Food Facts refused the request as this server built it, and when the call carried query, nutrient_filters, or ingredients_tag, the same tag filters without them can reach a different backend unless HTTP 503 sends them back to the text index.';
+      'Do not resend the same request. Read data.status and the upstream explanation in the message, and change an input only when that explanation names a value this call supplied; otherwise Open Food Facts refused the request as this server built it, and when the call carried query, nutrient_filters, ingredients_tag, or facets, the same tag filters without them can reach a different backend unless HTTP 503 sends them back to the text index.';
 
     it('answers a refused text search with a hint that names no filter correction, on both surfaces', async () => {
       // The service's own throw: a 4xx carries the reason and no hint, so the declared one fills.
@@ -3238,6 +3886,7 @@ describe('off_search_products', () => {
           rateLimitSearch: 100,
           rateLimitTextSearch: 100,
           rateLimitTaxonomy,
+          clampLimits: true,
         }),
       );
       // The taxonomy service holds the client it was built with, so it is rebuilt over this one.
@@ -4201,8 +4850,8 @@ describe('off_search_products', () => {
       it.each([
         ['a brand whose entry lists other names', 'kelloggs', KELLOGGS_LIVE],
         ['a brand stored with marks the fold keeps', 'Vĩnh Hảo', VINH_HAO_LIVE],
-        // `™` slugs to nothing, so it has no key to add.
-        ['a brand whose slug is empty', '™', '™'],
+        // `™` slugs to nothing, so it has no key and goes as its exact stored tag (#118).
+        ['a brand whose slug is empty', '™', 'xx:™!'],
       ])(
         'reads %s live, as given and under each key that spells it differently',
         async (_label, brand, sent) => {
@@ -4238,7 +4887,7 @@ describe('off_search_products', () => {
         expect(mockSearchProducts.mock.calls[0]?.[0]).toEqual({
           page: 1,
           page_size: 20,
-          brands_tag: '™',
+          brands_tag: 'xx:™!',
         });
         expect(result.source).toBe('off_api');
       });
@@ -4297,7 +4946,7 @@ describe('off_search_products', () => {
           notice: `No products found for brand="kelloggs". Try broader terms, check the brand's spelling, or remove some filters. ${BRAND_MATCHED}`,
         });
         const text = contractText(result);
-        expect(text).toContain('**No products found** (total: 0)');
+        expect(text).toContain('**No products found** (total: 0, page 11, 50 per page, showing 0)');
         expect(text).toContain("check the brand's spelling");
         expect(text).toContain(BRAND_MATCHED);
         expect(text).not.toContain('off_browse_taxonomy');
@@ -4373,7 +5022,7 @@ describe('off_search_products', () => {
           });
           const text = contractText(result);
           expect(text).toContain(
-            `**Page ${page} is past the end of this result set** (${liveTotal} total products, 50 per page)`,
+            `**Page ${page} is past the end of this result set** (${liveTotal} total products, 50 per page, showing 0)`,
           );
           expect(text).toContain(textBound);
           expect(text).toContain(notice);
@@ -4414,7 +5063,7 @@ describe('off_search_products', () => {
         });
         const text = contractText(result);
         expect(text).toContain(
-          '**Page 11 is past the end of this result set** (1 total product, 50 per page)',
+          '**Page 11 is past the end of this result set** (1 total product, 50 per page, showing 0)',
         );
         expect(text).toContain('Request page 1 or lower to reach the matching product.');
         expect(text).toContain(notice);
@@ -4654,7 +5303,7 @@ describe('off_search_products', () => {
           });
           const text = contractText(result);
           expect(text).toContain(
-            '**Page 11 is past the end of this result set** (2 total products, 50 per page)',
+            '**Page 11 is past the end of this result set** (2 total products, 50 per page, showing 0)',
           );
           expect(text).toContain(notice);
           expect(text).not.toContain('First match');
@@ -4853,7 +5502,11 @@ describe('off_search_products', () => {
 
     describe('the result window', () => {
       /** The refusal of a confirmed page past the window, at `pageSize` served. */
-      function windowRefusal(page: number, pageSize: number, served = `page_size ${pageSize}`) {
+      function windowRefusal(
+        page: number,
+        pageSize: number,
+        { served = `page_size ${pageSize}`, tail = '' } = {},
+      ) {
         const maxPage = Math.floor(10_000 / pageSize);
         return {
           message: `This server's local copy of the export serves only the first 10000 results of a search, and page ${page} at ${served} asks for result ${page * pageSize}.`,
@@ -4864,7 +5517,7 @@ describe('off_search_products', () => {
             max_page: maxPage,
             result_window: 10_000,
             recovery: {
-              hint: `Request page ${maxPage} or lower at page_size ${pageSize}, or narrow the filters or change sort_by so the products you need fall inside the first 10000 results.`,
+              hint: `Request page ${maxPage} or lower at page_size ${pageSize}${tail ? `. ${tail} Past those, narrow` : ', or narrow'} the filters or change sort_by so the products you need fall inside the first 10000 results.`,
             },
             retryable: false,
           },
@@ -4877,10 +5530,14 @@ describe('off_search_products', () => {
         { pageSize: 100, lastServed: 100 },
         { pageSize: 50, lastServed: 200 },
         { pageSize: 1, lastServed: 10_000 },
-        { pageSize: 3, lastServed: 3_333 },
+        {
+          pageSize: 3,
+          lastServed: 3_333,
+          tail: 'Result 10000 is on page 5000 at page_size 2.',
+        },
       ];
 
-      for (const { pageSize, lastServed } of BOUNDARIES) {
+      for (const { pageSize, lastServed, tail = '' } of BOUNDARIES) {
         it(`serves page ${lastServed} at page_size ${pageSize}, the last inside the window`, async () => {
           mockMirrorReady.mockResolvedValue(true);
           mockMirrorPage({
@@ -4921,14 +5578,14 @@ describe('off_search_products', () => {
               page: lastServed + 1,
               page_size: pageSize,
             }),
-          ).toEqual(windowRefusal(lastServed + 1, pageSize));
+          ).toEqual(windowRefusal(lastServed + 1, pageSize, { tail }));
           expect(mockSearchProducts).not.toHaveBeenCalled();
         });
       }
 
       it('refuses past the window on both surfaces, naming the window, the page, and the reachable page', async () => {
         mockMirrorReady.mockResolvedValue(true);
-        const expected = windowRefusal(101, 100, 'page_size 150 served at 100');
+        const expected = windowRefusal(101, 100, { served: 'page_size 150 served at 100' });
 
         const result = await runToolContract(offSearchProductsTool, {
           categories_tag: 'en:spreads',
@@ -4997,17 +5654,17 @@ describe('off_search_products', () => {
 
       it('keeps the text-window refusal as it was', async () => {
         // Characterization: the mirror's window leaves the text path's refusal untouched.
-        expect(await refusal({ query: 'spread', page: 101, page_size: 150 })).toEqual({
+        expect(await refusal({ query: 'spread', page: 11, page_size: 1500 })).toEqual({
           message:
-            'The text backend serves only the first 10000 results, and page 101 at page_size 150 served at 100 asks for result 10100.',
+            'The text backend serves only the first 10000 results, and page 11 at page_size 1500 served at 1000 asks for result 11000.',
           data: {
             reason: 'page_out_of_range',
-            page: 101,
-            page_size: 100,
-            max_page: 100,
+            page: 11,
+            page_size: 1000,
+            max_page: 10,
             result_window: 10_000,
             recovery: {
-              hint: 'Request page 100 or lower at page_size 100, or add filters so the products you need rank inside the first 10000 results.',
+              hint: 'Request page 10 or lower at page_size 1000, or add filters so the products you need rank inside the first 10000 results.',
             },
             retryable: false,
           },
@@ -5078,7 +5735,7 @@ describe('off_search_products', () => {
 
       expect(result.structuredContent).toMatchObject({ last_page: 12, truncated: true });
       expect((result.structuredContent as Record<string, unknown>).page_size_capped).toBe(
-        'page_size 150 is above the 100 results one call returns; this page was served at page_size 100. Pages are counted at that size: request page 11 for results 1001–1100.',
+        'page_size 150 is above the 100 results one call returns on a search by tag filters alone; this page was served at page_size 100. Pages are counted at that size: request page 11 for results 1001–1100.',
       );
     });
 
@@ -5125,7 +5782,7 @@ describe('off_search_products', () => {
       expect(structured).not.toHaveProperty('last_page');
       expect(String(structured.mirror_snapshot)).toContain(MIRROR_NOTE);
       const text = contractText(result);
-      expect(text).toContain('**No products found** (total: 0)');
+      expect(text).toContain('**No products found** (total: 0, page 1, 20 per page, showing 0)');
       expect(text).toContain(
         `**Source:** off_mirror (this server's local copy of the Open Food Facts export, as of ${AS_OF})`,
       );
@@ -5362,7 +6019,9 @@ describe('off_search_products', () => {
         'Page 1 lists no products: 3 matches on this page were left off: Open Food Facts stores them under codes it cannot serve, so off_get_product could not look them up either. Request page 2 for further matches.',
       );
       const text = contractText(result);
-      expect(text).toContain('**Page 1 of 8 lists no products** (40 total products, 5 per page)');
+      expect(text).toContain(
+        '**Page 1 of 8 lists no products** (40 total products, 5 per page, showing 0)',
+      );
       expect(text).toContain('3 matches on this page were left off');
       expect(text).not.toMatch(/No products found|past the end/);
     });
@@ -5404,7 +6063,9 @@ describe('off_search_products', () => {
           'Page 2 lists no products: 5 matches on this page were left off: Open Food Facts stores them under codes it cannot serve, so off_get_product could not look them up either. Request page 3 for further matches.',
       });
       const text = contractText(result);
-      expect(text).toContain('**Page 2 of 8 lists no products** (40 total products, 5 per page)');
+      expect(text).toContain(
+        '**Page 2 of 8 lists no products** (40 total products, 5 per page, showing 0)',
+      );
       expect(text).toContain('Request page 3 for further matches.');
     });
 
@@ -5637,9 +6298,9 @@ describe('off_search_products', () => {
     });
   });
 
-  // ── #57, #86: an over-cap page_size is served at 100 ──────────────────────
+  // ── #57, #86: an over-cap page_size of a tag-only search is served at 100 ───
 
-  describe('page_size above the per-call cap (#57, #86)', () => {
+  describe('page_size above the cap of a search by tag filters alone (#57, #86)', () => {
     /** One page of a counted search at the served 100, filled to `page_count` placeholder rows. */
     function mockTagPage(
       count: number,
@@ -5675,24 +6336,8 @@ describe('off_search_products', () => {
       const structured = result.structuredContent as Record<string, unknown>;
       expect(structured).toMatchObject({ page_size: 100, last_page: 2 });
       expect(structured.page_size_capped).toBe(
-        `page_size ${size} is above the 100 results one call returns; this page was served at page_size 100. Pages are counted at that size: request page 2 for results 101–163.`,
+        `page_size ${size} is above the 100 results one call returns on a search by tag filters alone; this page was served at page_size 100. Pages are counted at that size: request page 2 for results 101–163.`,
       );
-    });
-
-    it('rejects a text page past the window at the served size for a huge page_size', async () => {
-      const result = await runToolContract(offSearchProductsTool, {
-        query: 'chocolate',
-        page: 101,
-        page_size: 1_000_000,
-      });
-
-      expect(result.structuredContent).toMatchObject({
-        error: { data: { reason: 'page_out_of_range', page_size: 100, max_page: 100 } },
-      });
-      expect(contractHint(result)).toBe(
-        'Request page 100 or lower at page_size 100, or add filters so the products you need rank inside the first 10000 results.',
-      );
-      expect(mockSearchProducts).not.toHaveBeenCalled();
     });
 
     it('advertises page_size with no upper bound, and keeps it whole and at least 1', () => {
@@ -5748,10 +6393,12 @@ describe('off_search_products', () => {
       const structured = result.structuredContent as Record<string, unknown>;
       expect(structured).toMatchObject({ page_size: 100, last_page: 2, cap: 100, shown: 100 });
       expect(structured.page_size_capped).toBe(
-        'page_size 101 is above the 100 results one call returns; this page was served at page_size 100. Pages are counted at that size: request page 2 for results 101–163.',
+        'page_size 101 is above the 100 results one call returns on a search by tag filters alone; this page was served at page_size 100. Pages are counted at that size: request page 2 for results 101–163.',
       );
       const text = contractText(result);
-      expect(text).toContain('page_size 101 is above the 100 results one call returns');
+      expect(text).toContain(
+        'page_size 101 is above the 100 results one call returns on a search by tag filters alone',
+      );
       expect(text).toContain('(page 1 of 2, 100 per page, showing 100)');
     });
 
@@ -5836,25 +6483,8 @@ describe('off_search_products', () => {
       expect(secondOut).toMatchObject({ page: 2, last_page: 2, page_size: 100, page_count: 40 });
       expect(secondOut).not.toHaveProperty('truncated');
       expect(secondOut.page_size_capped).toBe(
-        'page_size 150 is above the 100 results one call returns; this page was served at page_size 100.',
+        'page_size 150 is above the 100 results one call returns on a search by tag filters alone; this page was served at page_size 100.',
       );
-    });
-
-    it('rejects a text page past the window at the served size, hinting page_size 100', async () => {
-      const result = await runToolContract(offSearchProductsTool, {
-        query: 'chocolate',
-        page: 101,
-        page_size: 150,
-      });
-
-      expect(result.isError).toBe(true);
-      expect(result.structuredContent).toMatchObject({
-        error: { data: { reason: 'page_out_of_range', page: 101, page_size: 100, max_page: 100 } },
-      });
-      expect(contractHint(result)).toBe(
-        'Request page 100 or lower at page_size 100, or add filters so the products you need rank inside the first 10000 results.',
-      );
-      expect(mockSearchProducts).not.toHaveBeenCalled();
     });
 
     it('sends text page 100 at page_size 100 and refuses page 101 with max_page 100', async () => {
@@ -5887,33 +6517,6 @@ describe('off_search_products', () => {
       expect(past.structuredContent).toMatchObject({
         error: { data: { reason: 'page_out_of_range', page: 101, page_size: 100, max_page: 100 } },
       });
-    });
-
-    it('sends page 100 of a text search at page_size 100 for page_size 150', async () => {
-      mockSearch({
-        count: 12_000,
-        page: 100,
-        page_count: 100,
-        page_size: 100,
-        products: [{ code: '1234567890001' }],
-      });
-
-      const result = await runToolContract(offSearchProductsTool, {
-        query: 'chocolate',
-        page: 100,
-        page_size: 150,
-      });
-
-      expect(mockSearchProducts).toHaveBeenCalledWith(
-        expect.objectContaining({ page: 100, page_size: 100 }),
-        expect.anything(),
-      );
-      const structured = result.structuredContent as Record<string, unknown>;
-      expect(structured).toMatchObject({ last_page: 100, cap: 100, truncated: true });
-      // Page 101 is past the window, so the disclosure names no next page.
-      expect(structured.page_size_capped).toBe(
-        'page_size 150 is above the 100 results one call returns; this page was served at page_size 100.',
-      );
     });
 
     it.each([100, 150])(
@@ -5970,7 +6573,7 @@ describe('off_search_products', () => {
       const structured = result.structuredContent as Record<string, unknown>;
       expect(structured).toMatchObject({ truncated: true, last_page: 10 });
       expect(structured.page_size_capped).toBe(
-        'page_size 150 is above the 100 results one call returns; this page was served at page_size 100.',
+        'page_size 150 is above the 100 results one call returns on a search by tag filters alone; this page was served at page_size 100.',
       );
       const { page_size_capped } = offSearchProductsTool.enrichment as unknown as Record<
         string,
@@ -5980,16 +6583,435 @@ describe('off_search_products', () => {
         'when a further page holds matches and can be requested',
       );
     });
+  });
 
-    it('says what happens above the cap in the page_size description', () => {
-      expect(inputDescription('page_size')).toMatch(/served at 100/);
-      expect(inputDescription('page_size')).not.toContain('10000');
-      expect(inputDescription('page')).toContain(
-        'which is at most 100, so repeating one larger page_size pages contiguously (page 2 at page_size 200 is results 101–200)',
+  // ── #122: a search the text route serves takes pages up to 1,000 rows ──────
+
+  describe('page_size on the text route and its cap of 1,000 (#122)', () => {
+    const SUGARS_LT_8 = [{ nutrient: 'sugars' as const, operator: 'lt' as const, value: 8 }];
+    const codeAt = (position: number) => String(1_000_000_000_000 + position);
+
+    /** The page of a `count`-match search the service would answer for `page` at `pageSize`. */
+    function mockTextPage(
+      count: number,
+      page: number,
+      pageSize: number,
+      extra: Record<string, unknown> = {},
+    ): void {
+      const first = (page - 1) * pageSize;
+      const rows = Math.max(0, Math.min(pageSize, count - first));
+      mockSearch({
+        count,
+        page,
+        page_count: rows,
+        page_size: pageSize,
+        products: Array.from({ length: rows }, (_, i) => ({ code: codeAt(first + i + 1) })),
+        ...extra,
+      });
+    }
+
+    /** The barcodes a result lists, read off each surface. */
+    function listed(result: Awaited<ReturnType<typeof runToolContract>>) {
+      const { products } = result.structuredContent as { products: { barcode: string }[] };
+      return {
+        structured: products.map(({ barcode }) => barcode),
+        text: [...contractText(result).matchAll(/\*\*Barcode:\*\* (\d+)/g)].map(([, code]) => code),
+      };
+    }
+
+    const TEXT_ROUTE_SEARCHES: [string, Record<string, unknown>][] = [
+      ['query', { query: 'chocolate' }],
+      ['nutrient_filters', { nutrient_filters: SUGARS_LT_8 }],
+      ['ingredients_tag', { ingredients_tag: 'en:inulin' }],
+      ['query and nutrient_filters', { query: 'chocolate', nutrient_filters: SUGARS_LT_8 }],
+    ];
+
+    it.each(TEXT_ROUTE_SEARCHES)(
+      'serves 1,000 rows of a search carrying %s, every one on both surfaces',
+      async (_label, search) => {
+        mockTextPage(2500, 1, 1000);
+
+        const result = await runToolContract(offSearchProductsTool, { ...search, page_size: 1000 });
+
+        expect(mockSearchProducts).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({ page: 1, page_size: 1000 }),
+          expect.anything(),
+        );
+        expect(result.structuredContent).toMatchObject({
+          page_size: 1000,
+          page_count: 1000,
+          last_page: 3,
+          truncated: true,
+          shown: 1000,
+          cap: 1000,
+        });
+        expect(result.structuredContent).not.toHaveProperty('page_size_capped');
+        const { structured, text } = listed(result);
+        expect([structured.length, structured[0], structured.at(-1)]).toEqual([
+          1000,
+          codeAt(1),
+          codeAt(1000),
+        ]);
+        expect(text).toEqual(structured);
+        expect(contractText(result)).toContain('(page 1 of 3, 1000 per page, showing 1000)');
+      },
+    );
+
+    it('pages at 200 without a gap or a repeat, page 2 holding results 201–400', async () => {
+      const pages: string[][] = [];
+      for (const page of [1, 2, 3]) {
+        mockTextPage(450, page, 200);
+        const result = await runToolContract(offSearchProductsTool, {
+          query: 'chocolate',
+          sort_by: 'created_t',
+          page,
+          page_size: 200,
+        });
+        expect(result.structuredContent).toMatchObject({ page, page_size: 200, last_page: 3 });
+        pages.push(listed(result).structured);
+      }
+
+      expect(
+        mockSearchProducts.mock.calls.map(([params]) => [params.page, params.page_size]),
+      ).toEqual([
+        [1, 200],
+        [2, 200],
+        [3, 200],
+      ]);
+      expect([pages[1]?.[0], pages[1]?.at(-1)]).toEqual([codeAt(201), codeAt(400)]);
+      expect(new Set(pages.flat()).size).toBe(450);
+    });
+
+    it('serves page_size 1001 at 1,000 and names the next page at that size', async () => {
+      mockTextPage(1500, 1, 1000);
+
+      const result = await runToolContract(offSearchProductsTool, {
+        query: 'chocolate',
+        page_size: 1001,
+      });
+
+      expect(mockSearchProducts).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ page_size: 1000 }),
+        expect.anything(),
       );
-      expect(inputDescription('page')).toContain(
-        'at page_size 100 it reaches the first 1000 matches',
+      const notice =
+        'page_size 1001 is above the 1000 results one call returns; this page was served at page_size 1000. Pages are counted at that size: request page 2 for results 1001–1500.';
+      expect(result.structuredContent).toMatchObject({
+        page_size: 1000,
+        last_page: 2,
+        cap: 1000,
+        page_size_capped: notice,
+      });
+      expect(contractText(result)).toContain(`**Page size:** ${notice}`);
+    });
+
+    it.each<[string, Record<string, unknown>]>([
+      ['no text-route input', {}],
+      [
+        'blank and empty ones',
+        { query: '  ', nutrient_filters: [], ingredients_tag: [' '], facets: [] },
+      ],
+    ])('caps a tag search carrying %s at 100', async (_label, blanks) => {
+      mockTextPage(450, 1, 100);
+
+      const result = await runToolContract(offSearchProductsTool, {
+        categories_tag: 'en:hummus',
+        ...blanks,
+        page_size: 200,
+      });
+
+      expect(mockSearchProducts).toHaveBeenCalledExactlyOnceWith(
+        { categories_tag: 'en:hummus', page: 1, page_size: 100 },
+        expect.anything(),
       );
+      expect(result.structuredContent).toMatchObject({
+        page_size: 100,
+        last_page: 5,
+        page_size_capped: expect.stringContaining('page_size 200 is above the 100 results'),
+      });
+    });
+
+    it.each<[string, Record<string, unknown>, number]>([
+      ['a query', { query: 'chocolate' }, 1000],
+      ['tag filters alone', { categories_tag: 'en:spreads' }, 100],
+    ])("sends the local copy %s at that search's cap", async (_label, search, served) => {
+      mockMirrorReady.mockResolvedValue(true);
+      mockTextPage(2500, 1, served, {
+        source: 'off_mirror',
+        mirrorAsOf: '2026-10-31T23:59:59.000Z',
+      });
+
+      const result = await runToolContract(offSearchProductsTool, { ...search, page_size: 5000 });
+
+      expect(mockSearchProducts).toHaveBeenCalledExactlyOnceWith(
+        { ...search, page: 1, page_size: served, tags_confirmed: true },
+        expect.anything(),
+      );
+      expect(result.structuredContent).toMatchObject({
+        source: 'off_mirror',
+        page_size: served,
+        page_count: served,
+      });
+    });
+
+    it.each([
+      // [page, page_size, size served, deepest page, the request's size in words, last result asked]
+      [30, 500, 500, 20, 'page_size 500', 15_000],
+      [51, 200, 200, 50, 'page_size 200', 10_200],
+      [11, 1000, 1000, 10, 'page_size 1000', 11_000],
+      [11, 1_000_000, 1000, 10, 'page_size 1000000 served at 1000', 11_000],
+    ])(
+      'refuses text page %i at page_size %i, and serves the page its hint names',
+      async (page, pageSize, served, maxPage, asked, result) => {
+        const refused = await runToolContract(offSearchProductsTool, {
+          query: 'chocolate',
+          page,
+          page_size: pageSize,
+        });
+
+        expect(refused.structuredContent).toMatchObject({
+          error: {
+            message: `The text backend serves only the first 10000 results, and page ${page} at ${asked} asks for result ${result}.`,
+            data: { reason: 'page_out_of_range', page, page_size: served, max_page: maxPage },
+          },
+        });
+        expect(contractHint(refused)).toBe(
+          `Request page ${maxPage} or lower at page_size ${served}, or add filters so the products you need rank inside the first 10000 results.`,
+        );
+        expect(mockSearchProducts).not.toHaveBeenCalled();
+
+        mockTextPage(10_000, maxPage, served, { count_is_exact: false });
+        const hinted = await runToolContract(offSearchProductsTool, {
+          query: 'chocolate',
+          page: maxPage,
+          page_size: served,
+        });
+        expect(hinted.isError).toBeFalsy();
+        expect(mockSearchProducts).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({ page: maxPage, page_size: served }),
+          expect.anything(),
+        );
+        const { notice } = hinted.structuredContent as { notice: string };
+        expect(notice).toContain(`Page ${maxPage} of ${maxPage} reachable pages`);
+        expect(notice).toContain('That is as deep as text search paginates');
+        expect(notice).not.toContain('Results ');
+      },
+    );
+
+    it.each([
+      // [page_size, deepest page, where the results after it are]
+      [910, 10, 'Results 9101–10000 are on pages 15 to 16 at page_size 625'],
+      [501, 19, 'Results 9520–10000 are on page 20 at page_size 500'],
+      [300, 33, 'Results 9901–10000 are on page 40 at page_size 250'],
+      [101, 99, 'Result 10000 is on page 100 at page_size 100'],
+    ])(
+      'names the pages that hold the end of the window when page_size %i cuts it short',
+      async (pageSize, maxPage, tail) => {
+        const refused = await runToolContract(offSearchProductsTool, {
+          query: 'chocolate',
+          page: maxPage + 1,
+          page_size: pageSize,
+        });
+        expect(refused.structuredContent).toMatchObject({
+          error: { data: { reason: 'page_out_of_range', max_page: maxPage } },
+        });
+        expect(contractHint(refused)).toContain(
+          `Request page ${maxPage} or lower at page_size ${pageSize}. ${tail}. `,
+        );
+
+        for (const source of ['off_api', 'off_mirror'] as const) {
+          const mirrored = source === 'off_mirror';
+          mockMirrorReady.mockResolvedValue(mirrored);
+          mockTextPage(10_000, maxPage, pageSize, {
+            count_is_exact: false,
+            ...(mirrored && { source, mirrorAsOf: '2026-10-31T23:59:59.000Z' }),
+          });
+          const last = await runToolContract(offSearchProductsTool, {
+            query: 'chocolate',
+            page: maxPage,
+            page_size: pageSize,
+          });
+          const { notice } = last.structuredContent as { notice: string };
+          expect(notice).toContain(
+            `That is as deep as page_size ${pageSize} reaches. ${tail}. Past those, ${mirrored ? 'narrow the filters or change sort_by' : 'add filters'}`,
+          );
+        }
+      },
+    );
+
+    it('counts the end of the window from the matches when fewer fill it', async () => {
+      mockTextPage(9300, 10, 910);
+      const result = await runToolContract(offSearchProductsTool, {
+        query: 'chocolate',
+        page: 10,
+        page_size: 910,
+      });
+      const { notice } = result.structuredContent as { notice: string };
+      expect(notice).toContain('Results 9101–9300 are on page 15 at page_size 625.');
+    });
+
+    it('names no next page on a capped text page at the window, and counts last_page at 1,000', async () => {
+      mockTextPage(12_000, 10, 1000);
+
+      const result = await runToolContract(offSearchProductsTool, {
+        query: 'chocolate',
+        page: 10,
+        page_size: 1500,
+      });
+
+      expect(result.structuredContent).toMatchObject({
+        last_page: 10,
+        cap: 1000,
+        truncated: true,
+        page_size_capped:
+          'page_size 1500 is above the 1000 results one call returns; this page was served at page_size 1000.',
+      });
+    });
+
+    it('names the last page at the size served once a page passes the matches', async () => {
+      mockTextPage(250, 3, 200);
+
+      const result = await runToolContract(offSearchProductsTool, {
+        query: 'chocolate',
+        page: 3,
+        page_size: 200,
+      });
+
+      expect(result.structuredContent).toMatchObject({
+        page_count: 0,
+        last_page: 2,
+        notice: expect.stringContaining('Request page 2 or lower to reach them.'),
+      });
+      expect(contractText(result)).toContain(
+        '**Page 3 is past the end of this result set** (250 total products, 200 per page, showing 0)',
+      );
+    });
+
+    it('logs a capped count once, and not on a call refused before it is served', async () => {
+      const capped = (context: ReturnType<typeof createToolContext>) =>
+        (context.log as MockContextLogger).calls.filter(({ msg }) =>
+          msg.includes('Count above the cap'),
+        );
+      mockTextPage(2500, 1, 1000);
+      await offSearchProductsTool.handler(
+        offSearchProductsTool.input.parse({ query: 'chocolate', page_size: 1001 }),
+        ctx,
+      );
+      expect(capped(ctx)).toMatchObject([
+        { data: { tool: 'off_search_products', requested: 1001, served: 1000 } },
+      ]);
+
+      const refused = createToolContext();
+      await captureError(
+        offSearchProductsTool.handler(
+          offSearchProductsTool.input.parse({ page_size: 1001 }),
+          refused,
+        ),
+      );
+      expect(capped(refused)).toEqual([]);
+    });
+
+    it('states both caps, and what a larger value gets, in the advertised schema', () => {
+      const { page_size, page } = z.toJSONSchema(offSearchProductsTool.input, { io: 'input' })
+        .properties as Record<string, Record<string, unknown>>;
+
+      expect(page_size).not.toHaveProperty('maximum');
+      expect(page_size?.description).toContain(
+        'at most 1000 on a search carrying query, nutrient_filters, ingredients_tag, or facets, and at most 100 on a search by tag filters alone',
+      );
+      expect(page_size?.description).toContain('A larger value is served at that maximum');
+      expect(page?.description).toContain(
+        'counted at the page_size served, so repeating one page_size pages contiguously',
+      );
+      expect(page?.description).toContain(
+        'at page_size 100, the most such a search returns per call, it reaches the first 1000 matches',
+      );
+    });
+
+    describe('with OFF_CLAMP_LIMITS=false', () => {
+      const BOTH_CAPS =
+        'page_size is at most 1000 on a search carrying query, nutrient_filters, ingredients_tag, or facets, and at most 100 on a search by tag filters alone.';
+
+      /** The tool loaded over a config parsed with the switch off, which the rest of this file never sees. */
+      let tool: typeof offSearchProductsTool;
+      let initTaxonomy: typeof initTaxonomyService;
+
+      beforeAll(async () => {
+        vi.stubEnv('OFF_CLAMP_LIMITS', 'false');
+        vi.resetModules();
+        (await import('@/config/server-config.js')).getServerConfig();
+        ({ initTaxonomyService: initTaxonomy } = await import(
+          '@/services/taxonomy/taxonomy-service.js'
+        ));
+        ({ offSearchProductsTool: tool } = await import(
+          '@/mcp-server/tools/definitions/search-products.tool.js'
+        ));
+        vi.unstubAllEnvs();
+      });
+      beforeEach(() => initTaxonomy());
+
+      /** The messages of a call refused at its arguments, with nothing sent. */
+      async function refusedMessages(input: Record<string, unknown>): Promise<string[]> {
+        const result = await runToolContract(tool, input);
+        const { error } = result.structuredContent as {
+          error: {
+            code: number;
+            data: { reason: string; issues: { path: unknown[]; message: string }[] };
+          };
+        };
+        expect(error).toMatchObject({ code: -32602, data: { reason: 'invalid_arguments' } });
+        expect(error.data.issues.every(({ path }) => path[0] === 'page_size')).toBe(true);
+        expect(mockSearchProducts).not.toHaveBeenCalled();
+        return error.data.issues.map(({ message }) => message);
+      }
+
+      it.each(TEXT_ROUTE_SEARCHES)('refuses 1,001 on a search carrying %s', async (_l, search) => {
+        expect(await refusedMessages({ ...search, page_size: 1001 })).toEqual([BOTH_CAPS]);
+      });
+
+      it.each<[string, Record<string, unknown>]>([
+        ['tag filters alone', { categories_tag: 'en:hummus' }],
+        ['a blank query', { categories_tag: 'en:hummus', query: ' ' }],
+        [
+          'empty text-route lists',
+          { categories_tag: 'en:hummus', facets: [], ingredients_tag: [] },
+        ],
+      ])('refuses 200 on a search by %s, naming 100', async (_label, search) => {
+        expect(await refusedMessages({ ...search, page_size: 200 })).toEqual([
+          'page_size is at most 100 on a search by tag filters alone, and 200 was sent.',
+        ]);
+      });
+
+      it('never tells a tag-only call at 1,001 that 1,000 would do', async () => {
+        const messages = await refusedMessages({ categories_tag: 'en:hummus', page_size: 1001 });
+        expect(messages.join(' ')).toContain('at most 100 on a search by tag filters alone');
+      });
+
+      it.each<[string, Record<string, unknown>, number]>([
+        ['a text search at 1,000', { query: 'chocolate' }, 1000],
+        ['a tag-only search at 100', { categories_tag: 'en:hummus' }, 100],
+      ])('serves %s as sent', async (_label, search, size) => {
+        mockTextPage(2500, 1, size);
+        const result = await runToolContract(tool, { ...search, page_size: size });
+        expect(result.structuredContent).toMatchObject({ page_size: size, page_count: size });
+        expect(result.structuredContent).not.toHaveProperty('page_size_capped');
+      });
+
+      it('advertises the larger cap as the maximum, keeping the type, and says it refuses', () => {
+        const { page_size } = z.toJSONSchema(tool.input, { io: 'input' }).properties as Record<
+          string,
+          Record<string, unknown>
+        >;
+        expect(page_size).toMatchObject({
+          type: 'number',
+          multipleOf: 1,
+          minimum: 1,
+          maximum: 1000,
+          default: 20,
+        });
+        expect(page_size?.description).toContain('A larger value is rejected');
+        expect(page_size?.description).not.toContain('is served at that maximum');
+      });
     });
   });
 
@@ -6053,13 +7075,13 @@ describe('off_search_products', () => {
         163,
         5,
         'Page 5 is past the end of this result set — 163 matching products exist, but no page this deep holds any. Request page 4 or lower to reach them.',
-        '(163 total products, 50 per page)',
+        '(163 total products, 50 per page, showing 0)',
       ],
       [
         1,
         2,
         'Page 2 is past the end of this result set — 1 matching product exists, but no page this deep holds any. Request page 1 or lower to reach it.',
-        '(1 total product, 50 per page)',
+        '(1 total product, 50 per page, showing 0)',
       ],
     ])(
       'says %i matching products exist past the end of a constrained answer',
@@ -6180,8 +7202,6 @@ describe('off_search_products', () => {
       "the live database, this server's local copy of the export, or the text index after HTTP 503 (check source, mirror_as_of and text_index_snapshot).";
     const AS_SOLD =
       'A row with no as-sold figure for a constrained nutrient (a prepared figure does not count) is unknown, and neither meets nor fails that bound.';
-    const SODIUM =
-      'off_compare_products carries no sodium, so a sodium bound is checked on salt_100g at 2.5 times its value, the factor Open Food Facts converts sodium to salt by; off_get_product reads sodium_100g itself.';
     const STAYS =
       'That re-run is answered by this index too, so its candidates still come from it.';
     const WORDS =
@@ -6351,7 +7371,7 @@ describe('off_search_products', () => {
       expect(rerun.structured).toMatchObject({ error: { data: { reason: 'no_filters' } } });
     });
 
-    it('checks a sodium bound on salt_100g at 2.5 times its value, on both surfaces', async () => {
+    it('checks a sodium bound on sodium_100g as given, never on a converted salt figure (#117)', async () => {
       mockSearch(EMPTY);
 
       const { structured, text } = await run({
@@ -6365,13 +7385,16 @@ describe('off_search_products', () => {
 
       const notice = String(structured.notice);
       expect(notice).toContain(
-        `${coverage('sodium or sugars')} Re-run this search without nutrient_filters, which reads ${LIVE_OR_COPY}, pass up to 10 of its barcodes per call to off_compare_products, and keep the rows meeting salt_100g < 1, salt_100g >= 0.175, and sugars_100g <= 8. ${SODIUM} ${AS_SOLD}`,
+        `${coverage('sodium or sugars')} Re-run this search without nutrient_filters, which reads ${LIVE_OR_COPY}, pass up to 10 of its barcodes per call to off_compare_products, and keep the rows meeting sodium_100g < 0.4, sodium_100g >= 0.07, and sugars_100g <= 8. ${AS_SOLD}`,
       );
-      expect(notice).not.toContain('sodium_100g <');
-      expect(text).toContain(mdInline(SODIUM));
+      expect(notice).not.toContain('salt');
+      expect(text).toContain(
+        mdInline('sodium_100g < 0.4, sodium_100g >= 0.07, and sugars_100g <= 8.'),
+      );
+      expect(text).not.toContain('salt');
     });
 
-    it('prints no sodium sentence without a sodium bound', async () => {
+    it('checks a salt bound on salt_100g and names no sodium', async () => {
       mockSearch(EMPTY);
 
       const { structured } = await run({
@@ -6393,7 +7416,7 @@ describe('off_search_products', () => {
       ['fiber', 'fiber_100g', 'fiber_100g <= 400'],
       ['proteins', 'proteins_100g', 'proteins_100g <= 400'],
       ['salt', 'salt_100g', 'salt_100g <= 400'],
-      ['sodium', 'salt_100g', 'salt_100g <= 1000'],
+      ['sodium', 'sodium_100g', 'sodium_100g <= 400'],
     ])(
       'checks a %s bound on the off_compare_products column %s',
       async (nutrient, column, check) => {
@@ -6649,7 +7672,7 @@ describe('off_search_products', () => {
           notice: TAG_ONLY_EMPTY_NOTICE,
         });
         expect(text).toBe(
-          `**No products found** (total: 0)\n\n**Source:** off_api (Open Food Facts)\n\n\n> ${TAG_ONLY_EMPTY_NOTICE}`,
+          `**No products found** (total: 0, page 1, 20 per page, showing 0)\n\n**Source:** off_api (Open Food Facts)\n\n\n> ${TAG_ONLY_EMPTY_NOTICE}`,
         );
       });
 
@@ -8294,6 +9317,32 @@ describe('off_search_products on a local mirror, end to end (#79)', () => {
       expect(text).not.toMatch(/reads? the live database/);
     });
 
+    it('refuses a value asking to leave milk out where the store holds milk products (#126)', async () => {
+      const declared = await call({ allergens_tag: 'milk' });
+      expect(declared.structured).toMatchObject({ total: 2, source: 'off_mirror' });
+
+      for (const allergens_tag of ['-milk', '-en:milk', '–milk', 'en:-milk', '"-milk"']) {
+        for (const extra of [{}, { query: 'jar' }]) {
+          const refused = await refusalOf({ allergens_tag, ...extra });
+          expect(refused.data).toMatchObject({ reason: 'tag_operator' });
+        }
+      }
+      const without = await call({ brands_tag: 'nutella', exclude_allergens: ['milk'] });
+      expect(without.structured).toMatchObject({ total: 10, source: 'off_mirror' });
+      expect(requests).toEqual([]);
+    });
+
+    it('reads a value the store cannot confirm live as one tag, its neighbours as typed (#126)', async () => {
+      await call({ labels_tag: ['en:organic', 'bio, vrac'], categories_tag: 'en:spreads' });
+
+      const url = vi
+        .mocked(global.fetch)
+        .mock.calls.map(([input]) => new URL(String(input)))
+        .find(({ pathname }) => pathname === '/api/v2/search');
+      expect(url?.searchParams.get('labels_tags')).toBe('en:organic,en:bio-vrac');
+      expect(url?.searchParams.get('categories_tags')).toBe('en:spreads');
+    });
+
     it('serves the last page inside the result window and refuses the next on both surfaces, sending nothing upstream', async () => {
       const inside = await call({ brands_tag: 'Nutella', page: 10_000, page_size: 1 });
 
@@ -8347,6 +9396,22 @@ describe('off_search_products on a local mirror, end to end (#79)', () => {
         "The default order follows each record's stored popularity_key",
       );
       expect(requests).toEqual([]);
+    });
+
+    it('sends a search it would serve to the text index once facets is added (#124)', async () => {
+      const search = { brands_tag: 'Nutella', page: 1, page_size: 5 };
+      const without = await call(search);
+      expect(without.structured).toMatchObject({ total: 12, source: 'off_mirror' });
+      expect(requests).toEqual([]);
+
+      const counted = await call({ ...search, facets: ['nova_group'] });
+
+      expect(requests).toEqual(['search.openfoodfacts.org/search']);
+      expect(counted.structured).toMatchObject({ source: 'off_api' });
+      expect(counted.structured).not.toHaveProperty('mirror_as_of');
+      expect(String(counted.structured.text_index_snapshot)).toContain(
+        'This server answers facets only from this index.',
+      );
     });
 
     it.each(['xx:nutella', 'en:nutella'])(
@@ -8799,7 +9864,7 @@ describe('off_search_products on a local mirror, end to end (#79)', () => {
       ]);
     });
 
-    it('sends a text, a nutrient, and an ingredient search exactly the request it always sent, with OFF_MIRROR_PATH unset', async () => {
+    it('sends a text, a nutrient, and an ingredient search to the text index as exactly these requests, with OFF_MIRROR_PATH unset', async () => {
       await serve(undefined);
 
       await call({ query: 'soy sauce' });
@@ -8835,8 +9900,16 @@ describe('off_search_products on a local mirror, end to end (#79)', () => {
           fields: [...FIELDS, 'nutriments'],
           page: 1,
           page_size: 20,
+          sort_by: '-popularity_key',
         },
-        { q: 'ingredients_tags:"en:inulin"', langs, fields: FIELDS, page: 1, page_size: 20 },
+        {
+          q: 'ingredients_tags:"en:inulin"',
+          langs,
+          fields: FIELDS,
+          page: 1,
+          page_size: 20,
+          sort_by: '-popularity_key',
+        },
       ]);
     });
   });
@@ -9209,7 +10282,7 @@ describe('off_search_products on a local mirror, end to end (#79)', () => {
       expect(liveSearches()).toHaveLength(2);
     });
 
-    it('reads a brand that keys to nothing live, as given, with no store error', async () => {
+    it('reads a brand that keys to nothing live, as its exact stored tag, with no store error', async () => {
       const ctx = createMockContext({ errors: tool.errors });
 
       const result = await tool.handler(
@@ -9218,7 +10291,7 @@ describe('off_search_products on a local mirror, end to end (#79)', () => {
       );
 
       expect(result.source).toBe('off_api');
-      expect(liveSearch()).toMatchObject({ brands_tags: '™' });
+      expect(liveSearch()).toMatchObject({ brands_tags: 'xx:™!' });
       expect(
         (ctx.log as MockContextLogger).calls.filter(({ level }) => level === 'warning'),
       ).toEqual([]);

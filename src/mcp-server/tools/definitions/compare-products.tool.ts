@@ -13,21 +13,25 @@ import {
   unreadFieldsNote,
 } from '@/mcp-server/tools/read-source.js';
 import { completenessScore } from '@/mcp-server/tools/record-metadata.js';
+import { UNREAD_MODIFIERS } from '@/services/mirror/record-builder.js';
 import {
   applyAsSoldSelection,
   holdsOnlyPreparedFigures,
+  nutrimentFigure,
 } from '@/services/openfoodfacts/nutrition-sets.js';
 import {
   getOpenFoodFactsService,
   type ProductRead,
   type ReadSource,
   type StoredAsSoldRead,
+  type UnreadFields,
 } from '@/services/openfoodfacts/openfoodfacts-service.js';
 import {
   BARCODE_PATTERN,
   BARCODE_PATTERN_MESSAGE,
   type RawNutriments,
   type RawProduct,
+  stripBarcodeSpacing,
 } from '@/services/openfoodfacts/types.js';
 import { mdInline } from '@/utils/markdown.js';
 
@@ -54,6 +58,19 @@ export function gradeWithPoints(grade: string | undefined, points: number | unde
   const shown = grade === undefined ? 'N/A' : mdInline(grade);
   return points === undefined ? shown : `${shown} (${points})`;
 }
+
+/**
+ * A nutrition figure as the text shows it, its modifier directly before the number. The pair is
+ * escaped as one value, so a `~` never opens a strikethrough nor a `>` a block quote, and `<0.5`
+ * reads as the bound it is.
+ */
+export function figureText(value: number, modifier: string | undefined): string {
+  return modifier === undefined ? String(value) : mdInline(`${modifier}${value}`);
+}
+
+/** What a `modifiers` entry means, and what a missing one does: one wording for both product tools. */
+export const MODIFIERS_MEANING =
+  '"~" means about: entered that way, traces recorded as 0, estimated, or computed from other figures. "<", "≤", ">", and "≥" are bounds from the label, so the figure is the limit and not the amount. A figure with no entry is as entered, and the map is absent when no figure has one, unless mirror_fields_unread names it.';
 
 /**
  * Most distinct barcodes one call fetches. More, up to the input's hard ceiling, are listed in
@@ -105,21 +122,40 @@ const NUTRITION_COLUMNS = [
   },
   { key: 'sugars_100g', raw: 'sugars', header: 'Sugars (g)', measure: 'Total sugars in grams' },
   { key: 'salt_100g', raw: 'salt', header: 'Salt (g)', measure: 'Salt in grams' },
+  {
+    key: 'sodium_100g',
+    raw: 'sodium',
+    header: 'Sodium (g)',
+    measure: 'Sodium in grams',
+    note: 'A separate Open Food Facts figure from salt_100g, shown as stored and never converted from it; the two can disagree.',
+  },
   { key: 'proteins_100g', raw: 'proteins', header: 'Protein (g)', measure: 'Protein in grams' },
   { key: 'fiber_100g', raw: 'fiber', header: 'Fiber (g)', measure: 'Dietary fiber in grams' },
 ] as const;
 
-type NutritionKey = (typeof NUTRITION_COLUMNS)[number]['key'];
+type NutritionColumn = (typeof NUTRITION_COLUMNS)[number];
+type NutritionKey = NutritionColumn['key'];
 
-/** Figures keyed by column. A key is absent when the read carried no number for that column. */
-type NutritionFigures = Partial<Record<NutritionKey, number>>;
+/** A column's nutrient as `modifiers` names it and `off_get_product` spells it: `energy_kcal`. */
+type ModifierKey = NutritionKey extends `${infer Nutrient}_100g` ? Nutrient : never;
+const modifierKey = (key: NutritionKey) => key.slice(0, -'_100g'.length) as ModifierKey;
+
+/**
+ * Figures keyed by column, and the modifiers of those that have one. A key is absent when the read
+ * carried no figure for that column.
+ */
+type NutritionFigures = Partial<Record<NutritionKey, number>> & {
+  modifiers?: Partial<Record<ModifierKey, string>>;
+};
 
 /**
  * Figures as `format()` receives them. Differs from `NutritionFigures` in allowing `undefined`,
  * since `format()` is typed from the output schema and the project runs
  * `exactOptionalPropertyTypes`.
  */
-type RenderedFigures = Partial<Record<NutritionKey, number | undefined>>;
+type RenderedFigures = Partial<Record<NutritionKey, number | undefined>> & {
+  modifiers?: Partial<Record<ModifierKey, string | undefined>> | undefined;
+};
 
 type CompareRow = NutritionFigures & {
   barcode: string;
@@ -139,19 +175,20 @@ type CompareRow = NutritionFigures & {
   mirror_fields_unread?: string;
 };
 
-/** Extract a numeric value from the raw nutriments map. */
-function n(raw: Record<string, number | string | undefined>, key: string): number | undefined {
-  const v = raw[key];
-  return typeof v === 'number' ? v : undefined;
-}
-
-/** Read every column under `suffix`. One raw key per column, so nothing is derived or converted. */
-function readFigures(raw: RawNutriments, suffix: string): NutritionFigures {
+/**
+ * Read every column's per-100 figure of one preparation state, with its modifier. One raw key per
+ * column, so nothing is derived or converted.
+ */
+function readFigures(raw: RawNutriments, state: '' | '_prepared'): NutritionFigures {
   const figures: NutritionFigures = {};
+  const modifiers: Partial<Record<ModifierKey, string>> = {};
   for (const { key, raw: nutrient } of NUTRITION_COLUMNS) {
-    const value = n(raw, `${nutrient}${suffix}`);
-    if (value !== undefined) figures[key] = value;
+    const figure = nutrimentFigure(raw, `${nutrient}${state}`, '_100g');
+    if (!figure) continue;
+    figures[key] = figure.value;
+    if (figure.modifier !== undefined) modifiers[modifierKey(key)] = figure.modifier;
   }
+  if (Object.keys(modifiers).length > 0) figures.modifiers = modifiers;
   return figures;
 }
 
@@ -159,13 +196,30 @@ function readFigures(raw: RawNutriments, suffix: string): NutritionFigures {
  * Output fields for a set of figures, one per column. A factory so each use gets its own schema
  * instances. `Object.fromEntries` widens its keys to `string`, so the cast restores the columns.
  */
-const nutritionFields = (describe: (column: (typeof NUTRITION_COLUMNS)[number]) => string) =>
+const nutritionFields = (describe: (column: NutritionColumn) => string) =>
   Object.fromEntries(
     NUTRITION_COLUMNS.map((column) => [
       column.key,
       z.number().optional().describe(describe(column)),
     ]),
   ) as Record<NutritionKey, z.ZodOptional<z.ZodNumber>>;
+
+/**
+ * The `modifiers` of one set of figures, one key per column, each naming the field it qualifies by
+ * its path on the row. A factory, as `nutritionFields` is.
+ */
+const columnModifiers = (path: '' | 'prepared.', description: string) =>
+  z
+    .object(
+      Object.fromEntries(
+        NUTRITION_COLUMNS.map(({ key }) => [
+          modifierKey(key),
+          z.string().optional().describe(`Qualifies ${path}${key}.`),
+        ]),
+      ) as Record<ModifierKey, z.ZodOptional<z.ZodString>>,
+    )
+    .optional()
+    .describe(description);
 
 /** Whether any column holds a figure. */
 function hasFigure(figures: RenderedFigures): boolean {
@@ -183,7 +237,12 @@ function nutritionTable(
     `| Product | ${headers.join(' | ')} |`,
     `|:--------|${headers.map((header) => `:${'-'.repeat(header.length + 1)}|`).join('')}`,
     ...rows.map(({ label, figures }) => {
-      const cells = NUTRITION_COLUMNS.map(({ key }) => figures[key] ?? 'N/A');
+      const cells = NUTRITION_COLUMNS.map(({ key }) => {
+        const value = figures[key];
+        return value === undefined
+          ? 'N/A'
+          : figureText(value, figures.modifiers?.[modifierKey(key)]);
+      });
       return `| ${label} | ${cells.join(' | ')} |`;
     }),
   ];
@@ -298,7 +357,7 @@ export function storedAsSoldSchema(subject: string) {
           status: z.literal('read').describe('A stored as-sold set was read.'),
         })
         .describe(
-          'The as-sold fields hold one stored set, never merged: the per-100 set (per 100 g, or per 100 ml for liquids) when stored, else a serving of at least 5 g or ml scaled to 100, from the manufacturer, packaging, USDA, or another non-estimate source, in that order. Each nutrient is the entered value, else the computed one; IU and % DV figures are left out.',
+          'The as-sold fields hold one stored set, never merged: the per-100 set (per 100 g, or per 100 ml for liquids) when stored, else a serving of at least 5 g or ml scaled to 100, from the manufacturer, packaging, USDA, or another non-estimate source, in that order. Each nutrient is the entered value, else the computed one, which modifiers marks; IU and % DV figures are left out.',
         ),
       z
         .object({
@@ -334,6 +393,24 @@ export function storedAsSoldSchema(subject: string) {
     .describe(
       `How the follow-up read of ${subject}'s stored as-sold figures went. Present only when its product read returned prepared figures and no as-sold ones, the case that read runs for.`,
     );
+}
+
+/**
+ * The fields a mirror row predates, as its note names them after the row's stored as-sold set was
+ * settled. Every row keeps its stored sets whole, modifiers included, so when one supplied the
+ * as-sold fields their modifiers were read, and only the prepared figures' were not.
+ */
+export function unreadBesideStoredSet(
+  unread: UnreadFields,
+  storedAsSold: StoredAsSold | undefined,
+): UnreadFields {
+  if (storedAsSold?.status !== 'read') return unread;
+  return {
+    ...unread,
+    fields: unread.fields.map((field) =>
+      field === UNREAD_MODIFIERS ? `${field} for the prepared figures` : field,
+    ),
+  };
 }
 
 /**
@@ -451,15 +528,20 @@ function buildCompareRow(
   if (completeness !== undefined) row.completeness = completeness;
 
   if (raw.nutriments) {
-    Object.assign(row, readFigures(raw.nutriments, '_100g'));
-    const prepared = readFigures(raw.nutriments, '_prepared_100g');
+    Object.assign(row, readFigures(raw.nutriments, ''));
+    const prepared = readFigures(raw.nutriments, '_prepared');
     if (Object.keys(prepared).length > 0) row.prepared = prepared;
   }
   if (storedAsSold) row.stored_as_sold = storedAsSold;
   row.source = from.source;
   if (from.source === 'off_mirror') {
     row.mirror_as_of = from.mirrorAsOf;
-    if (from.unread) row.mirror_fields_unread = unreadFieldsNote(from.unread, from.mirrorAsOf);
+    if (from.unread) {
+      row.mirror_fields_unread = unreadFieldsNote(
+        unreadBesideStoredSet(from.unread, storedAsSold),
+        from.mirrorAsOf,
+      );
+    }
   }
 
   return row;
@@ -468,7 +550,7 @@ function buildCompareRow(
 export const offCompareProductsTool = tool('off_compare_products', {
   title: 'Compare Food Products Side-by-Side',
   description:
-    'Side-by-side nutrition and scoring comparison for 2–10 products by barcode; two identical barcodes yield one row, and barcodes past the 10th distinct one are listed in unprocessed rather than fetched. Returns energy (kcal), fat, saturated fat, carbohydrates, total carbohydrates including fiber, sugars, salt, protein, and fiber per 100 g, or per 100 ml for liquids, plus Nutri-Score and Green-Score with the points behind each grade, and NOVA group. Open Food Facts returns one preparation state per read, so prepared-product figures arrive in a prepared object on the row and never fill an as-sold field; a row whose read returned only prepared figures gets one more read, of the as-sold set its record stores, reported in stored_as_sold. Missing nutrition stays absent, never imputed. A batch is not all-or-nothing: resolved barcodes are returned even when others fail, confirmed-missing ones are listed in not_found, and failed fetches in failed. Scores carry regional formula caveats; Nutri-Score points break a grade tie only between products of one kind. Data under ODbL 1.0 — cite Open Food Facts in downstream use.',
+    'Side-by-side nutrition and scoring comparison for 2–10 products by barcode; two identical barcodes yield one row, and barcodes past the 10th distinct one are listed in unprocessed rather than fetched. Returns energy (kcal), fat, saturated fat, carbohydrates, total carbohydrates including fiber, sugars, salt, sodium, protein, and fiber per 100 g, or per 100 ml for liquids, plus Nutri-Score and Green-Score with the points behind each grade, and NOVA group. Open Food Facts returns one preparation state per read, so prepared-product figures arrive in a prepared object on the row and never fill an as-sold field; a row whose read returned only prepared figures gets one more read, of the as-sold set its record stores, reported in stored_as_sold. Missing nutrition stays absent, never imputed. A batch is not all-or-nothing: resolved barcodes are returned even when others fail, confirmed-missing ones are listed in not_found, and failed fetches in failed. Scores carry regional formula caveats; Nutri-Score points break a grade tie only between products of one kind. Data under ODbL 1.0 — cite Open Food Facts in downstream use.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
   input: z.object({
@@ -476,6 +558,7 @@ export const offCompareProductsTool = tool('off_compare_products', {
       .array(
         z
           .string()
+          .overwrite(stripBarcodeSpacing)
           .regex(BARCODE_PATTERN, BARCODE_PATTERN_MESSAGE)
           .describe('Product barcode, digits only: 4–40 digits after any leading zeros.'),
       )
@@ -491,7 +574,11 @@ export const offCompareProductsTool = tool('off_compare_products', {
       .array(
         z
           .object({
-            barcode: z.string().describe('Barcode, echoed exactly as provided in input.'),
+            barcode: z
+              .string()
+              .describe(
+                'Input barcode, echoed as its digits with any spaces and invisible characters removed.',
+              ),
             product_name: z
               .string()
               .optional()
@@ -519,8 +606,18 @@ export const offCompareProductsTool = tool('off_compare_products', {
             ...nutritionFields((column) =>
               'note' in column ? `${column.measure}. ${column.note}` : `${column.measure}.`,
             ),
+            modifiers: columnModifiers(
+              '',
+              `The modifier Open Food Facts stores with each as-sold figure of this row that has one, keyed by field name without _100g (sugars, energy_kcal). ${MODIFIERS_MEANING}`,
+            ),
             prepared: z
-              .object(nutritionFields(({ measure }) => `${measure}.`))
+              .object({
+                ...nutritionFields(({ measure }) => `${measure}.`),
+                modifiers: columnModifiers(
+                  'prepared.',
+                  "The same for these prepared figures, keyed and read as the row's own modifiers.",
+                ),
+              })
               .optional()
               .describe(
                 "Prepared-product figures per 100 g, or per 100 ml for liquids, on the as-sold columns, read from Open Food Facts' *_prepared_100g keys and never derived or substituted for an as-sold figure; a field is absent when this read returned no such figure. Open Food Facts returns one preparation state per read, so a row holding only prepared figures has its as-sold fields read from the stored set (stored_as_sold). Absent when the read carried none of these figures.",
@@ -560,7 +657,7 @@ export const offCompareProductsTool = tool('off_compare_products', {
       ),
     succeeded: z.number().describe('Number of barcodes that resolved to a found product.'),
     not_found: z
-      .array(z.string().describe('Barcode with no contributor record, as provided in input.'))
+      .array(z.string().describe('Barcode with no contributor record, digits only.'))
       .describe(
         'Barcodes Open Food Facts answered for with no contributor record — the product may exist unentered. Never a failed fetch.',
       ),
@@ -568,7 +665,7 @@ export const offCompareProductsTool = tool('off_compare_products', {
       .array(
         z
           .object({
-            barcode: z.string().describe('Barcode whose fetch failed, as provided in input.'),
+            barcode: z.string().describe('Barcode whose fetch failed, digits only.'),
             reason: z
               .string()
               .describe(
@@ -590,7 +687,7 @@ export const offCompareProductsTool = tool('off_compare_products', {
         'Fetches that failed, each with its reason; absent when every fetch completed. A barcode here is unknown, not absent from Open Food Facts — retry it with off_get_product before concluding anything. An unread stored as-sold set is not listed here; it stays on its row as stored_as_sold.',
       ),
     unprocessed: z
-      .array(z.string().describe('Barcode left unprocessed, as provided in input.'))
+      .array(z.string().describe('Barcode left unprocessed, digits only.'))
       .optional()
       .describe(
         `Distinct barcodes past the ${COMPARE_BARCODE_CAP}th, in input order, never fetched; absent at ${COMPARE_BARCODE_CAP} or fewer. Compare them in another call, or look one up with off_get_product.`,

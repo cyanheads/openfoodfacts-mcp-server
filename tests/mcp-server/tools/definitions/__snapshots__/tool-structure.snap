@@ -358,6 +358,15 @@
                     "additionalProperties": false
                   }
                 },
+                "modifiers": {
+                  "type": "object",
+                  "propertyNames": {
+                    "type": "string"
+                  },
+                  "additionalProperties": {
+                    "type": "string"
+                  }
+                },
                 "stored_as_sold": {
                   "oneOf": [
                     {
@@ -765,6 +774,18 @@
             ]
           }
         },
+        "facets": {
+          "maxItems": 3,
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "nova_group",
+              "nutrition_grade",
+              "ecoscore_grade"
+            ]
+          }
+        },
         "sort_by": {
           "type": "string",
           "enum": [
@@ -826,6 +847,105 @@
         },
         "text_index_as_of": {
           "type": "string"
+        },
+        "facets": {
+          "type": "object",
+          "properties": {
+            "nova_group": {
+              "type": "object",
+              "properties": {
+                "counts": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "value": {
+                        "type": "string"
+                      },
+                      "count": {
+                        "type": "number"
+                      }
+                    },
+                    "required": [
+                      "value",
+                      "count"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "without_value": {
+                  "type": "number"
+                }
+              },
+              "required": [
+                "counts"
+              ],
+              "additionalProperties": false
+            },
+            "nutrition_grade": {
+              "type": "object",
+              "properties": {
+                "counts": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "value": {
+                        "type": "string"
+                      },
+                      "count": {
+                        "type": "number"
+                      }
+                    },
+                    "required": [
+                      "value",
+                      "count"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "without_value": {
+                  "type": "number"
+                }
+              },
+              "required": [
+                "counts"
+              ],
+              "additionalProperties": false
+            },
+            "ecoscore_grade": {
+              "type": "object",
+              "properties": {
+                "counts": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "value": {
+                        "type": "string"
+                      },
+                      "count": {
+                        "type": "number"
+                      }
+                    },
+                    "required": [
+                      "value",
+                      "count"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "without_value": {
+                  "type": "number"
+                }
+              },
+              "required": [
+                "counts"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "additionalProperties": false
         },
         "products": {
           "type": "array",
@@ -954,6 +1074,14 @@
         "code": -32007
       },
       {
+        "reason": "no_searchable_term",
+        "code": -32007
+      },
+      {
+        "reason": "tag_operator",
+        "code": -32007
+      },
+      {
         "reason": "query_too_long",
         "code": -32007
       },
@@ -1056,11 +1184,50 @@
               "salt_100g": {
                 "type": "number"
               },
+              "sodium_100g": {
+                "type": "number"
+              },
               "proteins_100g": {
                 "type": "number"
               },
               "fiber_100g": {
                 "type": "number"
+              },
+              "modifiers": {
+                "type": "object",
+                "properties": {
+                  "energy_kcal": {
+                    "type": "string"
+                  },
+                  "fat": {
+                    "type": "string"
+                  },
+                  "saturated_fat": {
+                    "type": "string"
+                  },
+                  "carbohydrates": {
+                    "type": "string"
+                  },
+                  "carbohydrates_total": {
+                    "type": "string"
+                  },
+                  "sugars": {
+                    "type": "string"
+                  },
+                  "salt": {
+                    "type": "string"
+                  },
+                  "sodium": {
+                    "type": "string"
+                  },
+                  "proteins": {
+                    "type": "string"
+                  },
+                  "fiber": {
+                    "type": "string"
+                  }
+                },
+                "additionalProperties": false
               },
               "prepared": {
                 "type": "object",
@@ -1086,11 +1253,50 @@
                   "salt_100g": {
                     "type": "number"
                   },
+                  "sodium_100g": {
+                    "type": "number"
+                  },
                   "proteins_100g": {
                     "type": "number"
                   },
                   "fiber_100g": {
                     "type": "number"
+                  },
+                  "modifiers": {
+                    "type": "object",
+                    "properties": {
+                      "energy_kcal": {
+                        "type": "string"
+                      },
+                      "fat": {
+                        "type": "string"
+                      },
+                      "saturated_fat": {
+                        "type": "string"
+                      },
+                      "carbohydrates": {
+                        "type": "string"
+                      },
+                      "carbohydrates_total": {
+                        "type": "string"
+                      },
+                      "sugars": {
+                        "type": "string"
+                      },
+                      "salt": {
+                        "type": "string"
+                      },
+                      "sodium": {
+                        "type": "string"
+                      },
+                      "proteins": {
+                        "type": "string"
+                      },
+                      "fiber": {
+                        "type": "string"
+                      }
+                    },
+                    "additionalProperties": false
                   }
                 },
                 "additionalProperties": false
@@ -1275,6 +1481,12 @@
           "type": "number",
           "minimum": 1,
           "multipleOf": 1
+        },
+        "offset": {
+          "default": 0,
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
         }
       },
       "required": [
@@ -1309,6 +1521,12 @@
           }
         },
         "total_in_facet": {
+          "type": "number"
+        },
+        "matched": {
+          "type": "number"
+        },
+        "next_offset": {
           "type": "number"
         },
         "notice": {

@@ -3,6 +3,7 @@
  * @module tests/mcp-server/tools/definitions/compare-products.tool.test
  */
 
+import { z } from '@cyanheads/mcp-ts-core';
 import {
   internalError,
   JsonRpcErrorCode,
@@ -26,7 +27,11 @@ import {
   getOpenFoodFactsService,
   type ProductRead,
 } from '@/services/openfoodfacts/openfoodfacts-service.js';
-import { PRODUCT_FIELD_NAMES, type RawProduct } from '@/services/openfoodfacts/types.js';
+import {
+  PRODUCT_FIELD_NAMES,
+  type RawNutriments,
+  type RawProduct,
+} from '@/services/openfoodfacts/types.js';
 import { v2Capture, v35Capture } from '../../../fixtures/as-sold-captures.js';
 import { ACCEPTED_BARCODES, REJECTED_BARCODES } from '../../../fixtures/barcode-cases.js';
 import { PRODUCT_FOUND, PRODUCT_NOT_FOUND_404 } from '../../../fixtures/upstream-envelopes.js';
@@ -265,6 +270,7 @@ async function useRealService(rateLimitProduct = 100): Promise<void> {
       rateLimitSearch: 100,
       rateLimitTextSearch: 100,
       rateLimitTaxonomy: 100,
+      clampLimits: true,
     }),
   );
 }
@@ -1234,11 +1240,75 @@ describe('off_compare_products', () => {
         output.products.element.shape.barcode.description,
         output.not_found.element.description,
         output.failed.unwrap().element.shape.barcode.description,
+        output.unprocessed.unwrap().element.description,
       ];
       expect(barcodes.element.description).toContain('4–40 digits');
       for (const description of descriptions) {
         expect(description).not.toMatch(/EAN-13 or UPC|8–14/);
+        // Each barcode returned is the digits compared, which a spaced input is not (#127).
+        expect(description).toMatch(/digits/);
+        expect(description).not.toMatch(/as provided/);
       }
+    });
+
+    // ── #127: a barcode typed as printed, or pasted with invisible characters ──
+
+    it('compares two spellings of one barcode as one row from one read (#127)', async () => {
+      mockGetProductFields.mockResolvedValue(liveRead({ product_name: 'Found', nutriments: {} }));
+
+      const result = await runToolContract(offCompareProductsTool, {
+        barcodes: ['3 017620 422003', '3017620422003', '\u200e7622210449283\n', '0 30000 01040 2'],
+      });
+
+      expect(result.isError).toBeFalsy();
+      const digits = ['3017620422003', '7622210449283', '030000010402'];
+      expect(mockGetProductFields.mock.calls.map(([barcode]) => barcode)).toEqual(digits);
+      const { products } = result.structuredContent as { products: { barcode: string }[] };
+      expect(products.map((row) => row.barcode)).toEqual(digits);
+      expect(tableUnder(contractText(result), '### Scores')?.map((row) => row.Barcode)).toEqual(
+        digits,
+      );
+    });
+
+    it('names the digits of spaced barcodes in not_found, failed, and unprocessed (#127)', async () => {
+      // 11 distinct EAN-13s, each with the spacing printed under its bars.
+      const digits = Array.from({ length: 11 }, (_, i) => String(3_000_000_000_001 + i));
+      const printed = digits.map((d) => `${d[0]} ${d.slice(1, 7)} ${d.slice(7)}`);
+      mockGetProductFields
+        .mockRejectedValueOnce(serviceUnavailable('Open Food Facts is unavailable.'))
+        .mockResolvedValueOnce(null)
+        .mockResolvedValue(liveRead({ product_name: 'Found', nutriments: {} }));
+
+      const result = await runToolContract(offCompareProductsTool, { barcodes: printed });
+
+      expect(result.structuredContent).toMatchObject({
+        failed: [{ barcode: digits[0] }],
+        not_found: [digits[1]],
+        unprocessed: [digits[10]],
+      });
+      const text = contractText(result);
+      expect(text).toContain(`- ${digits[0]} (upstream_error): `);
+      expect(text).toContain(`**Not found:** ${digits[1]} (`);
+      expect(text).toContain(`**Not compared (over the 10-barcode cap):** ${digits[10]} — `);
+    });
+
+    it('refuses a batch whose one string holds two barcodes, fetching none of it (#127)', async () => {
+      const result = await runToolContract(offCompareProductsTool, {
+        barcodes: ['3017620422003', '7622210449283 5449000000996'],
+      });
+
+      expect(result.isError).toBe(true);
+      expect(contractText(result)).toContain(
+        'Barcode must be digits only, 4–40 digits long after any leading zeros.',
+      );
+      expect(mockGetProductFields).not.toHaveBeenCalled();
+    });
+
+    it('advertises each barcode as a digits-only string with its pattern, byte for byte (#127)', () => {
+      const { properties } = z.toJSONSchema(offCompareProductsTool.input, { io: 'input' });
+      expect(JSON.stringify(properties)).toBe(
+        String.raw`{"barcodes":{"minItems":2,"maxItems":100,"type":"array","items":{"type":"string","pattern":"^0*[1-9]\\d{3,39}$","description":"Product barcode, digits only: 4–40 digits after any leading zeros."},"description":"Barcodes to compare, one row each in input order; a repeated barcode is compared once, so two identical barcodes yield one row. One call fetches at most 10 distinct barcodes: up to 100 are accepted, and those past the 10th distinct one are returned in unprocessed. Example: [\"3017620422003\", \"7622210449283\"]."}}`,
+      );
     });
   });
 
@@ -1418,6 +1488,7 @@ describe('off_compare_products', () => {
         'carbohydrates_100g',
         'sugars_100g',
         'salt_100g',
+        'sodium_100g',
         'proteins_100g',
         'fiber_100g',
       ] as const) {
@@ -1600,6 +1671,7 @@ describe('off_compare_products', () => {
               saturated_fat_100g: 3,
               sugars_100g: 4,
               salt_100g: 5,
+              sodium_100g: 8,
               proteins_100g: 6,
               fiber_100g: 7,
             },
@@ -1618,6 +1690,7 @@ describe('off_compare_products', () => {
           'Sat. Fat (g)': '3',
           'Sugars (g)': '4',
           'Salt (g)': '5',
+          'Sodium (g)': '8',
           'Protein (g)': '6',
           'Fiber (g)': '7',
         },
@@ -1628,6 +1701,7 @@ describe('off_compare_products', () => {
           'Sat. Fat (g)': 'N/A',
           'Sugars (g)': '0',
           'Salt (g)': 'N/A',
+          'Sodium (g)': 'N/A',
           'Protein (g)': 'N/A',
           'Fiber (g)': 'N/A',
         },
@@ -1707,6 +1781,7 @@ describe('off_compare_products', () => {
         'Total Carbs incl. Fiber (g)',
         'Sugars (g)',
         'Salt (g)',
+        'Sodium (g)',
         'Protein (g)',
         'Fiber (g)',
       ]);
@@ -1767,9 +1842,9 @@ describe('off_compare_products', () => {
       expect(rows[1]?.carbohydrates_100g).toBe(79);
     });
 
-    it('names both carbohydrates in the tool description (#71, #90)', () => {
+    it('names every compared nutrient in the tool description (#71, #90, #117)', () => {
       expect(offCompareProductsTool.description).toContain(
-        'saturated fat, carbohydrates, total carbohydrates including fiber, sugars, salt, protein, and fiber',
+        'energy (kcal), fat, saturated fat, carbohydrates, total carbohydrates including fiber, sugars, salt, sodium, protein, and fiber',
       );
     });
 
@@ -1852,6 +1927,108 @@ describe('off_compare_products', () => {
       // The note is stated once, on the as-sold column the prepared object shares (#108).
       expect(row.carbohydrates_100g.description).toContain('carbohydrates_total_100g');
     });
+
+    // ── #117: sodium is its own column, never converted to or from salt ─────
+
+    it('carries a sodium figure its salt disagrees with, under its own field and column (#117)', async () => {
+      // 0009800800049 live: 0.25 g sodium beside 1.127 g salt, which converts to 0.451 g sodium.
+      mockGetProductFields
+        .mockResolvedValueOnce(
+          liveRead({
+            product_name: 'Hazelnut Spread + Breadsticks',
+            nutriments: {
+              'energy-kcal_100g': 500,
+              salt_100g: 1.12730769230769,
+              sodium_100g: 0.25,
+              sodium_serving: 0.13,
+              sodium_unit: 'g',
+              sodium_value: 0.25,
+            },
+          }),
+        )
+        .mockResolvedValueOnce(
+          liveRead({
+            product_name: 'Nutella',
+            nutriments: { salt_100g: 0.107, sodium_100g: 0.0428, sodium_modifier: '~' },
+          }),
+        );
+
+      const result = await runToolContract(offCompareProductsTool, {
+        barcodes: ['0009800800049', '3017620422003'],
+      });
+
+      expect(result.isError).toBeFalsy();
+      const rows = (result.structuredContent as { products: Record<string, unknown>[] }).products;
+      expect(rows).toMatchObject([
+        { salt_100g: 1.12730769230769, sodium_100g: 0.25 },
+        { salt_100g: 0.107, sodium_100g: 0.0428, modifiers: { sodium: '~' } },
+      ]);
+      expect(rows[0]).not.toHaveProperty('modifiers');
+      const table = tableUnder(contractText(result), TABLE);
+      expect(table?.map((row) => [row['Salt (g)'], row['Sodium (g)']])).toEqual([
+        ['1.12730769230769', '0.25'],
+        ['0.107', '\\~0.0428'],
+      ]);
+      expect(mockGetProductFields).toHaveBeenCalledTimes(2);
+    });
+
+    it.each<[string, RawNutriments, number | undefined, number | undefined]>([
+      ['salt alone', { salt_100g: 1 }, 1, undefined],
+      ['sodium alone', { sodium_100g: 0.4 }, undefined, 0.4],
+      // A legacy record: the entered value and unit sit beside the per-100 figure, always in grams.
+      [
+        'sodium entered as 164 mg',
+        { sodium: 0.164, sodium_100g: 0.164, sodium_unit: 'mg', sodium_value: 164 },
+        undefined,
+        0.164,
+      ],
+      ['a reported zero', { salt_100g: 0, sodium_100g: 0 }, 0, 0],
+      [
+        'sodium under no per-100 key',
+        { salt_100g: 1, sodium: 0.4, sodium_serving: 0.4, sodium_unit: 'mg', sodium_value: 400 },
+        1,
+        undefined,
+      ],
+      ['sodium as a string', { salt_100g: 1, sodium_100g: '0.4' }, 1, undefined],
+      [
+        'sodium marked "-", v2’s 0 for a missing value',
+        { salt_100g: 1, sodium_100g: 0, sodium_modifier: '-' },
+        1,
+        undefined,
+      ],
+    ])(
+      'reads %s as recorded, deriving neither from the other (#117)',
+      async (_label, nutriments, salt, sodium) => {
+        mockGetProductFields
+          .mockResolvedValueOnce(liveRead({ product_name: 'Broth', nutriments }))
+          .mockResolvedValueOnce(liveRead(SPAGHETTI));
+
+        const result = await runToolContract(offCompareProductsTool, {
+          barcodes: ['12345678', '8076809545440'],
+        });
+
+        const [row = {}] = (result.structuredContent as { products: Record<string, unknown>[] })
+          .products;
+        expect([row.salt_100g, row.sodium_100g]).toEqual([salt, sodium]);
+        expect('sodium_100g' in row).toBe(sodium !== undefined);
+        const text = contractText(result);
+        const cells = tableUnder(text, TABLE)?.[0];
+        expect([cells?.['Salt (g)'], cells?.['Sodium (g)']]).toEqual([
+          String(salt ?? 'N/A'),
+          String(sodium ?? 'N/A'),
+        ]);
+        // Absent is unknown, as the footer reads every N/A, never a zero.
+        expect(text.split('\n').at(-1)).toContain('"N/A" = not yet entered');
+      },
+    );
+
+    it('says on the as-sold field that sodium is not converted from salt (#117)', () => {
+      const row = offCompareProductsTool.output.shape.products.element.shape;
+      expect(row.sodium_100g.description).toMatch(
+        /^Sodium in grams\. .*salt_100g.*never converted/,
+      );
+      expect(row.prepared.unwrap().shape.sodium_100g.description).toBe('Sodium in grams.');
+    });
   });
 
   // ── #59: prepared figures keep to their own object and table ──────────────
@@ -1912,6 +2089,7 @@ describe('off_compare_products', () => {
           carbohydrates_100g: 7.6,
           sugars_100g: 6.3,
           salt_100g: 0.12,
+          sodium_100g: 0.048,
           proteins_100g: 3.8,
           fiber_100g: 1.9,
         },
@@ -1936,6 +2114,7 @@ describe('off_compare_products', () => {
           'Total Carbs incl. Fiber (g)': 'N/A',
           'Sugars (g)': '6.3',
           'Salt (g)': '0.12',
+          'Sodium (g)': '0.048',
           'Protein (g)': '3.8',
           'Fiber (g)': '1.9',
         },
@@ -2067,6 +2246,7 @@ describe('off_compare_products', () => {
           'Total Carbs incl. Fiber (g)': 'N/A',
           'Sugars (g)': 'N/A',
           'Salt (g)': 'N/A',
+          'Sodium (g)': 'N/A',
           'Protein (g)': 'N/A',
           'Fiber (g)': 'N/A',
         },
@@ -2260,12 +2440,14 @@ describe('off_compare_products', () => {
         'carbohydrates_total_100g',
         'sugars_100g',
         'salt_100g',
+        'sodium_100g',
         'proteins_100g',
         'fiber_100g',
       ] as const;
 
       expect(Object.keys(ROW).filter((key) => key.endsWith('_100g'))).toEqual(columns);
-      expect(Object.keys(prepared)).toEqual(columns);
+      // Beside the columns, the prepared object carries their modifiers (#120).
+      expect(Object.keys(prepared)).toEqual([...columns, 'modifiers']);
       // The basis and the preparation state are stated once, on the prepared object (#108).
       expect(ROW.prepared.description).toContain(
         'Prepared-product figures per 100 g, or per 100 ml for liquids, on the as-sold columns',
@@ -2284,6 +2466,169 @@ describe('off_compare_products', () => {
       expect(ROW.prepared.description).toContain('*_prepared_100g');
       expect(ROW.prepared.description).toContain('one preparation state per read');
       expect(offCompareProductsTool.description).toContain('prepared object');
+    });
+  });
+
+  // ── #120: the modifier Open Food Facts stores with a figure ──
+
+  describe('nutrient modifiers (#120)', () => {
+    const AS_SOLD = '### Nutrition per 100 g / 100 ml';
+    const AS_PREPARED = '### Nutrition per 100 g / 100 ml, as prepared';
+
+    /** Compare `first` with a plain product and return both surfaces of the first row. */
+    async function compareWithPlain(first: RawProduct) {
+      mockGetProductFields
+        .mockResolvedValueOnce(liveRead(first))
+        .mockResolvedValueOnce(liveRead(SPAGHETTI));
+      const result = await runToolContract(offCompareProductsTool, {
+        barcodes: ['01723380', '8076809545440'],
+      });
+      expect(result.isError).toBeFalsy();
+      const { products } = result.structuredContent as { products: Record<string, unknown>[] };
+      expect(products[1]).not.toHaveProperty('modifiers');
+      const text = contractText(result);
+      return { row: products[0] ?? {}, text };
+    }
+
+    it('keys a prepared bound by plain name inside prepared, and shows it in its cell (01723380)', async () => {
+      mockReadStoredAsSold.mockResolvedValue({ status: 'none' });
+
+      const { row, text } = await compareWithPlain({
+        product_name: 'Cup soup',
+        nutriments: {
+          fat_prepared_100g: 1.1,
+          sugars_prepared_100g: 0.5,
+          sugars_prepared_modifier: '<',
+        },
+      });
+
+      expect(row.prepared).toEqual({
+        fat_100g: 1.1,
+        sugars_100g: 0.5,
+        modifiers: { sugars: '<' },
+      });
+      expect(row).not.toHaveProperty('modifiers');
+      expect(tableUnder(text, AS_PREPARED)?.[0]).toMatchObject({
+        'Fat (g)': '1.1',
+        'Sugars (g)': '<0.5',
+      });
+    });
+
+    it('shows every modifier in its cell, escaped, and names each once on the row', async () => {
+      const { row, text } = await compareWithPlain({
+        product_name: 'Bar',
+        nutriments: {
+          'energy-kcal_100g': 362.9,
+          'energy-kcal_modifier': '~',
+          fat_100g: 0.5,
+          fat_modifier: '<',
+          'saturated-fat_100g': 0.1,
+          'saturated-fat_modifier': '≤',
+          proteins_100g: 20,
+          proteins_modifier: '>',
+          fiber_100g: 3,
+          fiber_modifier: '≥',
+          salt_100g: 1,
+        },
+      });
+
+      expect(row).toMatchObject({ energy_kcal_100g: 362.9, fat_100g: 0.5, salt_100g: 1 });
+      expect(row.modifiers).toEqual({
+        energy_kcal: '~',
+        fat: '<',
+        saturated_fat: '≤',
+        proteins: '>',
+        fiber: '≥',
+      });
+      expect(tableUnder(text, AS_SOLD)?.[0]).toEqual({
+        Product: 'Bar',
+        'Energy (kcal)': '\\~362.9',
+        'Fat (g)': '<0.5',
+        'Sat. Fat (g)': '≤0.1',
+        'Carbohydrates (g)': 'N/A',
+        'Total Carbs incl. Fiber (g)': 'N/A',
+        'Sugars (g)': 'N/A',
+        'Salt (g)': '1',
+        'Sodium (g)': 'N/A',
+        'Protein (g)': '\\>20',
+        'Fiber (g)': '≥3',
+      });
+    });
+
+    it('names no modifier of a nutrient the comparison leaves out (00533522)', async () => {
+      const { row, text } = await compareWithPlain({
+        product_name: 'Juice',
+        nutriments: {
+          'added-sugars_100g': 0,
+          'added-sugars_modifier': '~',
+          'energy-kcal_100g': 32,
+          'energy-kj_100g': 137.1,
+          'energy-kj_modifier': '~',
+          energy_100g: 137.1,
+          energy_modifier: '~',
+        },
+      });
+
+      expect(row.energy_kcal_100g).toBe(32);
+      expect(row).not.toHaveProperty('modifiers');
+      expect(text).not.toContain('~');
+    });
+
+    it('carries the modifiers of a stored as-sold set on the row, apart from the prepared ones', async () => {
+      mockReadStoredAsSold.mockResolvedValue({
+        status: 'read',
+        nutriments: { salt_100g: 0.2, salt_modifier: '~', sugars_100g: 17 },
+      });
+
+      const { row, text } = await compareWithPlain({
+        product_name: 'Cocoa',
+        nutriments: { salt_prepared_100g: 0.1, sugars_prepared_100g: 9 },
+      });
+
+      expect(row).toMatchObject({ salt_100g: 0.2, sugars_100g: 17, modifiers: { salt: '~' } });
+      expect(row.prepared).toEqual({ salt_100g: 0.1, sugars_100g: 9 });
+      expect(tableUnder(text, AS_SOLD)?.[0]).toMatchObject({
+        'Salt (g)': '\\~0.2',
+        'Sugars (g)': '17',
+      });
+      expect(tableUnder(text, AS_PREPARED)?.[0]?.['Salt (g)']).toBe('0.1');
+    });
+
+    it('shows N/A for a nutrient marked "-", whose figure is v2’s 0 for a missing value', async () => {
+      const { row, text } = await compareWithPlain({
+        product_name: 'Bar',
+        nutriments: { fat_100g: 0, fat_modifier: '-', salt_100g: 0 },
+      });
+
+      expect(row).not.toHaveProperty('fat_100g');
+      expect(row).not.toHaveProperty('modifiers');
+      expect(tableUnder(text, AS_SOLD)?.[0]).toMatchObject({ 'Fat (g)': 'N/A', 'Salt (g)': '0' });
+    });
+
+    it('says what each modifier means once, on the row, and keys both maps by the compared nutrients', () => {
+      const row = offCompareProductsTool.output.shape.products.element.shape;
+      const prepared = row.prepared.unwrap().shape;
+
+      for (const modifier of ['"~"', '"<"', '"≤"', '">"', '"≥"']) {
+        expect(row.modifiers.description).toContain(modifier);
+      }
+      expect(row.modifiers.description).toContain('mirror_fields_unread');
+      expect(prepared.modifiers.description).toContain("the row's own modifiers");
+      // Spelled as off_get_product spells a nutrient, never as the figure's own field.
+      for (const modifiers of [row.modifiers, prepared.modifiers]) {
+        expect(Object.keys(modifiers.unwrap().shape)).toEqual([
+          'energy_kcal',
+          'fat',
+          'saturated_fat',
+          'carbohydrates',
+          'carbohydrates_total',
+          'sugars',
+          'salt',
+          'sodium',
+          'proteins',
+          'fiber',
+        ]);
+      }
     });
   });
 
@@ -2623,6 +2968,68 @@ describe('off_compare_products', () => {
           `*As-sold figures for ${NESQUIK_LABEL}, ${POULAIN_LABEL} come from the as-sold set each record stores (stored set: read), since the product read returned only prepared figures.*`,
         );
       });
+
+      it('fills sodium from the prepared figures and the stored as-sold set, modifiers included (#117)', async () => {
+        const sent = routeFetch(captures());
+
+        const result = await runToolContract(offCompareProductsTool, {
+          barcodes: [NESQUIK_CODE, POULAIN, NUTELLA],
+        });
+
+        // The column costs no request: the same 5 the other columns need.
+        expect(sent).toHaveLength(5);
+        const { products } = result.structuredContent as { products: Record<string, unknown>[] };
+        expect(products).toMatchObject([
+          { prepared: { sodium_100g: 0.048 }, stored_as_sold: { status: 'read' } },
+          { sodium_100g: 0.088, modifiers: { sodium: '~' }, prepared: { sodium_100g: 0.012 } },
+          { sodium_100g: 0.0428, modifiers: { sodium: '~' } },
+        ]);
+        // The stored as-sold set of 7613035530799 holds neither salt nor sodium.
+        expect(products[0]).not.toHaveProperty('sodium_100g');
+        const text = contractText(result);
+        const sodiumCells = (heading: string) =>
+          tableUnder(text, heading)?.map((row) => [row.Product, row['Sodium (g)']]);
+        expect(sodiumCells(AS_SOLD)).toEqual([
+          [NESQUIK_LABEL, 'N/A'],
+          [POULAIN_LABEL, '\\~0.088'],
+          ['Nutella (Nutella, Ferrero)', '\\~0.0428'],
+        ]);
+        expect(sodiumCells(AS_PREPARED)).toEqual([
+          [NESQUIK_LABEL, '0.048'],
+          [POULAIN_LABEL, '0.012'],
+        ]);
+      });
+
+      it.each([
+        ['88 mg', { value: 88, unit: 'mg' }, 0.088],
+        ['88000 µg', { value: 88_000, unit: 'µg' }, 0.088],
+        ['4 % DV, which has no gram value', { value: 4, unit: '% DV' }, undefined],
+      ])(
+        'serves a stored sodium entered as %s in grams or not at all (#117)',
+        async (_label, sodium, grams) => {
+          const answers = captures();
+          const body = v35Capture(POULAIN);
+          for (const set of body.product.nutrition.input_sets) {
+            if (set.preparation === 'as_sold' && set.source === 'packaging') {
+              set.nutrients = { ...(set.nutrients as object), sodium };
+            }
+          }
+          answers['v3.5'][POULAIN] = [{ status: 200, body }];
+          routeFetch(answers);
+
+          const result = await runToolContract(offCompareProductsTool, {
+            barcodes: [POULAIN, NUTELLA],
+          });
+
+          const [row] = (result.structuredContent as { products: Record<string, unknown>[] })
+            .products;
+          // Its salt, 0.22 g, stays as entered and fills nothing.
+          expect([row?.salt_100g, row?.sodium_100g]).toEqual([0.22, grams]);
+          expect(tableUnder(contractText(result), AS_SOLD)?.[0]?.['Sodium (g)']).toBe(
+            String(grams ?? 'N/A'),
+          );
+        },
+      );
 
       /**
        * The as-sold record's v2 read answers at 34.999 s: 15 s stall, 0.5 s backoff, 15 s stall,

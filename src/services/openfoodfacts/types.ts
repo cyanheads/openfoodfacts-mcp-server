@@ -216,6 +216,24 @@ export type RawTextSearchResponse = {
   /** Total number of pages (not products on this page — differs from /api/v2/search). */
   page_count?: number;
   hits?: RawTextSearchHit[];
+  /** One entry per facet the request named, keyed by the index's field name; `{}` when it named none. */
+  facets?: Record<string, RawTextSearchFacet> | null;
+};
+
+/**
+ * One facet of a text search: how many matches hold each value of a field, over every match rather
+ * than this page or the ceiling `count` stops at.
+ */
+export type RawTextSearchFacet = {
+  name?: string;
+  /**
+   * The 10 values most matches hold, selected ones first. `selected` marks a value the request
+   * filters this field by, and `count` is null on one no listed match holds. A last entry keyed
+   * `--other--` sums the values past the 10.
+   */
+  items?: { key?: string; name?: string; count?: number | null; selected?: boolean }[];
+  /** The most any count can fall short by, as Elasticsearch bounds it across its shards. */
+  count_error_margin?: number | null;
 };
 
 /**
@@ -321,6 +339,30 @@ export const BARCODE_PATTERN_MESSAGE =
   'Barcode must be digits only, 4–40 digits long after any leading zeros.';
 
 /**
+ * A run of what a typed or pasted barcode can carry without naming another code: whitespace, and the
+ * characters Unicode defines as invisible (zero-width spaces, direction marks, soft hyphens). One
+ * match per run keeps a split linear in the text.
+ */
+const BARCODE_SPACING = /[\s\p{Default_Ignorable_Code_Point}]+/u;
+
+/** The longest product code a pack carries: a GTIN-14. */
+const GTIN_MAX_DIGITS = 14;
+
+/**
+ * A caller's barcode without its spacing: `3 017620 422003`, as printed under the bars, is
+ * `3017620422003`. Spacing at the ends always comes off. Between digits it comes out only when at
+ * most 14 digits remain, leading zeros counted, so two pasted GTINs are never joined into a third
+ * code: two of the shortest, EAN-8, already hold 16. Longer spaced text comes back as given, for
+ * `BARCODE_PATTERN` to refuse, as it refuses the letters and hyphens kept here. For callers' input
+ * alone: a code Open Food Facts sends is tested as sent.
+ */
+export function stripBarcodeSpacing(text: string): string {
+  const groups = text.split(BARCODE_SPACING).filter((group) => group !== '');
+  const joined = groups.join('');
+  return groups.length === 1 || joined.length <= GTIN_MAX_DIGITS ? joined : text;
+}
+
+/**
  * The 12 verdicts of the Open Food Facts `ingredients_analysis` taxonomy
  * (`taxonomies/ingredients_analysis.txt` in openfoodfacts-server): the vegan, vegetarian, and
  * palm-oil answers Open Food Facts computes from a product's parsed ingredients, each with its
@@ -343,6 +385,39 @@ export const INGREDIENTS_ANALYSIS_TAGS = [
 ] as const;
 
 export type IngredientsAnalysisTag = (typeof INGREDIENTS_ANALYSIS_TAGS)[number];
+
+/** The Nutri-Score grades a search filters by, best first. */
+export const NUTRITION_GRADES = ['a', 'b', 'c', 'd', 'e'] as const;
+
+/** The NOVA groups a search filters by, least processed first. */
+export const NOVA_GROUPS = ['1', '2', '3', '4'] as const;
+
+/** The Green-Score grades a search filters by, lowest impact first. */
+export const GREEN_SCORE_GRADES = ['a-plus', 'a', 'b', 'c', 'd', 'e', 'f'] as const;
+
+/**
+ * The grades a text search can count its matches by, under the names of the filters that take them
+ * (`SearchParams`).
+ */
+export const FACET_FIELDS = ['nova_group', 'nutrition_grade', 'ecoscore_grade'] as const;
+
+export type FacetField = (typeof FACET_FIELDS)[number];
+
+/** How many of a search's matches hold one value. */
+export type FacetCount = { value: string; count: number };
+
+/** One grade's counts over every match of a text search, as the index answered them. */
+export type FacetCounts = {
+  /** The grades some match holds, in grade order, then `unknown` and `not-applicable`. */
+  counts: FacetCount[];
+  /**
+   * What the index counted under a key that is none of those, `--other--` included. Such a key can
+   * stand for several values or for none, so it is kept apart from the counts.
+   */
+  unrecognized: FacetCount[];
+  /** The most any count can fall short by, or `undefined` when the index did not say. */
+  errorMargin: number | undefined;
+};
 
 export type NutrientField = (typeof NUTRIENT_FIELDS)[number];
 export type NutrientOperator = (typeof NUTRIENT_OPERATORS)[number];
@@ -386,9 +461,9 @@ export type NutrientFilter = {
 export type TagValue = string | string[];
 
 /**
- * Search parameters shared by both search backends. A `query`, a nutrient constraint, or an
- * ingredient filter (with or without tag filters) routes to search.openfoodfacts.org, where any tag
- * filters are folded into the Lucene `q`. Tag filters alone try /api/v2/search first. `sort_by`
+ * Search parameters shared by both search backends. A `query`, a nutrient constraint, an ingredient
+ * filter, or `facets` (with or without tag filters) routes to search.openfoodfacts.org, where any
+ * tag filters are folded into the Lucene `q`. Tag filters alone try /api/v2/search first. `sort_by`
  * applies on both paths, in each one's spelling. The text path quotes tag values verbatim into
  * exact-match clauses, so a caller routing there passes canonical values (the search tool
  * canonicalizes them first).
@@ -451,8 +526,15 @@ export type SearchParams = {
    */
   nutrient_filters?: NutrientFilter[];
   /**
+   * Grades to count every match by, beside the page of rows. No filter, so it comes with one. Only
+   * the text index counts, so a search carrying it is never read from the mirror or /api/v2/search.
+   */
+  facets?: FacetField[];
+  /**
    * Sort order, applied on both paths. /api/v2/search reads the bare value as descending;
    * search-a-licious needs an explicit `-` prefix for the same order, which the text path adds.
+   * Absent, every path orders by `popularity_key`, except that the text index ranks a search
+   * carrying `query` by relevance.
    */
   sort_by?: 'last_modified_t' | 'unique_scans_n' | 'created_t' | 'popularity_key';
   page?: number;
@@ -478,4 +560,9 @@ export type SearchResult = {
   products: SearchRow[];
   /** Rows the upstream returned on this page that were dropped for lacking a servable barcode. */
   dropped: number;
+  /**
+   * Set on a search carrying `SearchParams.facets`, over every match whatever the page. A grade
+   * asked for and absent here is one whose counts the index did not answer in a readable form.
+   */
+  facets?: Partial<Record<FacetField, FacetCounts>>;
 };

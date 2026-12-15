@@ -43,13 +43,14 @@ import { brandKey } from '@/services/taxonomy/brand-keys.js';
 import { searchNames } from './search-names.js';
 
 /** Bumped whenever the projection or tag set changes; the store re-ingests every row stamped with an older version. */
-export const MIRROR_RECORD_VERSION = 6;
+export const MIRROR_RECORD_VERSION = 7;
 
 /**
  * The record version that added each doc field a version-1 row lacks: 2 added `generic_name` and
  * `nutrient_levels`; 3 added `lang`, `ingredients_text_languages`, `nutriscore_score`,
- * `ecoscore_score`, `image_ingredients_url`, and `image_nutrition_url`. Version 6 added NOVA
- * markers and the parsed share within each ingredient. Older rows still have the ingredient tree.
+ * `ecoscore_score`, `image_ingredients_url`, and `image_nutrition_url`; 6 added the NOVA markers.
+ * Two fields an older row holds without a part a later version added count from that version:
+ * `ingredients`, whose parsed shares came at 6, and `nutriments`, whose modifiers came at 7.
  */
 const FIELD_SINCE: ReadonlyMap<string, number> = new Map([
   ['generic_name', 2],
@@ -62,20 +63,31 @@ const FIELD_SINCE: ReadonlyMap<string, number> = new Map([
   ['image_nutrition_url', 3],
   ['nova_groups_markers', 6],
   ['ingredients', 6],
+  ['nutriments', 7],
+]);
+
+/** What an older row's modifiers are named as when unread: the row keeps its figures. */
+export const UNREAD_MODIFIERS = 'nutriments.modifiers';
+
+/** The part an older row lacks of a field it holds, under the name a caller reads it by. */
+const ADDED_PARTS: ReadonlyMap<string, string> = new Map([
+  ['ingredients', 'ingredients[].percent'],
+  ['nutriments', UNREAD_MODIFIERS],
 ]);
 
 /**
  * Which of `fields` a row stamped `recordVersion` lacks, in the order given: each one a later
- * version added. A row would answer a read of them with the fields missing, so that read tries
- * them live until a reload rewrites the row. A field no version added beyond the first, or one the
- * doc never holds, is never listed.
+ * version added, or the part of it one did (`ADDED_PARTS`). A row would answer a read of them with
+ * the fields missing, or with an estimate that reads as a plain figure, so that read tries them
+ * live until a reload rewrites the row. A field no version added beyond the first, or one the doc
+ * never holds, is never listed.
  */
 export function fieldsNewerThan(recordVersion: number, fields: Iterable<string>): string[] {
   const missing: string[] = [];
   for (const field of fields) {
     const since = FIELD_SINCE.get(field);
     if (since !== undefined && since > recordVersion) {
-      missing.push(field === 'ingredients' ? 'ingredients[].percent' : field);
+      missing.push(ADDED_PARTS.get(field) ?? field);
     }
   }
   return missing;
@@ -90,7 +102,7 @@ export interface MirrorRecord {
    * covering the union of the product-read, compare, and v2-search `fields` lists the service sends.
    * Plus `_input_sets` (the record's nutrition.input_sets, upgraded for pre-1003 records) only when the
    * projected `nutriments` hold `_prepared` figures and no as-sold one. JSON-serializable. A field
-   * added after version 1 is in `FIELD_SINCE` with the version that added it.
+   * added to or changed after version 1 is in `FIELD_SINCE` with the version that did it.
    */
   doc: Record<string, unknown>;
   lastModifiedT: number | null;
@@ -177,7 +189,7 @@ const TAG_FACETS: ReadonlySet<string> = new Set(MIRROR_TAG_FACETS);
  * holds no number. A prepared-only record holds `_prepared` figures alone, so it has none.
  */
 function nutrientValues(
-  nutriments: Record<string, number> | undefined,
+  nutriments: Record<string, number | string> | undefined,
 ): Record<IndexedNutrientKey, number | null> {
   const values = {} as Record<IndexedNutrientKey, number | null>;
   for (const nutrient of NUTRIENT_FIELDS) {
@@ -686,24 +698,25 @@ function upgradeLegacyNutrition(p: Raw): { inputSets: InputSet[]; aggregated: Ra
 }
 
 /**
- * The v2 `nutriments` map, cut to the numeric `*_100g` / `*_serving` figures the tools read
- * (`convert_schema_1003_to_1002_refactor_product_nutrition_schema` +
+ * The v2 `nutriments` map, cut to what the tools read: the numeric `*_100g` / `*_serving` figures
+ * and each nutrient's `*_modifier` (`convert_schema_1003_to_1002_refactor_product_nutrition_schema` +
  * `_compute_nutrition_data_per_100g_and_per_serving_for_old_nutrition_schema`). Built from the
  * aggregated set alone, so it carries one preparation state; a per-100 ml set reads as `_100g`;
- * estimated nutrients stay out except `added-sugars` and the fruit and vegetable estimates; and
- * each per-serving figure is the per-100 figure × the serving quantity, rounded to three
- * significant digits as `sprintf("%.2e")` rounds, except for unitless and percentage nutrients,
- * which are copied.
+ * estimated nutrients stay out except `added-sugars` and the fruit and vegetable estimates, which
+ * v2 renames and sends without the `~` the set holds; a modifier is copied as stored, a `-` beside
+ * the 0 its missing value becomes included, which the tools read as no figure; and each per-serving
+ * figure is the per-100 figure × the serving quantity, rounded to three significant digits as
+ * `sprintf("%.2e")` rounds, except for unitless and percentage nutrients, which are copied.
  */
 function v2Nutriments(
   aggregated: Raw,
   servingQuantity: number | undefined,
-): Record<string, number> | undefined {
+): Record<string, number | string> | undefined {
   const prepared = aggregated.preparation === 'prepared' || aggregated.preparation === '_prepared';
   const state = prepared ? '_prepared' : '';
   const per =
     !defined(aggregated.per) || aggregated.per === '100ml' ? '_100g' : `_${String(aggregated.per)}`;
-  const out: Record<string, number> = {};
+  const out: Record<string, number | string> = {};
   const put = (key: string, value: unknown) => {
     if (typeof value === 'number') out[key] = perlNumber(value);
   };
@@ -714,6 +727,7 @@ function v2Nutriments(
     if ((entry.source ?? 'unknown') !== 'estimate' || nid === 'added-sugars') {
       const value = perlNumify(entry.value);
       put(`${nid}${state}_100g`, value);
+      if (typeof entry.modifier === 'string') out[`${nid}${state}_modifier`] = entry.modifier;
       if (isQuantityIndependent(nid)) put(`${nid}${state}_serving`, value);
       else if (servingQuantity !== undefined && servingQuantity > 0) {
         put(`${nid}${state}_serving`, printfSignificant((value / 100) * servingQuantity, 3));

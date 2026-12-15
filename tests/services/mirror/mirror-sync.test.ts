@@ -2492,12 +2492,12 @@ describe('the record version a full load records (#98)', () => {
 
     const report = await sync('refresh', fakeBuilder(MIRROR_RECORD_VERSION));
 
-    expect(MIRROR_RECORD_VERSION).toBe(6);
+    expect(MIRROR_RECORD_VERSION).toBe(7);
     expect(report.fullLoad).toMatchObject({ reason: 'record_version', generation: 2 });
     // A record-version reload runs whatever the export: it sends no ETag check.
     expect(host.requests.filter((r) => r.method === 'HEAD')).toEqual([]);
-    expect(await versions()).toEqual({ 6: 100 });
-    expect(readMirrorLoad(await probe.raw())).toMatchObject({ recordVersion: 6 });
+    expect(await versions()).toEqual({ 7: 100 });
+    expect(readMirrorLoad(await probe.raw())).toMatchObject({ recordVersion: 7 });
     expect(await indexesBrandKeys(probe)).toBe(true);
     expect(await indexesGreenScore(probe)).toBe(true);
     // The same reload fills the names index and product_search, builds the nutrient indexes, and

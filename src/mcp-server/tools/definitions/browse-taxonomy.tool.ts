@@ -4,14 +4,56 @@
  */
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
-import { getTaxonomyService } from '@/services/taxonomy/taxonomy-service.js';
+import { countInput, serveCount } from '@/mcp-server/tools/count-limit.js';
+import {
+  getTaxonomyService,
+  type TaxonomySearchResult,
+} from '@/services/taxonomy/taxonomy-service.js';
 import { mdInline, mdInlineCode } from '@/utils/markdown.js';
 
 /**
- * Most tags one call returns. A larger `limit` returns this many and discloses the cut when more
- * matched.
+ * Most tags one call returns: as many suggestions as a lookup asks Open Food Facts for, so every
+ * answer measured (at most 1,595 tags, about 100 KB of structuredContent) fits in one page.
  */
-const TAXONOMY_LIMIT_CAP = 200;
+const TAXONOMY_LIMIT_CAP = 2000;
+
+/**
+ * Where a page sits in the list it was cut from and the next call to make, or why its offset found
+ * nothing; empty for a page that ends its list. A page of the offline sample, served when the live
+ * lookup failed, never calls itself the end: the vocabulary may hold more at the same offset.
+ */
+function pagingNote(
+  { lookup_failed, matched_in_facet: matched = 0, tags }: TaxonomySearchResult,
+  { hasTerm, limit, offset }: { hasTerm: boolean; limit: number; offset: number },
+): string {
+  const end = offset + tags.length;
+  const held = `This page holds ${offset + 1} to ${end} of the`;
+  const isCut = end < matched;
+  const isPastEnd = matched > 0 && offset >= matched;
+
+  if (lookup_failed) {
+    const sample = `${matched} ${matched === 1 ? 'match' : 'matches'} in the offline sample`;
+    return [
+      isCut && `${held} ${sample}. Pass offset ${end} for more of the sample.`,
+      isPastEnd && `Offset ${offset} is past the ${sample}.`,
+      offset > 0 &&
+        `This page does not show where the live list ends: repeat this call at offset ${offset} once the lookup answers.`,
+    ]
+      .filter(Boolean)
+      .join(' ');
+  }
+
+  const list = `${matched} ${matched === 1 ? 'tag' : 'tags'} ${hasTerm ? 'the term matched' : 'in the listing'}`;
+  if (isPastEnd) return `Offset ${offset} is past the end of the ${list}.`;
+  if (!isCut) return '';
+  const left = matched - end;
+  const longer = Math.min(left, TAXONOMY_LIMIT_CAP);
+  const longerPage =
+    longer > limit
+      ? ` (limit ${longer} there lists ${longer === left ? 'the rest' : `the next ${longer}`})`
+      : '';
+  return `${held} ${list}. Pass offset ${end} for the next page${longerPage}${hasTerm ? ', or narrow the search term with a more specific word' : ''}.`;
+}
 
 export const offBrowseTaxonomyTool = tool('off_browse_taxonomy', {
   title: 'Browse Food Facts Taxonomy',
@@ -43,22 +85,23 @@ export const offBrowseTaxonomyTool = tool('off_browse_taxonomy', {
       .string()
       .optional()
       .describe(
-        'Term to resolve. Open Food Facts completes it from the start of a tag\'s name or one of its synonyms, ignoring case, accents, and spacing or punctuation, so a word from inside a longer name does not find that tag ("milk" finds en:dairies through its synonym "Milk products"). A suggestion is kept when the term, compared the same way, appears in its tag ID or in the name or synonym it matched, a term typed without a space or hyphen counting from the start of a word ("creme" keeps "Crème brûlée", "plantbased" keeps "Plant-based foods"); the reference list matches the same way on the tag ID, display name, or a common synonym ("shellfish" resolves to en:crustaceans, "gluten free" to en:no-gluten). Fewer words, from the start of a name, work best ("hummus", not "hummus dip"). Omit only to see a small reference list (none for ingredients or origins): Open Food Facts cannot list the full vocabulary without a term.',
+        'Term to resolve. Open Food Facts completes it from the start of a tag\'s name or one of its synonyms, ignoring case, accents, and spacing or punctuation, so a word from inside a longer name does not find that tag ("milk" finds en:dairies through its synonym "Milk products"). A suggestion is kept when the term, compared the same way, appears in its tag ID or in the name or synonym it matched, a term typed without a space or hyphen counting from the start of a word ("creme" keeps "Crème brûlée", "plantbased" keeps "Plant-based foods"); the reference list matches the same way on the tag ID, display name, or a common synonym ("shellfish" resolves to en:crustaceans, "gluten free" to en:no-gluten). On nova_groups and nutrition_grades, an ID ("4", "e") returns that entry alone. Fewer words, from the start of a name, work best ("hummus", not "hummus dip"). Omit only to see a small reference list (none for ingredients or origins): Open Food Facts cannot list the full vocabulary without a term.',
       ),
-    // `.int()` would advertise a `maximum` of 2^53 - 1 for a value the handler clamps to the cap.
-    limit: z
+    limit: countInput({
+      field: 'limit',
+      max: TAXONOMY_LIMIT_CAP,
+      default: 20,
+      overMax: `Send limit as ${TAXONOMY_LIMIT_CAP} or less, the most tags one call returns, and pass offset for the tags after them.`,
+      describe: (clamping) =>
+        `Maximum entries to return (default 20). One call returns at most ${TAXONOMY_LIMIT_CAP}${clamping ? `: a larger limit is served at ${TAXONOMY_LIMIT_CAP}, and the notice says so` : ''}. When more matched, next_offset gives the offset of the next page. The tag the term itself names (e.g. "lentil" → en:lentils, "US" → en:united-states) is listed first, so a small limit never cuts it.`,
+    }),
+    offset: z
       .number()
-      .multipleOf(1, 'Send limit as a whole number, not a fractional one.')
-      // multipleOf tolerates float noise (20.000000000000004). It stays for what it advertises; this
-      // closes the gap, only where it passed, so 1.5 reports once.
-      .refine(Number.isInteger, {
-        error: 'Send limit as a whole number, not a fractional one.',
-        when: ({ issues }) => issues.length === 0,
-      })
-      .min(1)
-      .default(20)
+      .int()
+      .min(0)
+      .default(0)
       .describe(
-        `Maximum entries to return (default 20). One call returns at most ${TAXONOMY_LIMIT_CAP}: a larger value returns the first ${TAXONOMY_LIMIT_CAP} and, when more matched, says how many did. There is no offset: Open Food Facts offers no cursor for this lookup, so narrow the term rather than paging. The tag the term itself names (e.g. "lentil" → en:lentils, "US" → en:united-states) is listed first, so a small limit never cuts it.`,
+        'Entries to skip before the first one returned (default 0). To continue a list, pass next_offset from the page before with the same facet and search. Open Food Facts has no cursor for this lookup, so each page looks the term up again: when matched differs from the page before, the list changed between them, so start over at offset 0.',
       ),
   }),
 
@@ -82,7 +125,19 @@ export const offBrowseTaxonomyTool = tool('off_browse_taxonomy', {
       .number()
       .optional()
       .describe(
-        'Total entries in this facet, present only for the closed nova_groups and nutrition_grades vocabularies; Open Food Facts reports no total for the others.',
+        'Total entries in this facet, whatever the search term, present only for the closed nova_groups and nutrition_grades vocabularies; Open Food Facts reports no total for the others.',
+      ),
+    matched: z
+      .number()
+      .optional()
+      .describe(
+        "Entries in the whole list this page was cut from: those the search term matched, or the reference list without a term. When the notice says the live lookup failed, it counts the offline sample's matches and is absent when there are none, so 0 always means the vocabulary holds no match. A notice that the answer reached the most suggestions one lookup asks for makes it a lower bound. Absent too for ingredients and origins without a search term, which list nothing.",
+      ),
+    next_offset: z
+      .number()
+      .optional()
+      .describe(
+        'Offset of the next page, present while the list holds more entries than this page reached. Without it the list is complete, unless the notice says the live lookup failed (repeat that call rather than read it as the last page) or reached the most suggestions one lookup asks for (narrow the term).',
       ),
   }),
 
@@ -91,9 +146,12 @@ export const offBrowseTaxonomyTool = tool('off_browse_taxonomy', {
       .string()
       .optional()
       .describe(
-        `Caveats on the answer: a reference list rather than the full vocabulary, a live vocabulary left unchecked and why, why nothing matched, or a limit that cut matches and the next call — a larger limit, else a narrower term, the only route past the first ${TAXONOMY_LIMIT_CAP}.`,
+        `Caveats on the answer: a reference list rather than the full vocabulary, a live vocabulary left unchecked and why, why nothing matched, a term with more suggestions than one lookup reads, a limit above ${TAXONOMY_LIMIT_CAP} served at ${TAXONOMY_LIMIT_CAP}, an offset past the end of the list, or which entries this page holds and the call that lists the next ones.`,
       ),
-    truncated: z.boolean().optional().describe('True when more tags exist beyond the limit.'),
+    truncated: z
+      .boolean()
+      .optional()
+      .describe('True when the list holds more entries after this page.'),
     shown: z.number().optional().describe('Number of tags returned.'),
     cap: z
       .number()
@@ -109,58 +167,42 @@ export const offBrowseTaxonomyTool = tool('off_browse_taxonomy', {
 
   async handler(input, ctx) {
     const svc = getTaxonomyService();
-    const limit = Math.min(input.limit, TAXONOMY_LIMIT_CAP);
-    // The service trims and treats a blank term as absent, so the raw input goes through as given.
-    const result = await svc.search(input.facet, input.search, limit, ctx);
-
-    ctx.log.info('Taxonomy browsed', {
-      facet: input.facet,
-      search: input.search,
-      returned: result.tags.length,
-      matched: result.matched_in_facet,
+    const { facet, offset, search } = input;
+    const limit = serveCount(ctx, {
+      tool: 'off_browse_taxonomy',
+      requested: input.limit,
+      cap: TAXONOMY_LIMIT_CAP,
     });
+    // The service trims and treats a blank term as absent, so the raw input goes through as given.
+    const result = await svc.search(facet, search, limit, ctx, offset);
+    const { matched_in_facet: matched, tags } = result;
+    const end = offset + tags.length;
+    const isCut = matched !== undefined && end < matched;
 
-    // Disclose truncation only when matching rows were dropped by the limit. Compare the
-    // returned count against the filtered-match count, not the full facet size — otherwise a
-    // filtered search (including a zero-match one) falsely reports truncation against the
-    // pre-filter vocabulary total.
-    //
-    // `notice` is one slot, and ctx.enrich.truncated() writes it from `guidance`, so the service's
-    // caveat follows the cut guidance in that argument rather than being emitted separately and
-    // silently overwritten: on an unfiltered browse it says to pass a search term.
-    //
-    // The cut guidance names the match count and a call that can bring more forward. Below the
-    // cap that is a larger limit, or a narrower term when there is one. At the cap a larger limit
-    // returns these same tags, so only a narrower term reaches the rest; a limit above the cap is
-    // named too, since it is no longer what the cut was measured against. With every match
-    // returned, nothing was withheld and nothing is disclosed. The cap branch can say "the term":
-    // every embedded sample is smaller than the cap, so only a live search term reaches it.
-    if (result.tags.length < result.matched_in_facet) {
-      const matched = result.matched_in_facet;
-      let cut: string;
-      if (limit === TAXONOMY_LIMIT_CAP) {
-        cut = `${limit < input.limit ? `limit ${input.limit} is above the ${TAXONOMY_LIMIT_CAP} tags one call returns; the` : 'The'} term matched ${matched} tags, and these are the first ${TAXONOMY_LIMIT_CAP}. Narrow the search term with a more specific word to bring the tag you need into the first ${TAXONOMY_LIMIT_CAP} — there is no offset to page past them.`;
-      } else {
-        const hasTerm = Boolean(input.search?.trim());
-        const raise =
-          matched <= TAXONOMY_LIMIT_CAP
-            ? `Raise limit to ${matched} to list them all`
-            : `Raise limit to ${TAXONOMY_LIMIT_CAP} for the first ${TAXONOMY_LIMIT_CAP}`;
-        cut = `${hasTerm ? 'The term matched' : 'The listing holds'} ${matched} tags, and these are the first ${limit}. ${raise}${hasTerm ? ', or narrow the search term with a more specific word' : ''}.`;
-      }
-      ctx.enrich.truncated({
-        shown: result.tags.length,
-        cap: limit,
-        guidance: [cut, result.notice].filter(Boolean).join(' '),
-      });
-    } else if (result.notice) {
-      ctx.enrich.notice(result.notice);
-    }
+    ctx.log.info('Taxonomy browsed', { facet, search, offset, returned: tags.length, matched });
+
+    // `notice` is one slot and its last write wins, truncated()'s `guidance` included, so every
+    // sentence that applies is joined into the one write: the limit served, the page's place in the
+    // list, then the service's own caveat.
+    const notice = [
+      limit < input.limit &&
+        `limit ${input.limit} is above the ${TAXONOMY_LIMIT_CAP} tags one call returns, so this call was served at limit ${TAXONOMY_LIMIT_CAP}.`,
+      pagingNote(result, { hasTerm: Boolean(search?.trim()), limit, offset }),
+      result.notice,
+    ]
+      .filter(Boolean)
+      .join(' ');
+    // Measured against the list the page was cut from, not the facet's size, so a filtered search
+    // that returned every match discloses no cut.
+    if (isCut) ctx.enrich.truncated({ shown: tags.length, cap: limit, guidance: notice });
+    else if (notice) ctx.enrich.notice(notice);
 
     return {
       facet: result.facet,
-      tags: result.tags,
+      tags,
       ...(result.total_in_facet !== undefined && { total_in_facet: result.total_in_facet }),
+      ...(matched !== undefined && { matched }),
+      ...(isCut && { next_offset: end }),
     };
   },
 
@@ -168,6 +210,11 @@ export const offBrowseTaxonomyTool = tool('off_browse_taxonomy', {
     const lines: string[] = [
       `## ${result.facet} (${result.tags.length} entries${result.total_in_facet !== undefined ? ` of ${result.total_in_facet} total` : ''})\n`,
     ];
+    if (result.matched !== undefined) {
+      lines.push(
+        `Matched: ${result.matched}.${result.next_offset === undefined ? '' : ` Next page: offset ${result.next_offset}.`}\n`,
+      );
+    }
 
     if (result.tags.length === 0) {
       // No claim about the vocabulary is made here — whether nothing matched or the live lookup

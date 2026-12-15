@@ -2,9 +2,9 @@
  * @fileoverview Tests for off_browse_taxonomy — live taxonomy resolution against the
  * search-a-licious autocomplete endpoint, the offline-sample merge and fallback (GH issue #14),
  * bare NOVA group tag IDs (GH issue #15), exact-term ranking of live suggestions (GH issue #42),
- * the tag output shape (GH issue #43), the per-call limit cap (GH issues #57 and #70), caller
- * cancellation (GH issue #60), and the tag canonicalization confirms leading the list (GH issue
- * #84).
+ * the tag output shape (GH issue #43), the per-call limit cap (GH issues #57, #70, and #121),
+ * caller cancellation (GH issue #60), the tag canonicalization confirms leading the list (GH issue
+ * #84), exact IDs on the closed facets (GH issue #116), and paging (GH issue #121).
  *
  * The taxonomy service now makes an HTTP call for the five open facets, so these stub global
  * `fetch` rather than mocking `fetchWithTimeout`: the framework helper throws on a non-2xx, so a
@@ -17,14 +17,17 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+const config = vi.hoisted(() => ({
+  baseUrl: 'https://world.openfoodfacts.org',
+  rateLimitProduct: 100,
+  rateLimitSearch: 10,
+  rateLimitTextSearch: 10,
+  rateLimitTaxonomy: 100,
+  clampLimits: true,
+}));
 vi.mock('@/config/server-config.js', () => ({
-  getServerConfig: vi.fn(() => ({
-    baseUrl: 'https://world.openfoodfacts.org',
-    rateLimitProduct: 100,
-    rateLimitSearch: 10,
-    rateLimitTextSearch: 10,
-    rateLimitTaxonomy: 100,
-  })),
+  getServerConfig: vi.fn(() => config),
+  activeServerConfig: () => config,
 }));
 
 import { offBrowseTaxonomyTool } from '@/mcp-server/tools/definitions/browse-taxonomy.tool.js';
@@ -125,6 +128,11 @@ function contractText(result: { content?: { type: string; text?: string }[] }): 
     .join('\n');
 }
 
+/** Runs the handler on `input` with its defaults filled in, for a test that reads `ctx` itself. */
+function browse(input: z.input<typeof offBrowseTaxonomyTool.input>, ctx: Context) {
+  return offBrowseTaxonomyTool.handler(offBrowseTaxonomyTool.input.parse(input), ctx);
+}
+
 describe('off_browse_taxonomy', () => {
   let ctx: Context;
   const globalFetch = global.fetch;
@@ -180,7 +188,7 @@ describe('off_browse_taxonomy', () => {
   });
 
   it('returns tags for the labels facet', async () => {
-    const result = await offBrowseTaxonomyTool.handler({ facet: 'labels', limit: 10 }, ctx);
+    const result = await browse({ facet: 'labels', limit: 10 }, ctx);
 
     expect(result.facet).toBe('labels');
     expect(result.tags).toBeInstanceOf(Array);
@@ -195,10 +203,7 @@ describe('off_browse_taxonomy', () => {
   });
 
   it('filters tags by search term (case-insensitive)', async () => {
-    const result = await offBrowseTaxonomyTool.handler(
-      { facet: 'allergens', search: 'milk', limit: 20 },
-      ctx,
-    );
+    const result = await browse({ facet: 'allergens', search: 'milk', limit: 20 }, ctx);
 
     expect(result.tags.length).toBeGreaterThan(0);
     for (const tag of result.tags) {
@@ -209,7 +214,7 @@ describe('off_browse_taxonomy', () => {
   });
 
   it('returns the fixed nova_groups vocabulary', async () => {
-    const result = await offBrowseTaxonomyTool.handler({ facet: 'nova_groups', limit: 10 }, ctx);
+    const result = await browse({ facet: 'nova_groups', limit: 10 }, ctx);
 
     expect(result.facet).toBe('nova_groups');
     expect(result.tags.length).toBeGreaterThan(0);
@@ -220,17 +225,68 @@ describe('off_browse_taxonomy', () => {
   });
 
   it('returns the fixed nutrition_grades vocabulary', async () => {
-    const result = await offBrowseTaxonomyTool.handler(
-      { facet: 'nutrition_grades', limit: 10 },
-      ctx,
-    );
+    const result = await browse({ facet: 'nutrition_grades', limit: 10 }, ctx);
 
     expect(result.facet).toBe('nutrition_grades');
     expect(result.tags.length).toBeGreaterThan(0);
   });
 
+  describe('the closed facets (#116)', () => {
+    it.each([1, undefined])(
+      'answers the ID "e" alone at limit %s, on both surfaces',
+      async (limit) => {
+        const result = await runToolContract(offBrowseTaxonomyTool, {
+          facet: 'nutrition_grades',
+          search: 'e',
+          ...(limit !== undefined && { limit }),
+        });
+
+        expect(result.structuredContent).toEqual({
+          facet: 'nutrition_grades',
+          tags: [{ id: 'e', name: 'Nutri-Score E — Lowest nutritional quality' }],
+          matched: 1,
+          total_in_facet: 5,
+        });
+        const text = contractText(result);
+        expect(text).toContain('- `e` — Nutri-Score E');
+        expect(text).not.toContain('- `a`');
+      },
+    );
+
+    it.each([
+      ['nova_groups', '5', 4],
+      ['nutrition_grades', 'unknown', 5],
+    ])(
+      'says %s is complete when %j matches nothing, on both surfaces',
+      async (facet, search, size) => {
+        const result = await runToolContract(offBrowseTaxonomyTool, {
+          facet,
+          search,
+        } as never);
+
+        const notice = `No ${facet} tag matched "${search}". The facet is complete: omit search to list all ${size} of its tags.`;
+        expect(result.structuredContent).toEqual({
+          facet,
+          tags: [],
+          matched: 0,
+          total_in_facet: size,
+          notice,
+        });
+        expect(contractText(result)).toContain(`> ${notice}`);
+        expect(global.fetch).not.toHaveBeenCalled();
+      },
+    );
+
+    it('lists a whole facet without a term, with no notice', async () => {
+      const result = await runToolContract(offBrowseTaxonomyTool, { facet: 'nutrition_grades' });
+
+      expect(result.structuredContent).toMatchObject({ matched: 5, total_in_facet: 5 });
+      expect(result.structuredContent).not.toHaveProperty('notice');
+    });
+  });
+
   it('returns empty tags when neither source matches the search term', async () => {
-    const result = await offBrowseTaxonomyTool.handler(
+    const result = await browse(
       { facet: 'categories', search: 'xyzzy-no-match-ever', limit: 10 },
       ctx,
     );
@@ -239,7 +295,7 @@ describe('off_browse_taxonomy', () => {
   });
 
   it('respects the limit parameter', async () => {
-    const result = await offBrowseTaxonomyTool.handler({ facet: 'categories', limit: 3 }, ctx);
+    const result = await browse({ facet: 'categories', limit: 3 }, ctx);
 
     expect(result.tags.length).toBeLessThanOrEqual(3);
   });
@@ -269,7 +325,7 @@ describe('off_browse_taxonomy', () => {
 
     stubAutocomplete([{ id: 'en:hummus', text: 'Hummus' }]);
     const result = offBrowseTaxonomyTool.output.parse(
-      await offBrowseTaxonomyTool.handler({ facet: 'categories', search: 'hummus', limit: 5 }, ctx),
+      await browse({ facet: 'categories', search: 'hummus', limit: 5 }, ctx),
     );
     for (const tag of result.tags) expect(Object.keys(tag)).toEqual(['id', 'name']);
   });
@@ -291,10 +347,7 @@ describe('off_browse_taxonomy', () => {
       // The reported repro: "hummus" returned zero tags while en:hummus filters 4,375 products.
       stubAutocomplete([{ id: 'en:hummus', text: 'Hummus', taxonomy_name: 'categories' }]);
 
-      const result = await offBrowseTaxonomyTool.handler(
-        { facet: 'categories', search: 'hummus', limit: 10 },
-        ctx,
-      );
+      const result = await browse({ facet: 'categories', search: 'hummus', limit: 10 }, ctx);
 
       expect(result.tags).toEqual([{ id: 'en:hummus', name: 'Hummus' }]);
       expect(global.fetch).toHaveBeenCalledOnce();
@@ -305,10 +358,7 @@ describe('off_browse_taxonomy', () => {
       // en:kombucha, so a fix that assumed the query term were the tag would emit an invalid ID.
       stubAutocomplete([{ id: 'en:kombuchas', text: 'Kombuchas', taxonomy_name: 'categories' }]);
 
-      const result = await offBrowseTaxonomyTool.handler(
-        { facet: 'categories', search: 'kombucha', limit: 10 },
-        ctx,
-      );
+      const result = await browse({ facet: 'categories', search: 'kombucha', limit: 10 }, ctx);
 
       expect(result.tags.map((t) => t.id)).toEqual(['en:kombuchas']);
     });
@@ -372,7 +422,7 @@ describe('off_browse_taxonomy', () => {
     });
 
     it('queries the autocomplete endpoint with the facet taxonomy name and the full suggestion pool', async () => {
-      await offBrowseTaxonomyTool.handler({ facet: 'labels', search: 'organic', limit: 5 }, ctx);
+      await browse({ facet: 'labels', search: 'organic', limit: 5 }, ctx);
 
       const url = fetchedUrl();
       expect(url.host).toBe('search.openfoodfacts.org');
@@ -397,7 +447,7 @@ describe('off_browse_taxonomy', () => {
 
       for (const [facet, taxonomyName] of expected) {
         stubAutocomplete([]);
-        await offBrowseTaxonomyTool.handler({ facet, search: 'x', limit: 5 } as never, ctx);
+        await browse({ facet, search: 'x', limit: 5 } as never, ctx);
         expect(fetchedUrl().searchParams.get('taxonomy_names')).toBe(taxonomyName);
       }
     });
@@ -408,10 +458,7 @@ describe('off_browse_taxonomy', () => {
         { id: 'en:organic-beers', text: 'Organic beers' },
       ]);
 
-      const result = await offBrowseTaxonomyTool.handler(
-        { facet: 'labels', search: 'organic', limit: 10 },
-        ctx,
-      );
+      const result = await browse({ facet: 'labels', search: 'organic', limit: 10 }, ctx);
 
       const ids = result.tags.map((t) => t.id);
       expect(ids.filter((id) => id === 'en:organic')).toHaveLength(1);
@@ -429,10 +476,7 @@ describe('off_browse_taxonomy', () => {
         { id: 'en:e126', text: 'E126' },
       ]);
 
-      const result = await offBrowseTaxonomyTool.handler(
-        { facet: 'additives', search: 'e330', limit: 10 },
-        ctx,
-      );
+      const result = await browse({ facet: 'additives', search: 'e330', limit: 10 }, ctx);
 
       // en:e330 is in the offline sample; none of the upstream noise survives the filter.
       expect(result.tags.map((t) => t.id)).toEqual(['en:e330']);
@@ -441,10 +485,7 @@ describe('off_browse_taxonomy', () => {
     it('keeps a live suggestion whose ID matches even when the display name does not', async () => {
       stubAutocomplete([{ id: 'en:hummus-with-tahini', text: 'Tahini spread' }]);
 
-      const result = await offBrowseTaxonomyTool.handler(
-        { facet: 'categories', search: 'hummus', limit: 10 },
-        ctx,
-      );
+      const result = await browse({ facet: 'categories', search: 'hummus', limit: 10 }, ctx);
 
       expect(result.tags.map((t) => t.id)).toContain('en:hummus-with-tahini');
     });
@@ -458,10 +499,7 @@ describe('off_browse_taxonomy', () => {
         { id: 'en:hummus-dips', text: 'Hummus dips' },
       ]);
 
-      const result = await offBrowseTaxonomyTool.handler(
-        { facet: 'categories', search: 'hummus', limit: 10 },
-        ctx,
-      );
+      const result = await browse({ facet: 'categories', search: 'hummus', limit: 10 }, ctx);
 
       expect(result.tags).toEqual([{ id: 'en:hummus-dips', name: 'Hummus dips' }]);
     });
@@ -469,10 +507,7 @@ describe('off_browse_taxonomy', () => {
     it('treats a blank search term as absent, sending no query upstream', async () => {
       // Trimming lives in the service alone; a whitespace-only term must not reach the endpoint,
       // which answers an empty option list for an empty query.
-      const result = await offBrowseTaxonomyTool.handler(
-        { facet: 'labels', search: '   ', limit: 3 },
-        ctx,
-      );
+      const result = await browse({ facet: 'labels', search: '   ', limit: 3 }, ctx);
 
       expect(global.fetch).not.toHaveBeenCalled();
       expect(result.tags).toHaveLength(3);
@@ -482,10 +517,7 @@ describe('off_browse_taxonomy', () => {
     it('trims surrounding whitespace off the term before resolving it', async () => {
       stubAutocomplete([{ id: 'en:hummus', text: 'Hummus' }]);
 
-      const result = await offBrowseTaxonomyTool.handler(
-        { facet: 'categories', search: '  hummus  ', limit: 10 },
-        ctx,
-      );
+      const result = await browse({ facet: 'categories', search: '  hummus  ', limit: 10 }, ctx);
 
       expect(fetchedUrl().searchParams.get('q')).toBe('hummus');
       expect(result.tags.map((t) => t.id)).toEqual(['en:hummus']);
@@ -495,7 +527,7 @@ describe('off_browse_taxonomy', () => {
       // nova_groups and nutrition_grades have no upstream taxonomy — naming one answers an empty
       // option list — and both are complete offline, so a request would be pure latency.
       for (const facet of ['nova_groups', 'nutrition_grades'] as const) {
-        const result = await offBrowseTaxonomyTool.handler({ facet, limit: 10 }, ctx);
+        const result = await browse({ facet, limit: 10 }, ctx);
         expect(result.tags.length).toBeGreaterThan(0);
       }
 
@@ -506,7 +538,7 @@ describe('off_browse_taxonomy', () => {
       // The endpoint suggests against a term and answers an empty list for an empty query, so an
       // unfiltered call cannot be served live. Presenting the sample as the facet would repeat the
       // bug; the notice names it as a sample and points at the search term.
-      const result = await offBrowseTaxonomyTool.handler({ facet: 'categories', limit: 100 }, ctx);
+      const result = await browse({ facet: 'categories', limit: 100 }, ctx);
 
       expect(global.fetch).not.toHaveBeenCalled();
       expect(result.tags.length).toBeGreaterThan(0);
@@ -525,25 +557,16 @@ describe('off_browse_taxonomy', () => {
       // no match total and cannot be enumerated, so no honest figure exists.
       stubAutocomplete([{ id: 'en:hummus', text: 'Hummus' }]);
 
-      const withSearch = await offBrowseTaxonomyTool.handler(
-        { facet: 'categories', search: 'hummus', limit: 10 },
-        ctx,
-      );
-      const withoutSearch = await offBrowseTaxonomyTool.handler(
-        { facet: 'categories', limit: 10 },
-        createMockContext(),
-      );
+      const withSearch = await browse({ facet: 'categories', search: 'hummus', limit: 10 }, ctx);
+      const withoutSearch = await browse({ facet: 'categories', limit: 10 }, createMockContext());
 
       expect(withSearch.total_in_facet).toBeUndefined();
       expect(withoutSearch.total_in_facet).toBeUndefined();
     });
 
     it('reports the real total for the closed vocabularies', async () => {
-      const nova = await offBrowseTaxonomyTool.handler({ facet: 'nova_groups', limit: 10 }, ctx);
-      const grades = await offBrowseTaxonomyTool.handler(
-        { facet: 'nutrition_grades', limit: 10 },
-        createMockContext(),
-      );
+      const nova = await browse({ facet: 'nova_groups', limit: 10 }, ctx);
+      const grades = await browse({ facet: 'nutrition_grades', limit: 10 }, createMockContext());
 
       expect(nova.total_in_facet).toBe(4);
       expect(nova.tags).toHaveLength(4);
@@ -558,10 +581,7 @@ describe('off_browse_taxonomy', () => {
     it('returns offline matches and names the cause when the upstream is unreachable', async () => {
       global.fetch = vi.fn().mockRejectedValue(new TypeError('Unable to connect.'));
 
-      const result = await offBrowseTaxonomyTool.handler(
-        { facet: 'labels', search: 'organic', limit: 10 },
-        ctx,
-      );
+      const result = await browse({ facet: 'labels', search: 'organic', limit: 10 }, ctx);
 
       // A working lookup during an Open Food Facts outage still answers.
       expect(result.tags.map((t) => t.id)).toContain('en:organic');
@@ -574,10 +594,7 @@ describe('off_browse_taxonomy', () => {
     it('falls back on an upstream 5xx rather than aborting the call', async () => {
       global.fetch = vi.fn().mockResolvedValue(mockResponse('Service Unavailable', 503));
 
-      const result = await offBrowseTaxonomyTool.handler(
-        { facet: 'allergens', search: 'milk', limit: 10 },
-        ctx,
-      );
+      const result = await browse({ facet: 'allergens', search: 'milk', limit: 10 }, ctx);
 
       expect(result.tags.map((t) => t.id)).toContain('en:milk');
       expect(getEnrichment(ctx).notice).toContain('could not be reached');
@@ -602,10 +619,7 @@ describe('off_browse_taxonomy', () => {
         } as unknown as Response;
       });
 
-      const result = await offBrowseTaxonomyTool.handler(
-        { facet: 'labels', search: 'organic', limit: 10 },
-        ctx,
-      );
+      const result = await browse({ facet: 'labels', search: 'organic', limit: 10 }, ctx);
 
       expect(result.tags.map((t) => t.id)).toContain('en:organic');
       expect(getEnrichment(ctx).notice).toContain('could not be reached');
@@ -616,10 +630,7 @@ describe('off_browse_taxonomy', () => {
       // and a silent empty fallback would reintroduce it.
       global.fetch = vi.fn().mockRejectedValue(new TypeError('Unable to connect.'));
 
-      const result = await offBrowseTaxonomyTool.handler(
-        { facet: 'categories', search: 'hummus', limit: 10 },
-        ctx,
-      );
+      const result = await browse({ facet: 'categories', search: 'hummus', limit: 10 }, ctx);
 
       expect(result.tags).toHaveLength(0);
       expect(getEnrichment(ctx).notice).toContain('could not be reached');
@@ -639,6 +650,7 @@ describe('off_browse_taxonomy', () => {
           rateLimitSearch: 100,
           rateLimitTextSearch: 100,
           rateLimitTaxonomy: 1,
+          clampLimits: true,
         }),
       );
       stubAutocomplete([{ id: 'en:hummus', text: 'Hummus' }]);
@@ -765,7 +777,7 @@ describe('off_browse_taxonomy', () => {
         '@/mcp-server/tools/definitions/search-products.tool.js'
       );
 
-      const nova = await offBrowseTaxonomyTool.handler({ facet: 'nova_groups', limit: 10 }, ctx);
+      const nova = await browse({ facet: 'nova_groups', limit: 10 }, ctx);
 
       expect(nova.tags.map((t) => t.id)).toEqual(['1', '2', '3', '4']);
       for (const tag of nova.tags) {
@@ -776,18 +788,12 @@ describe('off_browse_taxonomy', () => {
     });
 
     it('emits bare letters for nutrition_grades, and en: IDs everywhere else', async () => {
-      const grades = await offBrowseTaxonomyTool.handler(
-        { facet: 'nutrition_grades', limit: 10 },
-        ctx,
-      );
+      const grades = await browse({ facet: 'nutrition_grades', limit: 10 }, ctx);
       for (const tag of grades.tags) {
         expect(tag.id).toMatch(/^[a-e]$/);
       }
 
-      const allergens = await offBrowseTaxonomyTool.handler(
-        { facet: 'allergens', limit: 50 },
-        createMockContext(),
-      );
+      const allergens = await browse({ facet: 'allergens', limit: 50 }, createMockContext());
       for (const tag of allergens.tags) {
         expect(tag.id).toMatch(/^en:/);
       }
@@ -799,10 +805,7 @@ describe('off_browse_taxonomy', () => {
   it('does not signal truncation when a filtered search returns zero matches', async () => {
     // Bug #4: a 0-match filtered search compared returned (0) against the full pre-filter
     // facet size (79), wrongly emitting truncated:true. There is nothing more to show.
-    const result = await offBrowseTaxonomyTool.handler(
-      { facet: 'categories', search: 'zzzz-no-match', limit: 5 },
-      ctx,
-    );
+    const result = await browse({ facet: 'categories', search: 'zzzz-no-match', limit: 5 }, ctx);
 
     expect(result.tags).toHaveLength(0);
     expect(getEnrichment(ctx).truncated).toBeUndefined();
@@ -811,10 +814,7 @@ describe('off_browse_taxonomy', () => {
   it('does not signal truncation when all filtered matches fit under the limit', async () => {
     // Bug #4: labels + "gluten" yields fewer than `limit` matches; every match was returned,
     // so truncation must not fire even though the full labels facet is larger.
-    const result = await offBrowseTaxonomyTool.handler(
-      { facet: 'labels', search: 'gluten', limit: 5 },
-      ctx,
-    );
+    const result = await browse({ facet: 'labels', search: 'gluten', limit: 5 }, ctx);
 
     expect(result.tags.length).toBeGreaterThan(0);
     expect(result.tags.length).toBeLessThan(5);
@@ -824,10 +824,7 @@ describe('off_browse_taxonomy', () => {
   it('signals truncation when filtered matches exceed the limit', async () => {
     // Regression guard for the genuinely-capped case: labels + "no" matches several entries
     // (a strict subset of the facet); capping at 3 drops matches, so truncation must fire.
-    const result = await offBrowseTaxonomyTool.handler(
-      { facet: 'labels', search: 'no', limit: 3 },
-      ctx,
-    );
+    const result = await browse({ facet: 'labels', search: 'no', limit: 3 }, ctx);
 
     expect(result.tags).toHaveLength(3);
     const enrichment = getEnrichment(ctx);
@@ -845,10 +842,7 @@ describe('off_browse_taxonomy', () => {
       { id: 'en:cheese-spreads', text: 'Cheese spreads' },
     ]);
 
-    const result = await offBrowseTaxonomyTool.handler(
-      { facet: 'categories', search: 'cheese', limit: 2 },
-      ctx,
-    );
+    const result = await browse({ facet: 'categories', search: 'cheese', limit: 2 }, ctx);
 
     expect(result.tags).toHaveLength(2);
     expect(getEnrichment(ctx).truncated).toBe(true);
@@ -857,7 +851,7 @@ describe('off_browse_taxonomy', () => {
   it('signals truncation for an unfiltered browse that exceeds the limit', async () => {
     // No search term: the whole offline sample is the match set, so a page smaller than it
     // still truncates. The fix must not suppress genuine truncation.
-    const result = await offBrowseTaxonomyTool.handler({ facet: 'categories', limit: 5 }, ctx);
+    const result = await browse({ facet: 'categories', limit: 5 }, ctx);
 
     expect(result.tags).toHaveLength(5);
     expect(getEnrichment(ctx).truncated).toBe(true);
@@ -869,11 +863,8 @@ describe('off_browse_taxonomy', () => {
   it('search matches against both id and name fields', async () => {
     // Design: "case-insensitive substring match against tag ID or display name"
     // "Lecithin" is part of the name "E322 Lecithins" but not in the ID "en:e322"
-    const byName = await offBrowseTaxonomyTool.handler(
-      { facet: 'additives', search: 'Lecithin', limit: 10 },
-      ctx,
-    );
-    const byId = await offBrowseTaxonomyTool.handler(
+    const byName = await browse({ facet: 'additives', search: 'Lecithin', limit: 10 }, ctx);
+    const byId = await browse(
       { facet: 'additives', search: 'e322', limit: 10 },
       createMockContext(),
     );
@@ -897,10 +888,7 @@ describe('off_browse_taxonomy', () => {
         // A non-canonical ID is not an error anywhere — it is a filter that matches nothing and
         // reports the zero as exact — so canonicality is pinned against the dump-derived fixture
         // rather than left to a live call.
-        const result = await offBrowseTaxonomyTool.handler(
-          { facet, limit: 100 },
-          createMockContext(),
-        );
+        const result = await browse({ facet, limit: 100 }, createMockContext());
         const ids = result.tags.map((t) => t.id);
 
         expect(new Set(ids).size).toBe(ids.length);
@@ -911,10 +899,7 @@ describe('off_browse_taxonomy', () => {
     it.each(openFacets)(
       '%s: format() renders exactly the IDs structuredContent carries',
       async (facet) => {
-        const result = await offBrowseTaxonomyTool.handler(
-          { facet, limit: 100 },
-          createMockContext(),
-        );
+        const result = await browse({ facet, limit: 100 }, createMockContext());
         const text = firstText(offBrowseTaxonomyTool.format!(result));
 
         expect(result.tags.length).toBe(CANONICAL_TAG_IDS[facet].length);
@@ -925,13 +910,10 @@ describe('off_browse_taxonomy', () => {
     it('resolves "shellfish" to en:crustaceans and "tree nuts" to en:nuts', async () => {
       // allergens_tags=en:shellfish matched 16 products against 11,611 for en:crustaceans; the
       // human term has to keep reaching the entry now that the ID is the canonical one.
-      const shellfish = await offBrowseTaxonomyTool.handler(
-        { facet: 'allergens', search: 'shellfish', limit: 20 },
-        ctx,
-      );
+      const shellfish = await browse({ facet: 'allergens', search: 'shellfish', limit: 20 }, ctx);
       expect(shellfish.tags.map((t) => t.id)).toEqual(['en:crustaceans']);
 
-      const treeNuts = await offBrowseTaxonomyTool.handler(
+      const treeNuts = await browse(
         { facet: 'allergens', search: 'tree nuts', limit: 20 },
         createMockContext(),
       );
@@ -954,13 +936,10 @@ describe('off_browse_taxonomy', () => {
     it('collapses the synonym rows onto one entry per canonical key', async () => {
       // en:gluten-free and en:no-gluten-containing-ingredients both resolve to en:no-gluten;
       // en:palm-oil-free and en:without-palm-oil both to en:no-palm-oil. Each must appear once.
-      const gluten = await offBrowseTaxonomyTool.handler(
-        { facet: 'labels', search: 'gluten', limit: 20 },
-        ctx,
-      );
+      const gluten = await browse({ facet: 'labels', search: 'gluten', limit: 20 }, ctx);
       expect(gluten.tags.map((t) => t.id)).toEqual(['en:no-gluten']);
 
-      const palm = await offBrowseTaxonomyTool.handler(
+      const palm = await browse(
         { facet: 'labels', search: 'palm', limit: 20 },
         createMockContext(),
       );
@@ -975,10 +954,7 @@ describe('off_browse_taxonomy', () => {
       } as const;
 
       for (const facet of openFacets) {
-        const result = await offBrowseTaxonomyTool.handler(
-          { facet, limit: 100 },
-          createMockContext(),
-        );
+        const result = await browse({ facet, limit: 100 }, createMockContext());
         const ids = result.tags.map((t) => t.id);
         for (const id of retired[facet]) expect(ids).not.toContain(id);
       }
@@ -1023,10 +999,7 @@ describe('off_browse_taxonomy', () => {
     it('puts en:lentils first and keeps the rest of the live order', async () => {
       stubAutocompleteBySize(lentilOptions);
 
-      const result = await offBrowseTaxonomyTool.handler(
-        { facet: 'categories', search: 'lentil', limit: 20 },
-        ctx,
-      );
+      const result = await browse({ facet: 'categories', search: 'lentil', limit: 20 }, ctx);
 
       expect(result.tags.map((t) => t.id)).toEqual([
         'en:lentils',
@@ -1048,10 +1021,7 @@ describe('off_browse_taxonomy', () => {
       // received it — reordering what arrived could not reach it.
       stubAutocompleteBySize(chickpeaOptions);
 
-      const result = await offBrowseTaxonomyTool.handler(
-        { facet: 'categories', search: 'chickpea', limit: 2 },
-        ctx,
-      );
+      const result = await browse({ facet: 'categories', search: 'chickpea', limit: 2 }, ctx);
 
       expect(result.tags.map((t) => t.id)).toEqual(['en:chickpeas', 'en:chickpea-crisps']);
       // The two dropped suggestions are disclosed, not silently cut.
@@ -1065,7 +1035,7 @@ describe('off_browse_taxonomy', () => {
         { id: 'en:sparkling-water-drinks', text: 'Sparkling water drinks' },
         { id: 'en:sparkling-waters', text: 'Sparkling waters' },
       ]);
-      const multiWord = await offBrowseTaxonomyTool.handler(
+      const multiWord = await browse(
         { facet: 'categories', search: 'Sparkling Water', limit: 10 },
         ctx,
       );
@@ -1079,7 +1049,7 @@ describe('off_browse_taxonomy', () => {
         { id: 'en:peach-jams', text: 'Peach jams' },
         { id: 'en:peaches', text: 'Peaches' },
       ]);
-      const esPlural = await offBrowseTaxonomyTool.handler(
+      const esPlural = await browse(
         { facet: 'categories', search: 'peach', limit: 10 },
         createMockContext(),
       );
@@ -1092,10 +1062,7 @@ describe('off_browse_taxonomy', () => {
         { id: 'en:red-lentils', text: 'Red lentils' },
       ]);
 
-      const result = await offBrowseTaxonomyTool.handler(
-        { facet: 'categories', search: 'lentil', limit: 10 },
-        ctx,
-      );
+      const result = await browse({ facet: 'categories', search: 'lentil', limit: 10 }, ctx);
 
       expect(result.tags.map((t) => t.id)).toEqual(['en:lentil-soups', 'en:red-lentils']);
     });
@@ -1107,10 +1074,7 @@ describe('off_browse_taxonomy', () => {
         { id: 'en:cherry-tomatoes', text: 'Cherry tomatoes' },
       ]);
 
-      const result = await offBrowseTaxonomyTool.handler(
-        { facet: 'categories', search: 'tomato', limit: 10 },
-        ctx,
-      );
+      const result = await browse({ facet: 'categories', search: 'tomato', limit: 10 }, ctx);
 
       expect(result.tags.map((t) => t.id)).toEqual([
         'en:tomato-sauces',
@@ -1128,10 +1092,7 @@ describe('off_browse_taxonomy', () => {
         { id: 'en:whole-milks', text: 'Whole milks' },
       ]);
 
-      const result = await offBrowseTaxonomyTool.handler(
-        { facet: 'categories', search: 'milk', limit: 10 },
-        ctx,
-      );
+      const result = await browse({ facet: 'categories', search: 'milk', limit: 10 }, ctx);
 
       expect(result.tags.map((t) => t.id)).toEqual([
         'en:milks',
@@ -1151,10 +1112,7 @@ describe('off_browse_taxonomy', () => {
         { id: 'en:lentil', text: 'Lentil' },
       ]);
 
-      const result = await offBrowseTaxonomyTool.handler(
-        { facet: 'categories', search: 'lentil', limit: 10 },
-        ctx,
-      );
+      const result = await browse({ facet: 'categories', search: 'lentil', limit: 10 }, ctx);
 
       expect(result.tags.map((t) => t.id)).toEqual(['en:lentil', 'en:lentils', 'en:lentil-soups']);
     });
@@ -1335,7 +1293,7 @@ describe('off_browse_taxonomy', () => {
         expect(structured.tags[0]?.id).toBe(tag);
         // Nothing was added or dropped: the match count the cut names is unchanged.
         expect(structured.notice).toContain(
-          `The term matched ${matched} tags, and these are the first ${limit}.`,
+          `This page holds 1 to ${limit} of the ${matched} tags the term matched.`,
         );
         const firstRow = contractText(result)
           .split('\n')
@@ -1352,10 +1310,7 @@ describe('off_browse_taxonomy', () => {
     it('moves only the confirmed tag: milk keeps the rest of the embedded block, then the live matches in upstream order', async () => {
       stubCaptured('milk');
 
-      const result = await offBrowseTaxonomyTool.handler(
-        { facet: 'categories', search: 'milk', limit: 200 },
-        ctx,
-      );
+      const result = await browse({ facet: 'categories', search: 'milk', limit: 200 }, ctx);
 
       const live = LIVE.milk.map(([id]) => id).filter((id) => id !== 'en:milks');
       expect(result.tags.map((t) => t.id)).toEqual([
@@ -1391,10 +1346,7 @@ describe('off_browse_taxonomy', () => {
       async (search, embedded) => {
         stubCaptured(search);
 
-        const result = await offBrowseTaxonomyTool.handler(
-          { facet: 'categories', search, limit: 200 },
-          ctx,
-        );
+        const result = await browse({ facet: 'categories', search, limit: 200 }, ctx);
 
         const sampled: readonly string[] = embedded;
         const live = LIVE[search].map(([id]) => id).filter((id) => !sampled.includes(id));
@@ -1488,7 +1440,9 @@ describe('off_browse_taxonomy', () => {
           notice?: string;
         };
         expect(structured.tags.map((t) => t.id)).toEqual(['en:plant-based-milk-alternatives']);
-        expect(structured.notice).toContain('The term matched 2 tags, and these are the first 1.');
+        expect(structured.notice).toContain(
+          'This page holds 1 to 1 of the 2 tags the term matched.',
+        );
         expect(contractText(result)).toContain(ROW);
       });
 
@@ -1785,32 +1739,34 @@ describe('off_browse_taxonomy', () => {
     expect(() => getTaxonomyService()).not.toThrow();
   });
 
-  // ── #57, #70: a limit above 200 returns the first 200 ────────────────────
+  // ── #57, #70, #121: a limit above 2,000 is served at 2,000 ────────────────
 
-  describe('limit above the per-call cap (#57)', () => {
-    /** `count` live suggestions for "zork", a term the offline sample holds nothing for. */
-    function stubZorkMatches(count: number): void {
-      stubWholeAnswer(
-        Array.from({ length: count }, (_, i) => ({ id: `en:zork-${i}`, text: `Zork ${i}` })),
-      );
-    }
+  /** `count` live suggestions for "zork", a term the offline sample holds nothing for. */
+  function stubZorkMatches(count: number): void {
+    stubWholeAnswer(
+      Array.from({ length: count }, (_, i) => ({ id: `en:zork-${i}`, text: `Zork ${i}` })),
+    );
+  }
 
-    /** The truncation and notice keys a complete answer must not carry. */
-    const TRUNCATION_KEYS = ['truncated', 'shown', 'cap', 'notice'] as const;
+  /** What a page carries on `structuredContent`, every field but the tags optional. */
+  type Page = {
+    tags: { id: string; name: string }[];
+    matched?: number;
+    next_offset?: number;
+    notice?: string;
+  } & Record<string, unknown>;
 
-    it.each([201, 10_000, 1e21])('serves limit %d rather than refusing it', async (limit) => {
-      stubZorkMatches(3);
+  /** One call through the contract, as its structured page and its text. */
+  async function call(input: Record<string, unknown>): Promise<{ page: Page; text: string }> {
+    const result = await runToolContract(offBrowseTaxonomyTool, input as never);
+    expect(result.isError, contractText(result)).toBeFalsy();
+    return { page: result.structuredContent as Page, text: contractText(result) };
+  }
 
-      const result = await runToolContract(offBrowseTaxonomyTool, {
-        facet: 'categories',
-        search: 'zork',
-        limit,
-      });
+  /** The truncation and notice keys a complete answer must not carry. */
+  const TRUNCATION_KEYS = ['truncated', 'shown', 'cap', 'notice'] as const;
 
-      expect(result.isError).toBeFalsy();
-      expect((result.structuredContent as { tags: unknown[] }).tags).toHaveLength(3);
-    });
-
+  describe('limit and its 2,000 cap (#57, #121)', () => {
     // 20.000000000000004 sits inside multipleOf's float tolerance, which alone would pass it.
     it.each([0, -1, 1.5, 20.000000000000004])(
       'refuses limit %d before any lookup',
@@ -1853,55 +1809,87 @@ describe('off_browse_taxonomy', () => {
         minimum: 1,
         multipleOf: 1,
         default: 20,
+        description: expect.stringContaining('a larger limit is served at 2000'),
       });
       expect(properties?.limit).not.toHaveProperty('maximum');
     });
 
-    it('returns the first 200 of 250 matches for limit 500, naming both on both surfaces', async () => {
-      stubZorkMatches(250);
+    it.each([2001, 1e21])(
+      'says limit %d was served at 2000 when every match fits, with no truncation fields',
+      async (limit) => {
+        stubZorkMatches(313);
 
-      const result = await runToolContract(offBrowseTaxonomyTool, {
-        facet: 'categories',
-        search: 'zork',
-        limit: 500,
-      });
+        const { page, text } = await call({ facet: 'categories', search: 'zork', limit });
 
-      const structured = result.structuredContent as {
-        tags: { id: string }[];
-        notice?: string;
-      } & Record<string, unknown>;
-      expect(structured.tags).toHaveLength(200);
-      expect(structured.tags[199]?.id).toBe('en:zork-199');
-      expect(structured).toMatchObject({ truncated: true, shown: 200, cap: 200 });
-      expect(structured.notice).toBe(
-        'limit 500 is above the 200 tags one call returns; the term matched 250 tags, and these are the first 200. Narrow the search term with a more specific word to bring the tag you need into the first 200 — there is no offset to page past them.',
-      );
-      // Still one lookup, for the whole answer, not sized to the limit.
-      expect(global.fetch).toHaveBeenCalledOnce();
-      expect(fetchedUrl().searchParams.get('size')).toBe('2000');
-      const text = contractText(result);
-      expect(text).toContain('## categories (200 entries)');
-      expect(text).toContain('limit 500 is above the 200 tags one call returns');
+        const notice = `limit ${limit} is above the 2000 tags one call returns, so this call was served at limit 2000.`;
+        expect(page.tags).toHaveLength(313);
+        expect(page.matched).toBe(313);
+        expect(page.notice).toBe(notice);
+        for (const key of ['truncated', 'shown', 'cap', 'next_offset']) {
+          expect(page).not.toHaveProperty(key);
+        }
+        expect(text).toContain(`> ${notice}`);
+        // Still one lookup, for the whole answer, not sized to the limit.
+        expect(global.fetch).toHaveBeenCalledOnce();
+        expect(fetchedUrl().searchParams.get('size')).toBe('2000');
+      },
+    );
+
+    it('logs a limit served at 2000 through the shared count module, and no other', async () => {
+      stubZorkMatches(3);
+      const info = vi.spyOn(ctx.log, 'info');
+      const served = () => info.mock.calls.filter(([, data]) => data && 'served' in data);
+
+      await browse({ facet: 'categories', search: 'zork', limit: 2000 }, ctx);
+      expect(served()).toEqual([]);
+
+      await browse({ facet: 'categories', search: 'zork', limit: 2001 }, ctx);
+      expect(served()).toEqual([
+        [expect.any(String), { tool: 'off_browse_taxonomy', requested: 2001, served: 2000 }],
+      ]);
     });
 
-    it('names 201 when one over the cap cuts matches', async () => {
-      stubZorkMatches(201);
+    it('joins the served limit to the next page when 2000 cuts matches, and that page ends the list', async () => {
+      // Two sample entries the answer lacks, then 1,999 live ones, the most an answer holds without
+      // reaching the size a lookup asks for: 2,001 matches.
+      stubWholeAnswer(
+        Array.from({ length: 1999 }, (_, i) => ({ id: `en:cheese-${i}`, text: `Cheese ${i}` })),
+      );
+      const input = { facet: 'categories', search: 'cheese', limit: 5000 };
+      const served =
+        'limit 5000 is above the 2000 tags one call returns, so this call was served at limit 2000.';
 
-      const result = await runToolContract(offBrowseTaxonomyTool, {
-        facet: 'categories',
-        search: 'zork',
-        limit: 201,
+      const first = await call(input);
+      expect(first.page.tags).toHaveLength(2000);
+      expect(first.page).toMatchObject({
+        matched: 2001,
+        next_offset: 2000,
+        truncated: true,
+        shown: 2000,
+        cap: 2000,
+        notice: `${served} This page holds 1 to 2000 of the 2001 tags the term matched. Pass offset 2000 for the next page, or narrow the search term with a more specific word.`,
       });
+      expect(first.text).toContain(`> ${served} This page holds 1 to 2000 of the 2001 tags`);
 
-      expect(result.isError).toBeFalsy();
-      const structured = result.structuredContent as {
-        tags: unknown[];
-        notice?: string;
-      } & Record<string, unknown>;
-      expect(structured.tags).toHaveLength(200);
-      expect(structured).toMatchObject({ truncated: true, shown: 200, cap: 200 });
-      expect(structured.notice).toContain('limit 201 is above the 200 tags one call returns');
-      expect(structured.notice).toContain('the term matched 201 tags');
+      const last = await call({ ...input, offset: 2000 });
+      expect(last.page.tags.map((tag) => tag.id)).toEqual(['en:cheese-1998']);
+      expect(last.page).toMatchObject({ matched: 2001, notice: served });
+      for (const key of ['truncated', 'next_offset']) expect(last.page).not.toHaveProperty(key);
+    });
+
+    it("joins the served limit to the service's own caveat", async () => {
+      const served =
+        'limit 2001 is above the 2000 tags one call returns, so this call was served at limit 2000.';
+
+      const listing = await call({ facet: 'labels', limit: 2001 });
+      expect(listing.page.tags).toHaveLength(25);
+      expect(listing.page.notice).toBe(
+        `${served} This is this server's offline labels sample (25 entries), not the Open Food Facts labels taxonomy, which is far larger and cannot be listed in full — pass a search term to resolve one against the live vocabulary.`,
+      );
+      expect(listing.text).toContain(`> ${served} This is this server's offline labels sample`);
+
+      const miss = await call({ facet: 'labels', search: 'zork', limit: 2001 });
+      expect(miss.page.notice).toMatch(/served at limit 2000\. No labels tag matched "zork" /);
     });
 
     it.each([
@@ -1909,121 +1897,469 @@ describe('off_browse_taxonomy', () => {
       { limit: 20, matches: 10 },
       { limit: 150, matches: 114 },
       { limit: 200, matches: 200 },
-      { limit: 201, matches: 200 },
-      { limit: 10_000, matches: 150 },
+      { limit: 313, matches: 313 },
+      { limit: 2000, matches: 1999 },
     ])(
       'adds no truncation fields for limit $limit when all $matches matches fit',
       async ({ limit, matches }) => {
         stubZorkMatches(matches);
 
-        const result = await runToolContract(offBrowseTaxonomyTool, {
-          facet: 'categories',
-          search: 'zork',
-          limit,
-        });
+        const { page } = await call({ facet: 'categories', search: 'zork', limit });
 
-        const structured = result.structuredContent as { tags: unknown[] } & Record<
-          string,
-          unknown
-        >;
-        expect(structured.tags).toHaveLength(matches);
-        for (const key of TRUNCATION_KEYS) expect(structured).not.toHaveProperty(key);
+        expect(page.tags).toHaveLength(matches);
+        expect(page.matched).toBe(matches);
+        for (const key of [...TRUNCATION_KEYS, 'next_offset']) {
+          expect(page).not.toHaveProperty(key);
+        }
       },
     );
 
-    it('points at a narrower term, not a larger limit, when the cap cuts matches at limit 200', async () => {
-      // A larger limit returns these same 200 tags, so "raise the cap" is a call that cannot bring
-      // the 201st match forward; only a narrower term can.
-      stubZorkMatches(209);
-
-      const result = await runToolContract(offBrowseTaxonomyTool, {
-        facet: 'categories',
-        search: 'zork',
-        limit: 200,
-      });
-
-      const structured = result.structuredContent as { notice?: string } & Record<string, unknown>;
-      expect(structured).toMatchObject({ truncated: true, shown: 200, cap: 200 });
-      expect(structured.notice).toBe(
-        'The term matched 209 tags, and these are the first 200. Narrow the search term with a more specific word to bring the tag you need into the first 200 — there is no offset to page past them.',
-      );
-    });
-
     it.each([
+      { matches: 30, limit: 20, next: 'Pass offset 20 for the next page' },
       {
-        label: 'every match fits in a raised limit',
-        matches: 30,
-        notice:
-          'The term matched 30 tags, and these are the first 20. Raise limit to 30 to list them all, or narrow the search term with a more specific word.',
-      },
-      {
-        label: 'more matched than one call returns',
-        matches: 250,
-        notice:
-          'The term matched 250 tags, and these are the first 20. Raise limit to 200 for the first 200, or narrow the search term with a more specific word.',
+        matches: 313,
+        limit: 20,
+        next: 'Pass offset 20 for the next page (limit 293 there lists the rest)',
       },
     ])(
-      'names the match count and a real next step when limit 20 cuts matches and $label',
-      async ({ matches, notice }) => {
-        // The framework default ("Raise the cap or narrow with filters") names filters this tool
-        // does not have.
+      'names the next page when limit $limit cuts $matches matches, on both surfaces',
+      async ({ matches, limit, next }) => {
         stubZorkMatches(matches);
 
-        const result = await runToolContract(offBrowseTaxonomyTool, {
-          facet: 'categories',
-          search: 'zork',
-          limit: 20,
-        });
+        const { page, text } = await call({ facet: 'categories', search: 'zork', limit });
 
-        expect(result.structuredContent).toMatchObject({
+        const notice = `This page holds 1 to ${limit} of the ${matches} tags the term matched. ${next}, or narrow the search term with a more specific word.`;
+        expect(page).toMatchObject({
+          matched: matches,
+          next_offset: limit,
           truncated: true,
-          shown: 20,
-          cap: 20,
+          shown: limit,
+          cap: limit,
           notice,
         });
-        const text = contractText(result);
-        expect(text).toContain(notice);
+        expect(text).toContain(
+          `> This page holds 1 to ${limit} of the ${matches} tags the term matched.`,
+        );
+        // The framework default ("Raise the cap or narrow with filters") names filters this tool
+        // does not have.
         expect(text).not.toContain('narrow with filters');
       },
     );
 
-    it('names the listing size, and no search term, when a small limit cuts a closed facet', async () => {
-      const result = await runToolContract(offBrowseTaxonomyTool, {
-        facet: 'nova_groups',
-        limit: 2,
-      });
+    it('offers 2000 as the longer page when more than that remain', async () => {
+      stubWholeAnswer(
+        Array.from({ length: 2000 }, (_, i) => ({ id: `en:milk-${i}`, text: `Milk ${i}` })),
+      );
 
-      const structured = result.structuredContent as { notice?: string } & Record<string, unknown>;
-      expect(structured).toMatchObject({ truncated: true, shown: 2, cap: 2, total_in_facet: 4 });
-      expect(structured.notice).toBe(
-        'The listing holds 4 tags, and these are the first 2. Raise limit to 4 to list them all.',
+      // Three sample entries join the 2,000 live ones.
+      const { page } = await call({ facet: 'categories', search: 'milk', limit: 2 });
+
+      expect(page.matched).toBe(2003);
+      expect(page.notice).toContain(
+        'Pass offset 2 for the next page (limit 2000 there lists the next 2000)',
+      );
+    });
+
+    it('names the listing, and no search term, when a small limit cuts a closed facet', async () => {
+      const { page } = await call({ facet: 'nova_groups', limit: 2 });
+
+      expect(page).toMatchObject({
+        truncated: true,
+        shown: 2,
+        cap: 2,
+        total_in_facet: 4,
+        matched: 4,
+        next_offset: 2,
+      });
+      expect(page.notice).toBe(
+        'This page holds 1 to 2 of the 4 tags in the listing. Pass offset 2 for the next page.',
       );
       expect(global.fetch).not.toHaveBeenCalled();
     });
 
-    it('keeps the offline-sample caveat after the cut guidance on an unfiltered browse', async () => {
-      const result = await runToolContract(offBrowseTaxonomyTool, {
-        facet: 'categories',
-        limit: 5,
+    it('keeps the offline-sample caveat after the paging guidance on an unfiltered browse', async () => {
+      const { page } = await call({ facet: 'categories', limit: 5 });
+
+      expect(page.notice).toMatch(
+        /^This page holds 1 to 5 of the 73 tags in the listing\. Pass offset 5 for the next page \(limit 68 there lists the rest\)\. This is this server's offline categories sample/,
+      );
+    });
+
+    it('names the cap and the way past it in the descriptions', () => {
+      const { limit, offset } = offBrowseTaxonomyTool.input.shape;
+      const { notice, cap } = offBrowseTaxonomyTool.enrichment ?? {};
+      expect(limit.description).toContain('next_offset');
+      expect(offset.description).toContain('start over at offset 0');
+      expect(cap?.description).toBe('The limit that was applied — at most 2000.');
+      for (const { description } of [limit, offset, ...(notice ? [notice] : [])]) {
+        expect(description).not.toMatch(/no offset|\b200\b/);
+      }
+    });
+
+    describe('with OFF_CLAMP_LIMITS=false', () => {
+      beforeEach(() => {
+        config.clampLimits = false;
+      });
+      afterEach(() => {
+        config.clampLimits = true;
       });
 
-      const notice = String((result.structuredContent as Record<string, unknown>).notice);
-      expect(notice).toMatch(
-        /^The listing holds \d+ tags, and these are the first 5\. Raise limit to \d+ to list them all\. This is this server's offline categories sample/,
+      it('advertises 2000 as the maximum', () => {
+        const { properties } = z.toJSONSchema(offBrowseTaxonomyTool.input, { io: 'input' });
+
+        expect(properties?.limit).toMatchObject({ type: 'number', maximum: 2000 });
+        expect(properties?.limit).toMatchObject({
+          description: expect.not.stringContaining('served'),
+        });
+      });
+
+      it('refuses limit 2001 before any lookup, naming the cap on both surfaces', async () => {
+        const result = await runToolContract(offBrowseTaxonomyTool, {
+          facet: 'categories',
+          search: 'zork',
+          limit: 2001,
+        });
+
+        const message =
+          'Send limit as 2000 or less, the most tags one call returns, and pass offset for the tags after them.';
+        expect(result.isError).toBe(true);
+        expect(JSON.stringify(result.structuredContent)).toContain(message);
+        expect(contractText(result)).toContain(message);
+        expect(global.fetch).not.toHaveBeenCalled();
+      });
+
+      it('serves limit 2000 with no notice', async () => {
+        stubZorkMatches(313);
+
+        const { page } = await call({ facet: 'categories', search: 'zork', limit: 2000 });
+
+        expect(page.tags).toHaveLength(313);
+        expect(page).not.toHaveProperty('notice');
+      });
+    });
+  });
+
+  // ── #121: paging a term's matches ────────────────────────────────────────
+
+  describe('offset (#121)', () => {
+    /** Runs a call to settlement with a failing lookup's backoff collapsed onto fake timers. */
+    async function callSettled(input: Record<string, unknown>) {
+      vi.useFakeTimers();
+      try {
+        const pending = call(input);
+        pending.catch(() => undefined);
+        await vi.runAllTimersAsync();
+        return await pending;
+      } finally {
+        vi.useRealTimers();
+      }
+    }
+
+    /** Every page from offset 0, following `next_offset` until a page carries none. */
+    async function walk(input: Record<string, unknown>): Promise<Page[]> {
+      const pages: Page[] = [];
+      let offset: number | undefined;
+      do {
+        const { page } = await call({ ...input, ...(offset !== undefined && { offset }) });
+        pages.push(page);
+        offset = page.next_offset;
+      } while (offset !== undefined && pages.length < 50);
+      return pages;
+    }
+
+    const idsOf = (pages: Page[]) => pages.flatMap((page) => page.tags.map((tag) => tag.id));
+
+    it('walks 313 matches at limit 200 as 200 then 113 distinct tags, on both surfaces', async () => {
+      stubZorkMatches(313);
+      const input = { facet: 'ingredients', search: 'zork', limit: 200 };
+
+      const first = await call(input);
+      expect(first.page.tags).toHaveLength(200);
+      expect(first.page).toMatchObject({ matched: 313, next_offset: 200, truncated: true });
+      expect(first.text).toContain('## ingredients (200 entries)');
+      expect(first.text).toContain('Matched: 313. Next page: offset 200.');
+
+      const second = await call({ ...input, offset: 200 });
+      expect(second.page.tags).toHaveLength(113);
+      expect(second.page.matched).toBe(313);
+      for (const key of [...TRUNCATION_KEYS, 'next_offset']) {
+        expect(second.page).not.toHaveProperty(key);
+      }
+      expect(second.text).toContain('Matched: 313.');
+      expect(second.text).not.toContain('Next page');
+
+      expect(idsOf([first.page, second.page])).toEqual(
+        Array.from({ length: 313 }, (_, i) => `en:zork-${i}`),
+      );
+      // One lookup a page, of the same term.
+      expect(vi.mocked(global.fetch).mock.calls).toHaveLength(2);
+      expect(fetchedUrl(1).href).toBe(fetchedUrl(0).href);
+    });
+
+    it.each([1, 2, 3, 7, 20])(
+      'reaches every match once, in one ranking, at limit %d',
+      async (limit) => {
+        stubAutocomplete([
+          { id: 'en:milk-chocolates', text: 'Milk chocolates' },
+          { id: 'en:milks', text: 'Milks' },
+          // Held by the sample too, so it is listed once, in the sample's place.
+          { id: 'en:fermented-milk-products', text: 'Milk products, fermented' },
+          { id: 'en:whole-milks', text: 'Whole milks' },
+        ]);
+
+        const pages = await walk({ facet: 'categories', search: 'milk', limit });
+
+        expect(idsOf(pages)).toEqual([
+          'en:milks',
+          'en:fermented-milk-products',
+          'en:plant-based-milk-alternatives',
+          'en:milk-chocolates',
+          'en:whole-milks',
+        ]);
+        expect(pages).toHaveLength(Math.ceil(5 / limit));
+        expect(new Set(pages.map((page) => page.matched))).toEqual(new Set([5]));
+      },
+    );
+
+    it('names the place and the longer page from the middle of a list', async () => {
+      stubZorkMatches(313);
+
+      const { page } = await call({
+        facet: 'categories',
+        search: 'zork',
+        limit: 20,
+        offset: 20,
+      });
+
+      expect(page.notice).toBe(
+        'This page holds 21 to 40 of the 313 tags the term matched. Pass offset 40 for the next page (limit 273 there lists the rest), or narrow the search term with a more specific word.',
       );
     });
 
-    it('says what happens above the cap in the limit description', () => {
-      expect(offBrowseTaxonomyTool.input.shape.limit.description).toMatch(
-        /at most 200: a larger value returns the first 200/,
+    it('lists entries 21 to 40 of the reference list without a request', async () => {
+      const { page } = await call({ facet: 'categories', offset: 20 });
+
+      expect(page.tags.map((tag) => tag.id)).toEqual([
+        'en:jams',
+        'en:legumes',
+        'en:margarines',
+        'en:meats',
+        'en:milks',
+        'en:mineral-waters',
+        'en:nuts',
+        'en:vegetable-oils',
+        'en:pastas',
+        'en:pastries',
+        'en:plant-based-milk-alternatives',
+        'en:meals',
+        'en:rices',
+        'en:sauces',
+        'en:snacks',
+        'en:soft-drinks',
+        'en:soups',
+        'en:spreads',
+        'en:sugars',
+        'en:sweetened-beverages',
+      ]);
+      expect(page).toMatchObject({ matched: 73, next_offset: 40 });
+      expect(page.notice).toContain('offline categories sample');
+      expect(global.fetch).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      {
+        input: { facet: 'ingredients', search: 'zork', offset: 313 },
+        matched: 313,
+        notice: 'Offset 313 is past the end of the 313 tags the term matched.',
+      },
+      {
+        input: { facet: 'nutrition_grades', search: 'E', offset: 1 },
+        matched: 1,
+        notice: 'Offset 1 is past the end of the 1 tag the term matched.',
+      },
+      {
+        input: { facet: 'nova_groups', offset: 4 },
+        matched: 4,
+        notice: 'Offset 4 is past the end of the 4 tags in the listing.',
+      },
+      {
+        input: { facet: 'allergens', offset: 500 },
+        matched: 14,
+        notice:
+          "Offset 500 is past the end of the 14 tags in the listing. This is this server's offline allergens sample (14 entries), not the Open Food Facts allergens taxonomy, which is far larger and cannot be listed in full — pass a search term to resolve one against the live vocabulary.",
+      },
+    ])(
+      'answers an offset past the end with the total, on both surfaces: $input',
+      async ({ input, matched, notice }) => {
+        stubZorkMatches(313);
+
+        const { page, text } = await call(input);
+
+        expect(page.tags).toEqual([]);
+        expect(page).toMatchObject({ matched, notice });
+        for (const key of ['truncated', 'shown', 'cap', 'next_offset']) {
+          expect(page).not.toHaveProperty(key);
+        }
+        expect(text).toContain(`Matched: ${matched}.`);
+        expect(text).toContain('No tags returned for this query.');
+        expect(text).toContain(`> ${notice}`);
+      },
+    );
+
+    it('keeps the no-match notice alone at an offset of a term that matches nothing', async () => {
+      const { page } = await call({ facet: 'labels', search: 'zork', offset: 20 });
+
+      expect(page).toMatchObject({ tags: [], matched: 0 });
+      expect(page.notice).toMatch(/^No labels tag matched "zork" /);
+    });
+
+    it('shows another match count when the list changed between two pages', async () => {
+      const input = { facet: 'ingredients', search: 'zork', limit: 200 };
+      stubZorkMatches(313);
+      const first = await call(input);
+      stubZorkMatches(150);
+      const second = await call({ ...input, offset: first.page.next_offset });
+
+      expect(first.page.matched).toBe(313);
+      expect(second.page).toMatchObject({
+        tags: [],
+        matched: 150,
+        notice: 'Offset 200 is past the end of the 150 tags the term matched.',
+      });
+    });
+
+    /** Every way a lookup settles nothing, as the stub that does it and what its notice names. */
+    const FAILURES = [
+      {
+        cause: 'an outage',
+        fail: () => {
+          global.fetch = vi.fn(async () => mockResponse('unavailable', 503));
+        },
+        names: 'could not be reached or gave no usable answer',
+      },
+      {
+        cause: 'an upstream 429',
+        fail: () => {
+          global.fetch = vi.fn(async () => mockResponse({ detail: 'slow down' }, 429));
+        },
+        names: 'rate-limiting this server',
+      },
+      {
+        cause: 'a vocabulary that answers nothing',
+        fail: stubSilentVocabulary,
+        names: 'it answered nothing, even for',
+      },
+    ];
+
+    describe.each(FAILURES)('a page whose lookup fails by $cause', ({ fail, names }) => {
+      it.each([
+        {
+          label: 'past the sample',
+          offset: 200,
+          tags: [],
+          opens: 'Offset 200 is past the 3 matches in the offline sample.',
+        },
+        {
+          label: 'on the last of the sample',
+          offset: 2,
+          tags: ['en:plant-based-milk-alternatives'],
+          opens: '',
+        },
+      ])('never reads as the end of the list $label', async ({ offset, tags, opens }) => {
+        fail();
+
+        const { page, text } = await callSettled({
+          facet: 'categories',
+          search: 'milk',
+          limit: 200,
+          offset,
+        });
+
+        const open = `This page does not show where the live list ends: repeat this call at offset ${offset} once the lookup answers.`;
+        expect(page.tags.map((tag) => tag.id)).toEqual(tags);
+        expect(page.matched).toBe(3);
+        expect(page).not.toHaveProperty('next_offset');
+        expect(page.notice?.startsWith(opens ? `${opens} ${open} ` : `${open} `), page.notice).toBe(
+          true,
+        );
+        expect(page.notice).toContain(names);
+        expect(page.notice).toContain(
+          `These ${tags.length} result(s) come from this server's offline sample of 73 entries`,
+        );
+        expect(page.notice).not.toContain('past the end');
+        expect(text).toContain(open);
+        expect(text).toContain('offline sample of 73 entries');
+      });
+
+      it.each(['ingredients', 'origins'])(
+        'counts nothing for %s, which has no sample',
+        async (facet) => {
+          fail();
+
+          const { page, text } = await callSettled({
+            facet,
+            search: 'a',
+            limit: 200,
+            offset: 200,
+          });
+
+          expect(page.tags).toEqual([]);
+          for (const key of ['matched', 'next_offset', 'truncated']) {
+            expect(page).not.toHaveProperty(key);
+          }
+          expect(page.notice).toMatch(
+            /^This page does not show where the live list ends: repeat this call at offset 200 once the lookup answers\. /,
+          );
+          expect(page.notice).toContain(names);
+          expect(page.notice).toContain('the empty list does not mean the term has no tag');
+          expect(text).not.toContain('Matched:');
+          expect(text).toContain('does not show where the live list ends');
+        },
       );
     });
 
-    it('moves every figure in the enrichment descriptions with the cap', () => {
-      const { notice, cap } = offBrowseTaxonomyTool.enrichment ?? {};
-      expect(notice?.description).toContain('the only route past the first 200');
-      expect(notice?.description).not.toContain('100');
-      expect(cap?.description).toBe('The limit that was applied — at most 200.');
+    it('pages the sample itself while lookups fail, saying it is the sample', async () => {
+      global.fetch = vi.fn(async () => mockResponse('unavailable', 503));
+      const input = { facet: 'categories', search: 'milk', limit: 1 };
+
+      const first = await callSettled(input);
+      expect(first.page).toMatchObject({ matched: 3, next_offset: 1, truncated: true });
+      expect(first.page.notice).toMatch(
+        /^This page holds 1 to 1 of the 3 matches in the offline sample\. Pass offset 1 for more of the sample\. The live Open Food Facts categories vocabulary could not be reached /,
+      );
+
+      const second = await callSettled({ ...input, offset: 1 });
+      expect(second.page.tags.map((tag) => tag.id)).toEqual(['en:milks']);
+      expect(second.page).toMatchObject({ matched: 3, next_offset: 2 });
+      expect(second.page.notice).toMatch(
+        /^This page holds 2 to 2 of the 3 matches in the offline sample\. Pass offset 2 for more of the sample\. This page does not show where the live list ends: repeat this call at offset 1 once the lookup answers\. /,
+      );
+    });
+
+    it.each([
+      ['origins', 'Open Food Facts cannot list the origins vocabulary without a search term'],
+      [
+        'ingredients',
+        'Open Food Facts cannot list the ingredients vocabulary without a search term',
+      ],
+    ])('asks for a term at any offset of %s, counting nothing', async (facet, opens) => {
+      const { page } = await call({ facet, offset: 40 });
+
+      expect(page.tags).toEqual([]);
+      expect(page.notice?.startsWith(opens), page.notice).toBe(true);
+      expect(page).not.toHaveProperty('matched');
+      expect(global.fetch).not.toHaveBeenCalled();
+    });
+
+    it.each([-1, 1.5])('refuses offset %d before any lookup', async (offset) => {
+      const result = await runToolContract(offBrowseTaxonomyTool, {
+        facet: 'categories',
+        search: 'zork',
+        offset,
+      });
+
+      expect(result.isError).toBe(true);
+      expect(global.fetch).not.toHaveBeenCalled();
     });
   });
 
@@ -2040,9 +2376,6 @@ describe('off_browse_taxonomy', () => {
       if (i === 247) return { id: 'en:e330', text: 'E 330' };
       return { id: `en:zz-${i}`, text: `Filler ${i}` };
     });
-
-    /** Complete answers carry none of these. */
-    const TRUNCATION_KEYS = ['truncated', 'shown', 'cap', 'notice'] as const;
 
     it('finds an additive past the 200th suggestion, with no notice', async () => {
       stubWholeAnswer(ADDITIVE_VOCABULARY);
@@ -2089,9 +2422,7 @@ describe('off_browse_taxonomy', () => {
         search: 'zork',
       });
 
-      expect((result.structuredContent as { notice?: string }).notice).toContain(
-        'The term matched 1313 tags',
-      );
+      expect(result.structuredContent).toMatchObject({ matched: 1313, next_offset: 20 });
     });
 
     it('returns all 114 matches for limit 150, with no truncation fields', async () => {

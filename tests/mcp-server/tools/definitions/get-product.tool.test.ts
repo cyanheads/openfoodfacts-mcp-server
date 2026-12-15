@@ -24,7 +24,11 @@ import {
   type ProductRead,
 } from '@/services/openfoodfacts/openfoodfacts-service.js';
 import type { RawProduct } from '@/services/openfoodfacts/types.js';
-import { ACCEPTED_BARCODES, REJECTED_BARCODES } from '../../../fixtures/barcode-cases.js';
+import {
+  ACCEPTED_BARCODES,
+  REJECTED_BARCODES,
+  SPACED_BARCODES,
+} from '../../../fixtures/barcode-cases.js';
 
 const mockGetProduct = vi.fn();
 const mockGetProductFields = vi.fn();
@@ -217,6 +221,7 @@ describe('off_get_product', () => {
         rateLimitSearch: 100,
         rateLimitTextSearch: 100,
         rateLimitTaxonomy: 100,
+        clampLimits: true,
       }),
     );
     const globalFetch = global.fetch;
@@ -1508,6 +1513,9 @@ describe('off_get_product', () => {
     expect(result.barcode).toBe('030000010402');
     expect(offGetProductTool.output.shape.barcode.description).toMatch(/input/i);
     expect(offGetProductTool.output.shape.barcode.description).toMatch(/echo/i);
+    // The digits, which a spaced input is not (#127).
+    expect(offGetProductTool.output.shape.barcode.description).toMatch(/digits/);
+    expect(offGetProductTool.output.shape.barcode.description).not.toMatch(/unchanged/);
     expect(offGetProductTool.output.shape.barcode.description).not.toMatch(/returned by the API/);
   });
 
@@ -2195,15 +2203,68 @@ describe('off_get_product', () => {
   // ── #46: barcodes Open Food Facts serves are accepted ─────────────────────
 
   describe('barcode input (#46)', () => {
-    it.each(ACCEPTED_BARCODES)('accepts %s', (barcode) => {
-      expect(offGetProductTool.input.safeParse({ barcode }).success).toBe(true);
+    it.each(ACCEPTED_BARCODES)('accepts %s as given', (barcode) => {
+      expect(offGetProductTool.input.parse({ barcode }).barcode).toBe(barcode);
     });
 
     it.each(REJECTED_BARCODES)('rejects %j', (barcode) => {
       expect(offGetProductTool.input.safeParse({ barcode }).success).toBe(false);
     });
 
-    it('sends a 7-digit barcode on and echoes it unchanged, on both surfaces', async () => {
+    // ── #127: a barcode typed as printed, or pasted with invisible characters ──
+
+    it.each(SPACED_BARCODES)('reads a barcode with %s as its digits (#127)', (_, typed, digits) => {
+      expect(offGetProductTool.input.parse({ barcode: typed }).barcode).toBe(digits);
+    });
+
+    it('looks up and names the digits of a spaced barcode, on both surfaces (#127)', async () => {
+      mockGetProduct.mockResolvedValue(liveRead({ product_name: 'Nutella' }));
+
+      const result = await runToolContract(offGetProductTool, { barcode: '3 017620 422003\u200b' });
+
+      expect(result.isError).toBeFalsy();
+      expect(mockGetProduct.mock.calls.map(([barcode]) => barcode)).toEqual(['3017620422003']);
+      expect(result.structuredContent).toMatchObject({ barcode: '3017620422003' });
+      expect(result.content).toMatchObject([
+        { text: expect.stringContaining('**Barcode:** 3017620422003\n') },
+      ]);
+    });
+
+    it('names the digits of a spaced barcode no record holds (#127)', async () => {
+      mockGetProduct.mockResolvedValue(null);
+
+      const result = await runToolContract(offGetProductTool, { barcode: '4 000000 000000' });
+
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          message: 'Barcode 4000000000000 not found in Open Food Facts',
+          data: { reason: 'not_found', barcode: '4000000000000' },
+        },
+      });
+    });
+
+    it('refuses two pasted barcodes as it refuses a letter, sending nothing (#127)', async () => {
+      for (const barcode of ['3017620422003 7622210449283', '3017620422003a']) {
+        const result = await runToolContract(offGetProductTool, { barcode });
+
+        expect(result.isError, barcode).toBe(true);
+        expect(JSON.stringify(result.content), barcode).toContain(
+          'Barcode must be digits only, 4–40 digits long after any leading zeros.',
+        );
+      }
+      expect(mockGetProduct).not.toHaveBeenCalled();
+    });
+
+    it('reads past a long run of spaces between digits in linear time (#127)', () => {
+      // A pattern anchored to the end rescans the run from each space in it: seconds at this size.
+      const barcode = `30${' '.repeat(80_000)}17`;
+      const start = process.threadCpuUsage();
+      expect(offGetProductTool.input.parse({ barcode }).barcode).toBe('3017');
+      const used = process.threadCpuUsage(start);
+      expect((used.user + used.system) / 1000).toBeLessThan(250);
+    });
+
+    it('sends a 7-digit barcode on and echoes it, on both surfaces', async () => {
       mockGetProduct.mockResolvedValue(liveRead({ product_name: 'Short-code product' }));
 
       const result = await runToolContract(offGetProductTool, { barcode: '6035215' });
@@ -2218,13 +2279,6 @@ describe('off_get_product', () => {
       expect(text).toContain('6035215');
     });
 
-    it('refuses a non-digit barcode without contacting the service', async () => {
-      const result = await runToolContract(offGetProductTool, { barcode: '3017620422003a' });
-
-      expect(result.isError).toBe(true);
-      expect(mockGetProduct).not.toHaveBeenCalled();
-    });
-
     it('describes the barcode by the range Open Food Facts accepts', () => {
       const { shape } = offGetProductTool.input as unknown as {
         shape: Record<string, { description?: string }>;
@@ -2232,6 +2286,14 @@ describe('off_get_product', () => {
       expect(shape.barcode?.description).toContain('4–40 digits');
       expect(shape.barcode?.description).not.toMatch(/EAN-13 or UPC|8–14/);
       expect(offGetProductTool.description).not.toMatch(/EAN-13 or UPC/);
+    });
+
+    it('advertises the barcode as a digits-only string with its pattern, byte for byte (#127)', () => {
+      const { properties } = z.toJSONSchema(offGetProductTool.input, { io: 'input' });
+      expect(Object.keys(properties ?? {})).toEqual(['barcode', 'fields']);
+      expect(JSON.stringify(properties?.barcode)).toBe(
+        String.raw`{"type":"string","pattern":"^0*[1-9]\\d{3,39}$","description":"Product barcode, digits only: 4–40 digits after any leading zeros; the barcode of an off_search_products row works as is. Example: \"3017620422003\" (Nutella FR)."}`,
+      );
     });
   });
 
@@ -2976,6 +3038,239 @@ describe('off_get_product', () => {
   });
 
   // ── #59: prepared figures render under their own headings ─────────────────
+
+  describe('nutrient modifiers (#120)', () => {
+    /** 00533522 from the v2 product route, cut to the modified nutrients and two plain ones. */
+    const ESTIMATED: RawProduct = {
+      nutriments: {
+        'added-sugars_100g': 0,
+        'added-sugars_serving': 0,
+        'added-sugars_modifier': '~',
+        'energy-kcal_100g': 32,
+        'energy-kcal_serving': 80,
+        'energy-kj_100g': 137.1,
+        'energy-kj_serving': 343,
+        'energy-kj_modifier': '~',
+        energy_100g: 137.1,
+        energy_serving: 343,
+        energy_modifier: '~',
+        'fruits-vegetables-legumes-estimate-from-ingredients_100g': 25,
+        sugars_100g: 7.7,
+        sugars_serving: 19.2,
+      },
+      serving_size: '250 ml',
+    };
+
+    /** Run the tool on one read and return both surfaces. */
+    async function read(
+      product: RawProduct,
+      input: { fields?: ['nutriments'] } = {},
+    ): Promise<{ nutriments: Record<string, unknown>; text: string; lines: string[] }> {
+      (input.fields ? mockGetProductFields : mockGetProduct).mockResolvedValue(liveRead(product));
+      const result = await runToolContract(offGetProductTool, { barcode: '00533522', ...input });
+      expect(result.isError).toBeFalsy();
+      const { nutriments = {} } = (
+        result.structuredContent as { product: { nutriments?: Record<string, unknown> } }
+      ).product;
+      const text = contractText(result);
+      return { nutriments, text, lines: text.split('\n') };
+    }
+
+    it('returns each estimate of 00533522 with its modifier, values unchanged, on both surfaces', async () => {
+      const { nutriments, lines, text } = await read(ESTIMATED, { fields: ['nutriments'] });
+
+      expect(nutriments).toEqual({
+        energy_kcal_100g: 32,
+        sugars_100g: 7.7,
+        energy_kcal_serving: 80,
+        sugars_serving: 19.2,
+        additional_100g: {
+          added_sugars: { value: 0, unit: 'g' },
+          energy_kj: { value: 137.1, unit: 'kJ' },
+          energy: { value: 137.1, unit: 'kJ' },
+          fruits_vegetables_legumes_estimate_from_ingredients: { value: 25, unit: '%' },
+        },
+        additional_serving: {
+          added_sugars: { value: 0, unit: 'g' },
+          energy_kj: { value: 343, unit: 'kJ' },
+          energy: { value: 343, unit: 'kJ' },
+        },
+        modifiers: { added_sugars: '~', energy_kj: '~', energy: '~' },
+      });
+      // Escaped, so a renderer shows ~0 g and two of them never pair into a strikethrough.
+      expect(lines.filter((line) => line.startsWith('  - added_sugars:'))).toEqual([
+        '  - added_sugars: \\~0 g',
+        '  - added_sugars: \\~0 g',
+      ]);
+      expect(lines.filter((line) => /^ {2}- energy(_kj)?:/.test(line))).toEqual([
+        '  - energy_kj: \\~137.1 kJ',
+        '  - energy: \\~137.1 kJ',
+        '  - energy_kj: \\~343 kJ',
+        '  - energy: \\~343 kJ',
+      ]);
+      expect(text).not.toMatch(/(?<!\\)~/);
+      // Figures with no modifier read as they did.
+      expect(lines).toContain('**Energy:** 32 kcal');
+      expect(lines).toContain('**Sugars:** 7.7g');
+      expect(lines).toContain('**Sugars:** 19.2g');
+      expect(lines).toContain('  - fruits_vegetables_legumes_estimate_from_ingredients: 25 %');
+    });
+
+    it('puts every modifier upstream stores before each named figure it covers', async () => {
+      const { nutriments, lines } = await read({
+        nutriments: {
+          'energy-kcal_100g': 100,
+          'energy-kcal_serving': 50,
+          'energy-kcal_modifier': '~',
+          fat_100g: 0.5,
+          fat_serving: 0.25,
+          fat_modifier: '<',
+          'saturated-fat_100g': 0.1,
+          'saturated-fat_serving': 0.05,
+          'saturated-fat_modifier': '≤',
+          carbohydrates_100g: 9,
+          carbohydrates_modifier: '>',
+          'carbohydrates-total_100g': 12,
+          'carbohydrates-total_modifier': '≥',
+          sugars_100g: 0.4,
+          sugars_serving: 0.2,
+          sugars_modifier: '<',
+          fiber_100g: 3,
+          fiber_modifier: '~',
+          proteins_100g: 5,
+          proteins_modifier: '≥',
+          salt_100g: 0.01,
+          salt_modifier: '<',
+          sodium_100g: 0.004,
+          sodium_modifier: '≤',
+        },
+        serving_size: '50 g',
+      });
+
+      expect(nutriments.modifiers).toEqual({
+        energy_kcal: '~',
+        fat: '<',
+        saturated_fat: '≤',
+        carbohydrates: '>',
+        carbohydrates_total: '≥',
+        sugars: '<',
+        fiber: '~',
+        proteins: '≥',
+        salt: '<',
+        sodium: '≤',
+      });
+      const from = lines.indexOf('### Nutrition per 100 g / 100 ml');
+      expect(lines.slice(from + 1, from + 18)).toEqual([
+        '**Energy:** \\~100 kcal',
+        '**Fat:** <0.5g',
+        '  - Saturated fat: ≤0.1g',
+        '**Carbohydrates:** \\>9g',
+        '  - Sugars: <0.4g',
+        '**Total carbohydrates (incl. fiber):** ≥12g',
+        '**Fiber:** \\~3g',
+        '**Protein:** ≥5g',
+        '**Salt:** <0.01g',
+        '**Sodium:** ≤0.004g',
+        '',
+        '### Nutrition per serving (per 50 g)',
+        '**Energy:** \\~50 kcal',
+        '**Fat:** <0.25g',
+        '**Sugars:** <0.2g',
+        '**Other nutrients per serving:**',
+        '  - saturated_fat: ≤0.05 g',
+      ]);
+    });
+
+    it('keys a prepared figure with its suffix, apart from the as-sold one (01723380)', async () => {
+      const { nutriments, lines } = await read({
+        nutriments: {
+          sugars_prepared_100g: 0.5,
+          sugars_prepared_serving: 1,
+          sugars_prepared_modifier: '<',
+          sugars_100g: 7,
+          sugars_unit: 'g',
+        },
+        serving_size: '200 ml',
+      });
+
+      expect(nutriments.modifiers).toEqual({ sugars_prepared: '<' });
+      expect(lines.filter((line) => line.includes('ugars'))).toEqual([
+        '**Sugars:** 7g',
+        '  - sugars_prepared: <0.5 g',
+        '  - sugars_prepared: <1 g',
+      ]);
+    });
+
+    it('carries the modifiers of a stored as-sold set beside those of the prepared read', async () => {
+      mockReadStoredAsSold.mockResolvedValue({
+        status: 'read',
+        nutriments: { sugars_100g: 17, sodium_100g: 0.088, sodium_modifier: '~' },
+      });
+
+      const { nutriments, lines } = await read({
+        nutriments: { sodium_prepared_100g: 0.05, sodium_prepared_modifier: '<' },
+      });
+
+      expect(nutriments).toEqual({
+        sugars_100g: 17,
+        sodium_100g: 0.088,
+        additional_100g: { sodium_prepared: { value: 0.05, unit: 'g' } },
+        modifiers: { sodium: '~', sodium_prepared: '<' },
+        stored_as_sold: { status: 'read' },
+      });
+      expect(lines).toContain('**Sodium:** \\~0.088g');
+      expect(lines).toContain('  - sodium_prepared: <0.05 g');
+    });
+
+    it('returns no figure for a nutrient marked "-", named or open, and no modifier for it', async () => {
+      const { nutriments, text } = await read({
+        nutriments: {
+          fat_100g: 0,
+          fat_serving: 0,
+          fat_modifier: '-',
+          calcium_100g: 0,
+          calcium_modifier: '-',
+          salt_100g: 0,
+        },
+      });
+
+      expect(nutriments).toEqual({ salt_100g: 0 });
+      expect(text).not.toContain('Fat:');
+      expect(text).not.toContain('calcium');
+      expect(text).toContain('**Salt:** 0g');
+    });
+
+    it.each<[string, NonNullable<RawProduct['nutriments']>]>([
+      ['no modifier', { fat_100g: 0.5, calcium_100g: 0.1 }],
+      ['empty modifiers', { fat_100g: 0.5, fat_modifier: '', calcium_100g: 0.1 }],
+      ['modifiers of nutrients with no figure', { fat_100g: 0.5, iron_modifier: '<' }],
+      ['the NOVA class alone marked', { fat_100g: 0.5, 'nova-group_modifier': '~' }],
+    ])('leaves modifiers out of a read with %s', async (_label, nutriments) => {
+      const output = await read({ nutriments });
+
+      expect(output.nutriments).not.toHaveProperty('modifiers');
+      expect(output.lines).toContain('**Fat:** 0.5g');
+    });
+
+    it('escapes a modifier outside the known set like any other upstream text', async () => {
+      const { nutriments, lines } = await read({
+        nutriments: { fat_100g: 2, fat_modifier: '*<b>*' },
+      });
+
+      expect(nutriments.modifiers).toEqual({ fat: '*<b>*' });
+      expect(lines).toContain('**Fat:** \\*\\<b>\\*2g');
+    });
+
+    it('describes what each modifier means and what one entry covers', () => {
+      const description = nutrimentsSchema().properties?.modifiers?.description ?? '';
+
+      for (const modifier of ['"~"', '"<"', '"≤"', '">"', '"≥"']) {
+        expect(description).toContain(modifier);
+      }
+      expect(description).toContain('per-100 and per-serving');
+      expect(description).toContain('mirror_fields_unread');
+    });
+  });
 
   describe('prepared figures (#59)', () => {
     const OTHER_PER_100 = '**Other nutrients per 100 g / 100 ml:**';

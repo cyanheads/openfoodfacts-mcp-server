@@ -1,7 +1,8 @@
 /**
  * @fileoverview Regression tests for the server config rate-limit defaults — pins each tier to the
  * per-IP ceiling Open Food Facts publishes (GH issue #21) and covers the env override an operator
- * needs on a shared outbound IP — and for `OFF_MIRROR_PATH`, whose absence keeps the mirror off.
+ * needs on a shared outbound IP — for `OFF_CLAMP_LIMITS`, and for `OFF_MIRROR_PATH`, whose absence
+ * keeps the mirror off.
  * @module tests/config/server-config.test
  */
 
@@ -16,6 +17,7 @@ const CONFIG_ENV_VARS = [
   'OFF_RATE_LIMIT_SEARCH',
   'OFF_RATE_LIMIT_TEXT_SEARCH',
   'OFF_RATE_LIMIT_TAXONOMY',
+  'OFF_CLAMP_LIMITS',
   'OFF_MIRROR_PATH',
 ] as const;
 
@@ -87,6 +89,43 @@ describe('getServerConfig rate-limit defaults', () => {
   ])('rejects %s below one request per minute', async (name) => {
     vi.stubEnv(name, '0');
     await expect(loadConfig()).rejects.toThrow(name);
+  });
+});
+
+describe('getServerConfig clamp switch', () => {
+  beforeEach(() => {
+    for (const name of CONFIG_ENV_VARS) vi.stubEnv(name, undefined);
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.resetModules();
+  });
+
+  it.each([
+    [undefined, true],
+    ['', true],
+    ['true', true],
+    ['false', false],
+    ['0', false],
+  ])('reads OFF_CLAMP_LIMITS %j as %j', async (value, expected) => {
+    vi.stubEnv('OFF_CLAMP_LIMITS', value);
+    const config = await loadConfig();
+    expect(config.clampLimits).toBe(expected);
+  });
+
+  it('rejects an OFF_CLAMP_LIMITS that is no boolean', async () => {
+    vi.stubEnv('OFF_CLAMP_LIMITS', 'sometimes');
+    await expect(loadConfig()).rejects.toThrow('OFF_CLAMP_LIMITS');
+  });
+
+  it('serves the defaults to code that runs before the environment is parsed', async () => {
+    vi.stubEnv('OFF_CLAMP_LIMITS', 'false');
+    vi.resetModules();
+    const { activeServerConfig, getServerConfig } = await import('@/config/server-config.js');
+    expect(activeServerConfig().clampLimits).toBe(true);
+    getServerConfig();
+    expect(activeServerConfig().clampLimits).toBe(false);
   });
 });
 

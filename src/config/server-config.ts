@@ -56,6 +56,12 @@ const ServerConfigSchema = z.object({
     .min(1)
     .default(10)
     .describe('Taxonomy resolution rate limit (requests/min)'),
+  clampLimits: z
+    .stringbool()
+    .default(true)
+    .describe(
+      'Serves an off_browse_taxonomy limit or off_search_products page_size above the cap at the cap, with a notice saying so, instead of rejecting it. False advertises and enforces the caps.',
+    ),
   /**
    * Unset means no mirror: no store opens and no refresh is scheduled. The `mirror:*` scripts build
    * the store, and they run only from a checkout or the Docker image, so the variable appears in no
@@ -70,6 +76,9 @@ const ServerConfigSchema = z.object({
 
 export type ServerConfig = z.infer<typeof ServerConfigSchema>;
 
+/** Every field at its default: the config before `setup()` parses the environment. */
+const SERVER_DEFAULTS: ServerConfig = ServerConfigSchema.parse({});
+
 let _config: ServerConfig | undefined;
 
 /** Lazy-parsed server config from environment variables. */
@@ -80,7 +89,17 @@ export function getServerConfig(): ServerConfig {
     rateLimitSearch: 'OFF_RATE_LIMIT_SEARCH',
     rateLimitTextSearch: 'OFF_RATE_LIMIT_TEXT_SEARCH',
     rateLimitTaxonomy: 'OFF_RATE_LIMIT_TAXONOMY',
+    clampLimits: 'OFF_CLAMP_LIMITS',
     mirrorPath: 'OFF_MIRROR_PATH',
   });
   return _config;
+}
+
+/**
+ * The parsed config, or the defaults until something has parsed the environment. For code that can
+ * run while modules load, such as a schema getter `tool()` reads: a parse there would fail outside
+ * the startup error report, and under Node it would miss a `.env` that `createApp()` has not loaded.
+ */
+export function activeServerConfig(): ServerConfig {
+  return _config ?? SERVER_DEFAULTS;
 }

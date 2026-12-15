@@ -57,6 +57,13 @@
           "default": "10"
         },
         {
+          "name": "OFF_CLAMP_LIMITS",
+          "description": "Serves an off_browse_taxonomy limit or off_search_products page_size above its cap at the cap, with a notice, instead of rejecting it. Set to false to advertise and enforce the caps.",
+          "format": "string",
+          "isRequired": false,
+          "default": "true"
+        },
+        {
           "name": "MCP_LOG_LEVEL",
           "description": "Sets the minimum log level for output (e.g., 'debug', 'info', 'warn').",
           "format": "string",
@@ -115,6 +122,13 @@
           "format": "string",
           "isRequired": false,
           "default": "10"
+        },
+        {
+          "name": "OFF_CLAMP_LIMITS",
+          "description": "Serves an off_browse_taxonomy limit or off_search_products page_size above its cap at the cap, with a notice, instead of rejecting it. Set to false to advertise and enforce the caps.",
+          "format": "string",
+          "isRequired": false,
+          "default": "true"
         },
         {
           "name": "MCP_HTTP_HOST",

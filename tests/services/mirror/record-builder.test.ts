@@ -19,6 +19,9 @@ import type { MirrorStore } from '@cyanheads/mcp-ts-core/mirror';
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
+/** Where the service looks for a mirror store; unset except in the tests that write one. */
+const mirrorConfig = vi.hoisted(() => ({ mirrorPath: undefined as string | undefined }));
+
 vi.mock('@/config/server-config.js', () => ({
   getServerConfig: vi.fn(() => ({
     baseUrl: 'https://world.openfoodfacts.org',
@@ -26,6 +29,8 @@ vi.mock('@/config/server-config.js', () => ({
     rateLimitSearch: 1000,
     rateLimitTextSearch: 1000,
     rateLimitTaxonomy: 1000,
+    clampLimits: true,
+    mirrorPath: mirrorConfig.mirrorPath,
   })),
 }));
 
@@ -33,7 +38,11 @@ import { offCompareProductsTool } from '@/mcp-server/tools/definitions/compare-p
 import { offGetProductTool } from '@/mcp-server/tools/definitions/get-product.tool.js';
 import type { MirrorBuilder } from '@/services/mirror/mirror-ingester.js';
 import { getByCodes } from '@/services/mirror/mirror-queries.js';
-import { openMirrorStore } from '@/services/mirror/mirror-store.js';
+import {
+  closeMirrorStore,
+  encodeCheckpoint,
+  openMirrorStore,
+} from '@/services/mirror/mirror-store.js';
 import * as recordBuilder from '@/services/mirror/record-builder.js';
 import {
   buildMirrorRecord,
@@ -133,6 +142,13 @@ const SEARCH_ROW_FIELDS = [
   'categories_tags',
   'completeness',
 ] as const;
+
+/** The `<nutrient>[_prepared]_modifier` entries of a `nutriments` map. */
+function modifiersOf(nutriments: unknown): Json {
+  return Object.fromEntries(
+    Object.entries((nutriments ?? {}) as Json).filter(([key]) => key.endsWith('_modifier')),
+  );
+}
 
 function strings(value: unknown): string[] {
   return Array.isArray(value)
@@ -284,29 +300,31 @@ function stubUpstream(bodies: ReadonlyMap<string, Upstream>) {
 let fixtureStoreDir: string;
 let fixtureStore: MirrorStore;
 
+/** A built record as the row a sync page writes. Tag ids are left empty: a barcode lookup reads none. */
+function storeRow(built: MirrorRecord, recordVersion = MIRROR_RECORD_VERSION) {
+  return {
+    code: built.code,
+    popularity_key: built.popularityKey,
+    unique_scans_n: built.uniqueScansN,
+    created_t: built.createdT,
+    last_modified_t: built.lastModifiedT,
+    generation: 1,
+    record_version: recordVersion,
+    tag_ids: '[]',
+    doc: JSON.stringify(built.doc),
+  };
+}
+
 /**
  * Writes every fixture's built record to a fresh store as a sync page does, so the doc side of a
  * run is what a mirror read serves: the doc `getByCodes` parses from the row, with `created_t` and
- * `last_modified_t` merged from the row's columns. Tag ids are left empty: a barcode lookup reads none.
+ * `last_modified_t` merged from the row's columns.
  */
 async function openFixtureStore(): Promise<void> {
   fixtureStoreDir = await mkdtemp(join(tmpdir(), 'off-record-builder-'));
   fixtureStore = openMirrorStore(join(fixtureStoreDir, 'store.sqlite'));
   await fixtureStore.applyBatch(
-    FIXTURES.map((f) => {
-      const built = record(f.line);
-      return {
-        code: built.code,
-        popularity_key: built.popularityKey,
-        unique_scans_n: built.uniqueScansN,
-        created_t: built.createdT,
-        last_modified_t: built.lastModifiedT,
-        generation: 1,
-        record_version: MIRROR_RECORD_VERSION,
-        tag_ids: '[]',
-        doc: JSON.stringify(built.doc),
-      };
-    }),
+    FIXTURES.map((f) => storeRow(record(f.line))),
     [],
   );
 }
@@ -436,6 +454,12 @@ describe('buildMirrorRecord against live v2 reads', () => {
         expect(pick(reconciledDoc(f))).toEqual(pick(f.live.product));
       });
 
+      it('carries exactly the modifiers the live read does (#120)', () => {
+        expect(modifiersOf(record(f.line).doc.nutriments)).toEqual(
+          modifiersOf(f.live.product.nutriments),
+        );
+      });
+
       it('keeps _input_sets exactly when the v2 read is prepared-only, in a JSON-safe doc', () => {
         const { doc } = record(f.line);
         const preparedOnly = holdsOnlyPreparedFigures(
@@ -492,6 +516,26 @@ describe('buildMirrorRecord against live v2 reads', () => {
     const { nutriments } = structured(docRun).product as { nutriments: Json };
     expect(nutriments.stored_as_sold).toEqual({ status: 'read' });
     expect(nutriments.energy_kcal_100g).toEqual(expect.any(Number));
+  });
+
+  it('fills off_compare_products’ sodium in grams from the record alone, whatever unit was entered (#117)', async () => {
+    const chunk = [
+      '0011126007200', // entered as 1015 mg
+      '0030000010402', // a reported 0, beside a salt of about 0
+      '01723380', // prepared only
+      '0000460938714', // no salt or sodium entered
+    ].map(fixture);
+
+    const run = await compareProducts(
+      chunk.map((f) => f.code),
+      await docBodies(chunk),
+    );
+
+    const rows = structured(run).products as Json[];
+    expect(rows.map((row) => row.sodium_100g)).toEqual([1.015, 0, undefined, undefined]);
+    expect(rows[1]).toMatchObject({ salt_100g: 0, modifiers: { salt: '~' } });
+    expect(rows[2]).toMatchObject({ prepared: { salt_100g: 0.22, sodium_100g: 0.088 } });
+    expect(rows[3]).not.toHaveProperty('sodium_100g');
   });
 
   it('keys 030000010402 as 0030000010402 and answers the 12-digit barcode as live does', async () => {
@@ -572,6 +616,9 @@ describe('buildMirrorRecord', () => {
     ['a numeric code', { code: 3017620422003 }],
     ['an empty code', { code: '' }],
     ['a code with a letter', { code: '301762042200a' }],
+    // A caller's spacing is read through; a stored code's is not.
+    ['a spaced code', { code: '3 017620 422003' }],
+    ['a padded code', { code: '3017620422003 ' }],
     ['a code under 4 digits', { code: '0123' }],
     ['an all-zero code', { code: '0000000000000' }],
     ['a code over 40 digits', { code: '1'.repeat(41) }],
@@ -736,6 +783,362 @@ describe('buildMirrorRecord', () => {
   });
 });
 
+describe('nutrient modifiers in the record (#120)', () => {
+  it('finds modifiers on 10 of the 29 live reads, one of them a bound', () => {
+    const carried = FIXTURES.map((f) => Object.values(modifiersOf(f.live.product.nutriments)));
+    expect(carried.filter((values) => values.length > 0)).toHaveLength(10);
+    expect(carried.flat().filter((value) => value !== '~')).toEqual(['<']);
+    expect(modifiersOf(record(fixture('01723380').line).doc.nutriments)).toEqual({
+      sugars_prepared_modifier: '<',
+    });
+  });
+
+  it('keys one modifier per nutrient beside its figures, none on an estimate from ingredients', () => {
+    const { doc } = record(
+      aggregatedLine({
+        serving_size: '50 g',
+        nutrition: {
+          aggregated_set: {
+            preparation: 'as_sold',
+            per: '100g',
+            nutrients: {
+              fat: { value: 0.5, unit: 'g', modifier: '<', source: 'packaging' },
+              salt: { value: 1, unit: 'g', source: 'packaging' },
+              'added-sugars': { value: 8, unit: 'g', modifier: '~', source: 'estimate' },
+              // v2 moves an estimated nutrient out of nutriments, its modifier with it, and serves
+              // this one under another name with no modifier.
+              proteins: { value: 3, unit: 'g', modifier: '~', source: 'estimate' },
+              'fruits-vegetables-nuts': {
+                value: 13,
+                unit: '%',
+                modifier: '~',
+                source: 'estimate',
+              },
+            },
+          },
+        },
+      }),
+    );
+    expect(doc.nutriments).toEqual({
+      fat_100g: 0.5,
+      fat_serving: 0.25,
+      fat_modifier: '<',
+      salt_100g: 1,
+      salt_serving: 0.5,
+      'added-sugars_100g': 8,
+      'added-sugars_serving': 4,
+      'added-sugars_modifier': '~',
+      'fruits-vegetables-nuts-estimate-from-ingredients_100g': 13,
+    });
+  });
+
+  it('keeps a "-" beside the 0 v2 writes for its missing value, as the live read would send it', () => {
+    const { doc } = record(
+      aggregatedLine({
+        nutrition: {
+          aggregated_set: {
+            preparation: 'as_sold',
+            per: '100g',
+            nutrients: { fat: { unit: 'g', modifier: '-', source: 'packaging' } },
+          },
+        },
+      }),
+    );
+    expect(doc.nutriments).toEqual({ fat_100g: 0, fat_modifier: '-' });
+  });
+
+  it('carries a pre-1003 record’s modifiers through its upgrade, energy’s on every copy of it', () => {
+    const { doc } = record({
+      code: '3017620422003',
+      schema_version: 1002,
+      nutriments: {
+        energy_100g: 900,
+        energy_unit: 'kJ',
+        energy_modifier: '~',
+        fat_100g: 0.5,
+        fat_modifier: '<',
+        salt_100g: 1,
+      },
+    });
+    expect(doc.nutriments).toEqual({
+      'energy-kj_100g': 900,
+      'energy-kj_modifier': '~',
+      energy_100g: 900,
+      energy_modifier: '~',
+      fat_100g: 0.5,
+      fat_modifier: '<',
+      salt_100g: 1,
+    });
+  });
+
+  it('gives energy converted from kcal the modifier of the kcal figure', () => {
+    const { doc } = record({
+      code: '3017620422003',
+      schema_version: 1002,
+      nutriments: { 'energy-kcal_100g': 100, 'energy-kcal_modifier': '<' },
+    });
+    expect(doc.nutriments).toEqual({
+      'energy-kcal_100g': 100,
+      'energy-kcal_modifier': '<',
+      energy_100g: 418,
+      energy_modifier: '<',
+    });
+  });
+
+  it('indexes the number a nutrient filter compares, whatever its modifier', () => {
+    const line = aggregatedLine({
+      nutrition: {
+        aggregated_set: {
+          preparation: 'as_sold',
+          per: '100g',
+          nutrients: { sugars: { value: 0.5, unit: 'g', modifier: '<', source: 'packaging' } },
+        },
+      },
+    });
+    expect(record(line).nutrients.sugars_100g).toBe(0.5);
+  });
+
+  it('names nutriments.modifiers, not nutriments, as what a row below version 7 lacks', () => {
+    const fields = ['product_name', 'nutriments', 'serving_size'];
+    for (const version of [1, 6]) {
+      expect(fieldsNewerThan(version, fields)).toEqual(['nutriments.modifiers']);
+    }
+    expect(fieldsNewerThan(7, fields)).toEqual([]);
+  });
+});
+
+describe('a mirror row built before modifiers were stored (#120)', () => {
+  /** As sold, with `~` on energy-kcal, a compared nutrient, and on added sugars. */
+  const AS_SOLD = '0000460938714';
+  /** Prepared only, with `<` on sugars; its one as-sold set is an estimate. */
+  const PREPARED = '01723380';
+  const AS_OF = '2026-11-01T06:25:32.000Z';
+  /** The note up to how the live read went. */
+  const UNREAD =
+    "nutriments.modifiers is absent because it was not read, not because Open Food Facts lacks it: this server's local copy of this product predates it, and";
+  const SKIPPED = `${UNREAD} no live read was sent for it; off_get_product reads it for this barcode.`;
+
+  let dir: string;
+
+  beforeEach(async () => {
+    dir = await mkdtemp(join(tmpdir(), 'off-modifiers-'));
+  });
+
+  afterEach(async () => {
+    await closeMirrorStore();
+    mirrorConfig.mirrorPath = undefined;
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  /**
+   * Points the service at a completed store holding `lines` as rows of `recordVersion`. A row below
+   * version 7 is written as its builder wrote it: the figures, and no modifier beside them.
+   */
+  async function serveRows(lines: readonly Json[], recordVersion: number): Promise<void> {
+    const path = join(dir, 'store.sqlite');
+    const writer = openMirrorStore(path);
+    try {
+      await writer.applyBatch(
+        lines.map((line) => {
+          const built = record(line);
+          if (recordVersion < 7) {
+            const nutriments = Object.entries(built.doc.nutriments as Json);
+            built.doc.nutriments = Object.fromEntries(
+              nutriments.filter(([key]) => !key.endsWith('_modifier')),
+            );
+          }
+          return storeRow(built, recordVersion);
+        }),
+        [],
+      );
+      await writer.writeState({
+        status: 'complete',
+        completedAt: '2026-11-01T07:00:00.000Z',
+        total: lines.length,
+        checkpoint: encodeCheckpoint({ generation: 1, asOfSeconds: Date.parse(AS_OF) / 1000 }),
+      });
+    } finally {
+      await writer.close();
+    }
+    mirrorConfig.mirrorPath = path;
+  }
+
+  const lines = [AS_SOLD, PREPARED].map((code) => fixture(code).line);
+  const text = (run: Run) =>
+    (run.result.content as { text?: string }[]).map((block) => block.text ?? '').join('\n');
+
+  it('serves a comparison from the old rows with no request, each row naming what went unread', async () => {
+    await serveRows(lines, 6);
+
+    const run = await compareProducts([AS_SOLD, PREPARED], new Map());
+
+    expect(run.requests).toEqual([]);
+    const [asSold, prepared] = structured(run).products as Json[];
+    expect(asSold).toMatchObject({
+      energy_kcal_100g: 362.9,
+      source: 'off_mirror',
+      mirror_fields_unread: SKIPPED,
+    });
+    expect(asSold).not.toHaveProperty('modifiers');
+    expect(prepared).toMatchObject({
+      prepared: { sugars_100g: 0.5, sodium_100g: 0.088 },
+      mirror_fields_unread: SKIPPED,
+    });
+    expect(prepared?.prepared).not.toHaveProperty('modifiers');
+    expect(text(run)).toContain(
+      `**Unread fields:**\n- ${AS_SOLD}: ${SKIPPED}\n- ${PREPARED}: ${SKIPPED}`,
+    );
+  });
+
+  it('serves the same comparison from rewritten rows with every modifier and no note', async () => {
+    await serveRows(lines, 7);
+
+    const run = await compareProducts([AS_SOLD, PREPARED], new Map());
+
+    expect(run.requests).toEqual([]);
+    const [asSold, prepared] = structured(run).products as Json[];
+    expect(asSold).toMatchObject({ energy_kcal_100g: 362.9, modifiers: { energy_kcal: '~' } });
+    expect(prepared).toMatchObject({
+      prepared: { sugars_100g: 0.5, modifiers: { sugars: '<' } },
+    });
+    expect(text(run)).not.toContain('Unread fields');
+  });
+
+  it.each<[string, string[], Json]>([
+    // One product-budget slot where the row would have cost none, and a second for stored sets.
+    [AS_SOLD, [`/api/v2/product/${AS_SOLD}.json`], { energy_kcal: '~', added_sugars: '~' }],
+    [
+      PREPARED,
+      [`/api/v2/product/${PREPARED}.json`, `/api/v3.5/product/${PREPARED}`],
+      { sugars_prepared: '<' },
+    ],
+  ])('reads %s live for its nutrition while its row is old', async (code, requests, modifiers) => {
+    await serveRows(lines, 6);
+
+    const run = await getProduct(code, liveBodies([fixture(code)]));
+
+    expect(run.requests).toEqual(requests);
+    expect(structured(run)).toMatchObject({
+      source: 'off_api',
+      product: { nutriments: { modifiers } },
+    });
+    expect(structured(run)).not.toHaveProperty('mirror_fields_unread');
+  });
+
+  it.each<[string, { fields?: ('nutriments' | 'nutrient_levels')[] }]>([
+    ['a full read', {}],
+    ['a read of nutriments', { fields: ['nutriments'] }],
+    ['a read of nutrient_levels, which brings nutriments', { fields: ['nutrient_levels'] }],
+  ])(
+    'keeps the old row’s figures beside the note when the live one fails: %s',
+    async (_, input) => {
+      await serveRows(lines, 6);
+      const upstream = stubUpstream(new Map());
+
+      const result = await runToolContract(offGetProductTool, { barcode: AS_SOLD, ...input });
+
+      const run = { result, ...upstream };
+      expect(run.requests).toEqual([`/api/v2/product/${AS_SOLD}.json`]);
+      const { product, source, mirror_fields_unread } = structured(run) as {
+        product: { nutriments: Json };
+        source: string;
+        mirror_fields_unread: string;
+      };
+      expect(source).toBe('off_mirror');
+      expect(product.nutriments.energy_kcal_100g).toBe(362.9);
+      expect(product.nutriments).not.toHaveProperty('modifiers');
+      expect(
+        mirror_fields_unread.startsWith(
+          `${UNREAD} the live read for it failed (upstream_rejected:`,
+        ),
+      ).toBe(true);
+      expect(text(run)).toContain('**Energy:** 362.9 kcal');
+      expect(text(run)).toContain(`**Unread fields:** ${UNREAD} the live read for it failed`);
+    },
+  );
+
+  it('reads an old row for anything but nutrition, and a rewritten one for nutrition, with no request', async () => {
+    await serveRows([fixture(AS_SOLD).line], 6);
+    stubUpstream(new Map());
+    const name = await runToolContract(offGetProductTool, {
+      barcode: AS_SOLD,
+      fields: ['product_name', 'serving_size'],
+    });
+    expect(name.structuredContent).toMatchObject({ source: 'off_mirror' });
+    expect(name.structuredContent).not.toHaveProperty('mirror_fields_unread');
+    expect(globalThis.fetch).not.toHaveBeenCalled();
+
+    await closeMirrorStore();
+    await serveRows([fixture(AS_SOLD).line], 7);
+    const run = await getProduct(AS_SOLD, new Map());
+    expect(run.requests).toEqual([]);
+    expect(structured(run)).toMatchObject({
+      source: 'off_mirror',
+      product: { nutriments: { modifiers: { energy_kcal: '~', added_sugars: '~' } } },
+    });
+    expect(structured(run)).not.toHaveProperty('mirror_fields_unread');
+  });
+
+  it('narrows the note to the prepared figures when the row’s stored as-sold set supplies the rest', async () => {
+    /** Prepared figures win the aggregated set; the as-sold set holds a bound and a computed salt. */
+    const line: Json = {
+      code: '3664346306027',
+      schema_version: 1004,
+      product_name: 'Cocoa',
+      nutrition: {
+        aggregated_set: {
+          preparation: 'prepared',
+          per: '100g',
+          nutrients: { sugars: { value: 9, unit: 'g', modifier: '~', source: 'packaging' } },
+        },
+        input_sets: [
+          {
+            preparation: 'as_sold',
+            source: 'packaging',
+            per: '100g',
+            per_quantity: 100,
+            per_unit: 'g',
+            nutrients: {
+              sugars: { value: 0.5, unit: 'g', modifier: '<' },
+              salt: { value_computed: 0.2, unit: 'g' },
+              fat: { value: 4, unit: 'g' },
+            },
+          },
+        ],
+      },
+    };
+    const PREPARED_UNREAD = UNREAD.replace(
+      'nutriments.modifiers is',
+      'nutriments.modifiers for the prepared figures is',
+    );
+    await serveRows([line, fixture(AS_SOLD).line], 6);
+
+    const compared = await compareProducts(['3664346306027', AS_SOLD], new Map());
+    expect(compared.requests).toEqual([]);
+    const [row] = structured(compared).products as Json[];
+    expect(row).toMatchObject({
+      sugars_100g: 0.5,
+      salt_100g: 0.2,
+      fat_100g: 4,
+      modifiers: { sugars: '<', salt: '~' },
+      prepared: { sugars_100g: 9 },
+      stored_as_sold: { status: 'read' },
+      mirror_fields_unread: `${PREPARED_UNREAD} no live read was sent for it; off_get_product reads it for this barcode.`,
+    });
+    expect(row?.prepared).not.toHaveProperty('modifiers');
+
+    const read = await getProduct('3664346306027', new Map());
+    const { product, mirror_fields_unread } = structured(read) as {
+      product: { nutriments: Json };
+      mirror_fields_unread: string;
+    };
+    expect(product.nutriments.modifiers).toEqual({ sugars: '<', salt: '~' });
+    expect(mirror_fields_unread.startsWith(`${PREPARED_UNREAD} the live read for it failed`)).toBe(
+      true,
+    );
+  });
+});
+
 describe('ingredient details and origins in the record', () => {
   it('keeps estimates and origin tags independent of any reported percentages', () => {
     const { doc } = record({
@@ -857,9 +1260,19 @@ describe('generic_name and nutrient_levels (#87)', () => {
 
   it.each<[string, number, string[], string[]]>([
     ['no field', 1, [], []],
-    ['the fields off_compare_products reads', 1, ['product_name', 'brands', 'nutriments'], []],
+    [
+      'the fields off_compare_products reads',
+      1,
+      ['product_name', 'brands', 'nutriments'],
+      ['nutriments.modifiers'],
+    ],
     ['generic_name', 1, ['product_name', 'generic_name'], ['generic_name']],
-    ['nutrient_levels', 1, ['nutrient_levels', 'nutriments'], ['nutrient_levels']],
+    [
+      'nutrient_levels',
+      1,
+      ['nutrient_levels', 'nutriments'],
+      ['nutrient_levels', 'nutriments.modifiers'],
+    ],
     [
       'both, in request order',
       1,
@@ -880,7 +1293,7 @@ describe('main language, ingredient texts, label photos, and score points (#91, 
 
   it('exposes the version that triggers a full reload through the sync builder', () => {
     const builder: MirrorBuilder = recordBuilder;
-    expect(builder.MIRROR_RECORD_VERSION).toBe(6);
+    expect(builder.MIRROR_RECORD_VERSION).toBe(7);
     expect(recordBuilder.NAMES_AND_ORIGINS_RECORD_VERSION).toBe(6);
     expect(fieldsNewerThan(3, ['lang', 'nutriscore_score', 'image_nutrition_url'])).toEqual([]);
   });
@@ -1066,16 +1479,18 @@ describe('main language, ingredient texts, label photos, and score points (#91, 
     expect(fieldsNewerThan(version, ['product_name', field])).toEqual(lacks);
   });
 
-  it('names every field a row lacks across both versions, in request order', () => {
+  it('names every field a row lacks across the versions, in request order', () => {
     const fields = ['generic_name', 'lang', 'nutriments', 'nutrient_levels', 'ecoscore_score'];
     expect(fieldsNewerThan(1, fields)).toEqual([
       'generic_name',
       'lang',
+      'nutriments.modifiers',
       'nutrient_levels',
       'ecoscore_score',
     ]);
-    expect(fieldsNewerThan(2, fields)).toEqual(['lang', 'ecoscore_score']);
-    expect(fieldsNewerThan(3, fields)).toEqual([]);
+    expect(fieldsNewerThan(2, fields)).toEqual(['lang', 'nutriments.modifiers', 'ecoscore_score']);
+    expect(fieldsNewerThan(3, fields)).toEqual(['nutriments.modifiers']);
+    expect(fieldsNewerThan(7, fields)).toEqual([]);
   });
 });
 

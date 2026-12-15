@@ -13,12 +13,14 @@ import type { OpenFoodFactsService } from '@/services/openfoodfacts/openfoodfact
 import {
   BudgetExhaustedError,
   getOpenFoodFactsService,
+  MAX_AUTOCOMPLETE_SIZE,
   TAXONOMY_RETRY_DEADLINE_MS,
 } from '@/services/openfoodfacts/openfoodfacts-service.js';
 import { untilCancelled } from '@/utils/until-cancelled.js';
 import { brandKeys } from './brand-keys.js';
 import { streamSafeNfc } from './stream-safe.js';
 import { LANGUAGE_PREFIX, tagIdOf } from './tag-id.js';
+import { breaksLiveSearch, holdsLiveSyntax } from './tag-operators.js';
 
 export type TaxonomyEntry = {
   id: string;
@@ -481,6 +483,19 @@ function matchesLive(suggestion: LiveSuggestion, term: MatchTerm): boolean {
   return holds(suggestion.id, term) || holds(matchedText(suggestion), term);
 }
 
+/**
+ * The entries of a closed facet a term matches: the one whose ID it is, in either case, alone, else
+ * every entry the match rule holds. A Nutri-Score ID is a letter that other grades' names contain
+ * (`e` is in all five), so the match rule alone lists those ahead of the grade asked for.
+ */
+function closedMatches(entries: readonly EmbeddedEntry[], term: string): readonly EmbeddedEntry[] {
+  const id = term.toLowerCase();
+  const named = entries.find((entry) => entry.id === id);
+  if (named) return [named];
+  const match = matchTerm(term);
+  return entries.filter((entry) => matchesTerm(entry, match));
+}
+
 /** Public projection: aliases widen what resolves, never what the caller is handed. */
 const toTag = ({ aliases: _aliases, ...tag }: EmbeddedEntry): TaxonomyEntry => tag;
 
@@ -620,6 +635,17 @@ export function slugTagValue(text: string): string {
 }
 
 /**
+ * Whether a brand value names a brand. Punctuation can: the text index holds 13 products under the
+ * brand `-` (2026-12-15). A bare language prefix names none, and neither does punctuation the live
+ * search would split or cut (`breaksLiveSearch`), which no stored brand was found to be.
+ */
+export function namesBrand(value: string): boolean {
+  if (brandKeys(value).length > 0) return true;
+  const name = value.trim().replace(LANGUAGE_PREFIX, '');
+  return /[^\s\p{Cc}\p{Default_Ignorable_Code_Point}]/u.test(name) && !breaksLiveSearch(name);
+}
+
+/**
  * The IDs `/api/v2/search` matches a brand under, any of which matches: the brand as given, which
  * Product Opener canonicalizes (a brand outside its taxonomy to that spelling under `xx:`, as newer
  * records store it), then, as `xx:<key>!`, each of the brand's keys (`brandKeys`) that spells it
@@ -627,10 +653,20 @@ export function slugTagValue(text: string): string {
  * under, and the keys of the other names its `taxonomies/brands.txt` entry lists. Live 2026-11-24
  * `Красный Октябрь` matched 16 products as given and 23 with `|xx:красный-октябрь!`. A brand that
  * keys to itself goes as given alone, the request a brand search always sent.
+ *
+ * A brand that endpoint would read as syntax (`holdsLiveSyntax`) never goes as given. One led by a
+ * hyphen, and one that keys to nothing, goes as its exact stored tag (`-196` → `xx:-196!`, `-` →
+ * `xx:-!`). One that endpoint would split or cut (`breaksLiveSearch`) goes under its keys alone. For
+ * a brand `namesBrand` accepts.
  */
 export function brandLiveIds(value: string): [string, ...string[]] {
   const given = value.trim();
-  return [given, ...brandKeys(given).flatMap((key) => (key === given ? [] : [`xx:${key}!`]))];
+  const [key, ...synonyms] = brandKeys(given);
+  const typed = `xx:${given.replace(LANGUAGE_PREFIX, '')}!`;
+  if (key === undefined) return [typed];
+  if (breaksLiveSearch(given)) return [`xx:${key}!`, ...synonyms.map((other) => `xx:${other}!`)];
+  const first = holdsLiveSyntax(given) ? typed : given;
+  return [first, ...[key, ...synonyms].flatMap((id) => (id === given ? [] : [`xx:${id}!`]))];
 }
 
 /**
@@ -688,6 +724,19 @@ function normalizeTaxonomyValue(value: string): string {
  */
 export function taxonomyTextIds(value: string): [string] | [string, string] {
   return withFinalSigma(value.trim(), normalizeTaxonomyValue);
+}
+
+/**
+ * The IDs `/api/v2/search` matches a taxonomy value under, any of which matches: the value as given,
+ * which Product Opener canonicalizes itself, unless that endpoint would read part of it as syntax
+ * (`holdsLiveSyntax`). Such a value goes as the IDs the text index gets (`taxonomyTextIds`), which
+ * hold none: names carry commas and hyphens ("L-Glutamic acid, monosodium salt", "-50% de sucre"),
+ * and Product Opener finds a name by the same ID (live 2026-12-15:
+ * `en:l-glutamic-acid-monosodium-salt` matched 335 Maggi products). For a value that is one tag
+ * (`readTagOperators`).
+ */
+export function taxonomyLiveIds(value: string): [string] | [string, string] {
+  return holdsLiveSyntax(value) ? taxonomyTextIds(value) : [value.trim()];
 }
 
 /**
@@ -815,10 +864,18 @@ export type TaxonomySearchResult = {
    */
   total_in_facet?: number;
   /**
-   * Count of entries matching the search term, before the `limit` cap. Drives the truncation
-   * decision so a filtered result is never reported as truncated against the full facet size.
+   * True when the live lookup settled nothing, so `tags` and `matched_in_facet` cover the offline
+   * sample alone: a page that runs out is not the end of the vocabulary's list.
    */
-  matched_in_facet: number;
+  lookup_failed?: true;
+  /**
+   * Count of the whole list `tags` is a page of: the entries matching the search term, or every
+   * entry listed without one. Paging and the truncation decision read it, so a filtered result is
+   * never measured against the full facet size. Absent when there was no list to count: a failed
+   * lookup of a term the offline sample holds nothing for, or a facet with no sample and no term.
+   * So 0 always means the vocabulary answered and nothing matched.
+   */
+  matched_in_facet?: number;
   /**
    * Agent-facing caveat about how this answer was produced — that the vocabulary listed is the
    * offline sample, or that a facet with none lists nothing without a search term, that the live
@@ -1121,24 +1178,32 @@ export class TaxonomyService {
    * and its suggestions merged behind the embedded matches, led by the tag the term names
    * (`confirmedTag`); without one, the embedded sample is listed, because the upstream endpoint
    * suggests against a term and cannot enumerate a facet — so live-only facets ask for a term.
+   *
+   * Returns the `limit` entries after the first `offset` of the whole ranked list. The upstream has
+   * no cursor, so every page looks the term up again and ranks the whole answer: pages line up as
+   * long as that answer stays the same, and `matched_in_facet` is what shows that it did not.
    */
   async search(
     facet: Facet,
     search: string | undefined,
     limit: number,
     ctx: Context,
+    offset = 0,
   ): Promise<TaxonomySearchResult> {
     const term = search?.trim();
+    const page = (list: readonly TaxonomyEntry[]) => list.slice(offset, offset + limit);
 
     if (!isLiveFacet(facet)) {
       const embedded = TAXONOMY[facet];
-      const match = term ? matchTerm(term) : undefined;
-      const matched = match ? embedded.filter((entry) => matchesTerm(entry, match)) : embedded;
+      const matched = term ? closedMatches(embedded, term) : embedded;
       return {
         facet,
-        tags: matched.slice(0, limit).map(toTag),
+        tags: page(matched).map(toTag),
         total_in_facet: embedded.length,
         matched_in_facet: matched.length,
+        ...(matched.length === 0 && {
+          notice: `No ${facet} tag matched "${term}". The facet is complete: omit search to list all ${embedded.length} of its tags.`,
+        }),
       };
     }
 
@@ -1148,7 +1213,6 @@ export class TaxonomyService {
         return {
           facet,
           tags: [],
-          matched_in_facet: 0,
           notice:
             facet === 'origins'
               ? 'Open Food Facts cannot list the origins vocabulary without a search term, so pass a search term, for example "sicil" for en:sicily.'
@@ -1157,7 +1221,7 @@ export class TaxonomyService {
       }
       return {
         facet,
-        tags: embedded.slice(0, limit).map(toTag),
+        tags: page(embedded).map(toTag),
         matched_in_facet: embedded.length,
         notice: `This is this server's offline ${facet} sample (${embedded.length} entries), not the Open Food Facts ${facet} taxonomy, which is far larger and cannot be listed in full — pass a search term to resolve one against the live vocabulary.`,
       };
@@ -1199,13 +1263,15 @@ export class TaxonomyService {
         );
       }
       const fallback = confirmedFirst(offline.map(toTag), confirmedTag(key, embedded), embedded);
+      const tags = page(fallback);
       const listed = isSampled(facet)
-        ? `These ${fallback.length} result(s) come from this server's offline sample of ${embedded.length} entries, so a term the sample does not cover reads as no match here even when the tag exists upstream.`
+        ? `These ${tags.length} result(s) come from this server's offline sample of ${embedded.length} entries, so a term the sample does not cover reads as no match here even when the tag exists upstream.`
         : `No ${facet} tags are listed, because this facet resolves only against the live vocabulary: the empty list does not mean the term has no tag.`;
       return {
         facet,
-        tags: fallback.slice(0, limit),
-        matched_in_facet: fallback.length,
+        tags,
+        lookup_failed: true,
+        ...(fallback.length > 0 && { matched_in_facet: fallback.length }),
         notice: fallbackNotice(failure, facet, message, listed, answer.status !== 'failed'),
       };
     }
@@ -1237,14 +1303,18 @@ export class TaxonomyService {
       embedded,
     );
     const hint = NO_MATCH_HINT[facet];
+    const caveats = [
+      merged.length === 0 &&
+        `No ${facet} tag matched "${term}" in the Open Food Facts vocabulary, which completes a term from the start of a tag's name or one of its synonyms: try fewer words, from the start of the name you mean ("hummus" rather than "hummus dip")${hint ? `; note also that ${hint}` : ''}.`,
+      answer.suggestions.length >= MAX_AUTOCOMPLETE_SIZE &&
+        `Open Food Facts answered "${term}" with ${MAX_AUTOCOMPLETE_SIZE} suggestions, the most one lookup asks for, so this list and its count may leave tags out. Narrow the search term with a more specific word.`,
+    ].filter(Boolean);
 
     return {
       facet,
-      tags: merged.slice(0, limit),
+      tags: page(merged),
       matched_in_facet: merged.length,
-      ...(merged.length === 0 && {
-        notice: `No ${facet} tag matched "${term}" in the Open Food Facts vocabulary, which completes a term from the start of a tag's name or one of its synonyms: try fewer words, from the start of the name you mean ("hummus" rather than "hummus dip")${hint ? `; note also that ${hint}` : ''}.`,
-      }),
+      ...(caveats.length > 0 && { notice: caveats.join(' ') }),
     };
   }
 }

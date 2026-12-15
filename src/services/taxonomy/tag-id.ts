@@ -70,3 +70,12 @@ export function tagIdOf(text: string, foldLetters: boolean): string {
 
 /** A language prefix on a taxonomy value: `en:`, `FR:`. */
 export const LANGUAGE_PREFIX = /^([a-z]{2}):/i;
+
+/**
+ * Whether a taxonomy value names a tag at all: something of it is left once its language prefix and
+ * the characters a tag ID drops are gone. `-`, `!!!`, `en:`, and `<>` name none, and
+ * `/api/v2/search` drops the filter for some of them; an emoji or `。` is kept, so names one.
+ */
+export function namesTag(value: string): boolean {
+  return tagIdOf(value.trim().replace(LANGUAGE_PREFIX, ''), false) !== '';
+}

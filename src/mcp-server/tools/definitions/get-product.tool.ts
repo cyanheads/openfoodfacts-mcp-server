@@ -7,12 +7,15 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { markdownImage } from '@cyanheads/mcp-ts-core/utils';
 import {
+  figureText,
   GREEN_SCORE_POINTS_DESCRIPTION,
   gradeWithPoints,
+  MODIFIERS_MEANING,
   NUTRISCORE_POINTS_DESCRIPTION,
   type StoredAsSold,
   settleStoredAsSold,
   storedAsSoldSchema,
+  unreadBesideStoredSet,
 } from '@/mcp-server/tools/definitions/compare-products.tool.js';
 import {
   isRenamed,
@@ -28,7 +31,11 @@ import {
   recordDates,
   recordDatesLine,
 } from '@/mcp-server/tools/record-metadata.js';
-import { holdsOnlyPreparedFigures } from '@/services/openfoodfacts/nutrition-sets.js';
+import {
+  holdsOnlyPreparedFigures,
+  type NutrimentBasis,
+  nutrimentFigure,
+} from '@/services/openfoodfacts/nutrition-sets.js';
 import { getOpenFoodFactsService } from '@/services/openfoodfacts/openfoodfacts-service.js';
 import {
   BARCODE_PATTERN,
@@ -37,6 +44,7 @@ import {
   type RawIngredient,
   type RawNutriments,
   type RawProduct,
+  stripBarcodeSpacing,
 } from '@/services/openfoodfacts/types.js';
 import { mdCodeFence, mdInline } from '@/utils/markdown.js';
 
@@ -113,28 +121,30 @@ type NamedNutriments = {
 type NormalizedNutriments = NamedNutriments & {
   additional_100g?: Record<string, NutrimentEntry>;
   additional_serving?: Record<string, NutrimentEntry>;
+  modifiers?: Record<string, string>;
   stored_as_sold?: StoredAsSold;
 };
 
 /**
- * Maps raw hyphenated nutriment keys → named output schema keys. `carbohydrates-total` (total
- * carbohydrates including fiber) is a nutrient of its own in Open Food Facts' taxonomy, beside
- * `carbohydrates`, so each keeps its own field and neither is derived from the other.
+ * The named output fields: each one's hyphenated Open Food Facts nutrient, its basis, and its key.
+ * `carbohydrates-total` (total carbohydrates including fiber) is a nutrient of its own in Open Food
+ * Facts' taxonomy, beside `carbohydrates`, so each keeps its own field and neither is derived from
+ * the other.
  */
-const NUTRIMENT_MAP: [string, keyof NamedNutriments][] = [
-  ['energy-kcal_100g', 'energy_kcal_100g'],
-  ['fat_100g', 'fat_100g'],
-  ['saturated-fat_100g', 'saturated_fat_100g'],
-  ['carbohydrates_100g', 'carbohydrates_100g'],
-  ['carbohydrates-total_100g', 'carbohydrates_total_100g'],
-  ['sugars_100g', 'sugars_100g'],
-  ['fiber_100g', 'fiber_100g'],
-  ['proteins_100g', 'proteins_100g'],
-  ['salt_100g', 'salt_100g'],
-  ['sodium_100g', 'sodium_100g'],
-  ['energy-kcal_serving', 'energy_kcal_serving'],
-  ['fat_serving', 'fat_serving'],
-  ['sugars_serving', 'sugars_serving'],
+const NUTRIMENT_MAP: [nutrient: string, basis: NutrimentBasis, key: keyof NamedNutriments][] = [
+  ['energy-kcal', '_100g', 'energy_kcal_100g'],
+  ['fat', '_100g', 'fat_100g'],
+  ['saturated-fat', '_100g', 'saturated_fat_100g'],
+  ['carbohydrates', '_100g', 'carbohydrates_100g'],
+  ['carbohydrates-total', '_100g', 'carbohydrates_total_100g'],
+  ['sugars', '_100g', 'sugars_100g'],
+  ['fiber', '_100g', 'fiber_100g'],
+  ['proteins', '_100g', 'proteins_100g'],
+  ['salt', '_100g', 'salt_100g'],
+  ['sodium', '_100g', 'sodium_100g'],
+  ['energy-kcal', '_serving', 'energy_kcal_serving'],
+  ['fat', '_serving', 'fat_serving'],
+  ['sugars', '_serving', 'sugars_serving'],
 ];
 
 /**
@@ -143,7 +153,7 @@ const NUTRIMENT_MAP: [string, keyof NamedNutriments][] = [
  * asymmetric across suffixes: `saturated-fat_100g` is named while `saturated-fat_serving` is not,
  * so excluding by base name would drop the per-serving figure from both surfaces.
  */
-const NAMED_RAW_KEYS = new Set(NUTRIMENT_MAP.map(([rawKey]) => rawKey));
+const NAMED_RAW_KEYS = new Set(NUTRIMENT_MAP.map(([nutrient, basis]) => `${nutrient}${basis}`));
 
 /**
  * Base keys that live in the nutriments map but are not nutrients. Open Food Facts stores the NOVA
@@ -198,24 +208,31 @@ function normalizedUnit(base: string): string | undefined {
 const NUTRIMENT_UNIT_DESCRIPTION =
   'Unit Open Food Facts normalizes this nutrient to: "g" for most, "kJ" for energy, energy_kj, and energy_from_fat, "kcal" for energy_kcal, "% vol" for alcohol, "%" for the fruits-vegetables, collagen, cocoa, whole-grain, moisture, and crude (ash, fat, fibre, protein) ratios, and "mmol/l" for water hardness; a _prepared entry takes its base nutrient\'s unit. Absent for the unitless pH and glycemic index.';
 
+/** A nutrient's name in the open maps and in `modifiers`: hyphens become underscores. */
+const nutrientName = (base: string) => base.replaceAll('-', '_');
+
 /**
- * Collects every numeric nutrient carrying `suffix` that is not already a named field, keyed by the
- * hyphen-free base name and labeled with its normalized unit. Values are passed through as Open
- * Food Facts normalized them, never rescaled.
+ * Collects every figure on `basis` that is not already a named field, keyed by `nutrientName` and
+ * labeled with its normalized unit, and notes in `modifiers` the modifier of each that has one.
+ * Values are passed through as Open Food Facts normalized them, never rescaled.
  */
 function collectAdditional(
   raw: RawNutriments,
-  suffix: '_100g' | '_serving',
+  basis: NutrimentBasis,
+  modifiers: Map<string, string>,
 ): Record<string, NutrimentEntry> | undefined {
   const result: Record<string, NutrimentEntry> = {};
-  for (const [rawKey, value] of Object.entries(raw)) {
-    if (typeof value !== 'number' || !rawKey.endsWith(suffix) || NAMED_RAW_KEYS.has(rawKey)) {
-      continue;
-    }
-    const base = rawKey.slice(0, -suffix.length);
+  for (const rawKey of Object.keys(raw)) {
+    if (!rawKey.endsWith(basis) || NAMED_RAW_KEYS.has(rawKey)) continue;
+    const base = rawKey.slice(0, -basis.length);
     if (NON_NUTRIMENT_BASE_KEYS.has(base)) continue;
+    const figure = nutrimentFigure(raw, base, basis);
+    if (!figure) continue;
+    const { value, modifier } = figure;
     const unit = normalizedUnit(base);
-    result[base.replace(/-/g, '_')] = { value, ...(unit !== undefined && { unit }) };
+    const name = nutrientName(base);
+    result[name] = { value, ...(unit !== undefined && { unit }) };
+    if (modifier !== undefined) modifiers.set(name, modifier);
   }
   return Object.keys(result).length > 0 ? result : undefined;
 }
@@ -224,14 +241,18 @@ function collectAdditional(
 function normalizeNutriments(raw: RawNutriments | undefined): NormalizedNutriments | undefined {
   if (!raw) return;
   const result: NormalizedNutriments = {};
-  for (const [rawKey, outKey] of NUTRIMENT_MAP) {
-    const v = raw[rawKey];
-    if (typeof v === 'number') result[outKey] = v;
+  const modifiers = new Map<string, string>();
+  for (const [nutrient, basis, key] of NUTRIMENT_MAP) {
+    const figure = nutrimentFigure(raw, nutrient, basis);
+    if (!figure) continue;
+    result[key] = figure.value;
+    if (figure.modifier !== undefined) modifiers.set(nutrientName(nutrient), figure.modifier);
   }
-  const additional_100g = collectAdditional(raw, '_100g');
+  const additional_100g = collectAdditional(raw, '_100g', modifiers);
   if (additional_100g) result.additional_100g = additional_100g;
-  const additional_serving = collectAdditional(raw, '_serving');
+  const additional_serving = collectAdditional(raw, '_serving', modifiers);
   if (additional_serving) result.additional_serving = additional_serving;
+  if (modifiers.size > 0) result.modifiers = Object.fromEntries(modifiers);
 
   return Object.keys(result).length > 0 ? result : undefined;
 }
@@ -255,10 +276,14 @@ function byPreparation(map: Record<string, RenderedEntry[1]> = {}): {
   };
 }
 
-/** Render open-map nutrients as markdown bullets, each carrying its unit. */
-function additionalLines(entries: RenderedEntry[]): string[] {
+/** Render open-map nutrients as markdown bullets, each carrying its modifier and its unit. */
+function additionalLines(
+  entries: RenderedEntry[],
+  modifiers: ReadonlyMap<string, string>,
+): string[] {
   return entries.map(
-    ([key, { value, unit }]) => `  - ${mdInline(key)}: ${value}${unit ? ` ${mdInline(unit)}` : ''}`,
+    ([key, { value, unit }]) =>
+      `  - ${mdInline(key)}: ${figureText(value, modifiers.get(key))}${unit ? ` ${mdInline(unit)}` : ''}`,
   );
 }
 
@@ -500,6 +525,7 @@ export const offGetProductTool = tool('off_get_product', {
   input: z.object({
     barcode: z
       .string()
+      .overwrite(stripBarcodeSpacing)
       .regex(BARCODE_PATTERN, BARCODE_PATTERN_MESSAGE)
       .describe(
         'Product barcode, digits only: 4–40 digits after any leading zeros; the barcode of an off_search_products row works as is. Example: "3017620422003" (Nutella FR).',
@@ -516,7 +542,7 @@ export const offGetProductTool = tool('off_get_product', {
     barcode: z
       .string()
       .describe(
-        'The input barcode, echoed back unchanged, even when Open Food Facts holds the record under another form of the code (030000010402 resolves to 0030000010402).',
+        'The input barcode, echoed as its digits with any spaces and invisible characters removed, even when Open Food Facts holds the record under another form of the code (030000010402 resolves to 0030000010402).',
       ),
     product: z
       .object({
@@ -709,6 +735,15 @@ export const offGetProductTool = tool('off_get_product', {
               .optional()
               .describe(
                 "The same nutrients per serving, plus the per-serving figures of macros named only on the _100g side (saturated_fat, carbohydrates, carbohydrates_total, fiber, proteins, salt, sodium). Percent, % vol, and unitless figures are concentrations, equal to the per-100 figure. A _prepared key is scaled from the per-100 figure by serving_quantity, often a powder's dry portion rather than the prepared serving, so it can describe a fraction of what is consumed.",
+              ),
+            modifiers: z
+              .record(
+                z.string().describe('Nutrient name, _prepared suffix included.'),
+                z.string().describe('The modifier as stored.'),
+              )
+              .optional()
+              .describe(
+                `The modifier Open Food Facts stores with each nutrient that has one, keyed as the additional maps spell it (energy_kcal, saturated_fat, sugars_prepared); one entry covers the per-100 and per-serving figures. ${MODIFIERS_MEANING}`,
               ),
             stored_as_sold: storedAsSoldSchema('this product'),
           })
@@ -945,7 +980,12 @@ export const offGetProductTool = tool('off_get_product', {
       source: read.source,
       ...(read.source === 'off_mirror' && { mirror_as_of: read.mirrorAsOf }),
       ...(read.source === 'off_mirror' &&
-        read.unread && { mirror_fields_unread: unreadFieldsNote(read.unread, read.mirrorAsOf) }),
+        read.unread && {
+          mirror_fields_unread: unreadFieldsNote(
+            unreadBesideStoredSet(read.unread, settled?.stored_as_sold),
+            read.mirrorAsOf,
+          ),
+        }),
     };
   },
 
@@ -1016,42 +1056,60 @@ export const offGetProductTool = tool('off_get_product', {
       // other key keeps its section and its order.
       const open100 = byPreparation(n.additional_100g);
       const openServing = byPreparation(n.additional_serving);
+      const modifiers = new Map(Object.entries(n.modifiers ?? {}));
+      const figure = (nutrient: string, value: number) =>
+        figureText(value, modifiers.get(nutrient));
 
       // Open Food Facts stores liquids per 100 ml under the same _100g keys and no field reliably
       // says which basis a record is on, so the heading names both rather than asserting one.
       // A sub-nutrient nests only under its own parent: Saturated fat under Fat, Sugars under
       // Carbohydrates, else under Total carbohydrates. With no parent line it stands on a line of
       // its own, so it never reads as part of the line above it.
-      const sub = (label: string, value: number, nested: boolean) =>
-        nested ? `  - ${label}: ${value}g` : `**${label}:** ${value}g`;
+      const sub = (label: string, grams: string, nested: boolean) =>
+        nested ? `  - ${label}: ${grams}g` : `**${label}:** ${grams}g`;
       const carbs = n.carbohydrates_100g;
       const carbsTotal = n.carbohydrates_total_100g;
       const sugars =
         n.sugars_100g === undefined
           ? []
-          : [sub('Sugars', n.sugars_100g, carbs !== undefined || carbsTotal !== undefined)];
+          : [
+              sub(
+                'Sugars',
+                figure('sugars', n.sugars_100g),
+                carbs !== undefined || carbsTotal !== undefined,
+              ),
+            ];
       const per100: string[] = [];
-      if (n.energy_kcal_100g !== undefined) per100.push(`**Energy:** ${n.energy_kcal_100g} kcal`);
-      if (n.fat_100g !== undefined) per100.push(`**Fat:** ${n.fat_100g}g`);
-      if (n.saturated_fat_100g !== undefined) {
-        per100.push(sub('Saturated fat', n.saturated_fat_100g, n.fat_100g !== undefined));
+      if (n.energy_kcal_100g !== undefined) {
+        per100.push(`**Energy:** ${figure('energy_kcal', n.energy_kcal_100g)} kcal`);
       }
-      if (carbs !== undefined) per100.push(`**Carbohydrates:** ${carbs}g`, ...sugars);
+      if (n.fat_100g !== undefined) per100.push(`**Fat:** ${figure('fat', n.fat_100g)}g`);
+      if (n.saturated_fat_100g !== undefined) {
+        const grams = figure('saturated_fat', n.saturated_fat_100g);
+        per100.push(sub('Saturated fat', grams, n.fat_100g !== undefined));
+      }
+      if (carbs !== undefined) {
+        per100.push(`**Carbohydrates:** ${figure('carbohydrates', carbs)}g`, ...sugars);
+      }
       if (carbsTotal !== undefined) {
         per100.push(
-          `**Total carbohydrates (incl. fiber):** ${carbsTotal}g`,
+          `**Total carbohydrates (incl. fiber):** ${figure('carbohydrates_total', carbsTotal)}g`,
           ...(carbs === undefined ? sugars : []),
         );
       } else if (carbs === undefined) {
         per100.push(...sugars);
       }
-      if (n.fiber_100g !== undefined) per100.push(`**Fiber:** ${n.fiber_100g}g`);
-      if (n.proteins_100g !== undefined) per100.push(`**Protein:** ${n.proteins_100g}g`);
-      if (n.salt_100g !== undefined) per100.push(`**Salt:** ${n.salt_100g}g`);
-      if (n.sodium_100g !== undefined) per100.push(`**Sodium:** ${n.sodium_100g}g`);
+      if (n.fiber_100g !== undefined) per100.push(`**Fiber:** ${figure('fiber', n.fiber_100g)}g`);
+      if (n.proteins_100g !== undefined) {
+        per100.push(`**Protein:** ${figure('proteins', n.proteins_100g)}g`);
+      }
+      if (n.salt_100g !== undefined) per100.push(`**Salt:** ${figure('salt', n.salt_100g)}g`);
+      if (n.sodium_100g !== undefined) {
+        per100.push(`**Sodium:** ${figure('sodium', n.sodium_100g)}g`);
+      }
       if (open100.asSold.length > 0) {
         per100.push('**Other nutrients per 100 g / 100 ml:**');
-        per100.push(...additionalLines(open100.asSold));
+        per100.push(...additionalLines(open100.asSold, modifiers));
       }
       if (per100.length > 0) lines.push('\n### Nutrition per 100 g / 100 ml', ...per100);
 
@@ -1062,13 +1120,16 @@ export const offGetProductTool = tool('off_get_product', {
         openServing.asSold.length > 0
       ) {
         lines.push(...servingSectionHead('Nutrition per serving', p.serving_size));
-        if (n.energy_kcal_serving !== undefined)
-          lines.push(`**Energy:** ${n.energy_kcal_serving} kcal`);
-        if (n.fat_serving !== undefined) lines.push(`**Fat:** ${n.fat_serving}g`);
-        if (n.sugars_serving !== undefined) lines.push(`**Sugars:** ${n.sugars_serving}g`);
+        if (n.energy_kcal_serving !== undefined) {
+          lines.push(`**Energy:** ${figure('energy_kcal', n.energy_kcal_serving)} kcal`);
+        }
+        if (n.fat_serving !== undefined) lines.push(`**Fat:** ${figure('fat', n.fat_serving)}g`);
+        if (n.sugars_serving !== undefined) {
+          lines.push(`**Sugars:** ${figure('sugars', n.sugars_serving)}g`);
+        }
         if (openServing.asSold.length > 0) {
           lines.push('**Other nutrients per serving:**');
-          lines.push(...additionalLines(openServing.asSold));
+          lines.push(...additionalLines(openServing.asSold, modifiers));
         }
       }
 
@@ -1091,7 +1152,7 @@ export const offGetProductTool = tool('off_get_product', {
       if (open100.prepared.length > 0) {
         lines.push(
           '\n### Nutrition per 100 g / 100 ml, as prepared',
-          ...additionalLines(open100.prepared),
+          ...additionalLines(open100.prepared, modifiers),
         );
       }
 
@@ -1099,7 +1160,7 @@ export const offGetProductTool = tool('off_get_product', {
         lines.push(
           ...servingSectionHead('Nutrition per serving, as prepared', p.serving_size),
           "*Open Food Facts scales these from the per-100 figures by serving_quantity, which is often a powder's dry portion rather than the prepared serving.*",
-          ...additionalLines(openServing.prepared),
+          ...additionalLines(openServing.prepared, modifiers),
         );
       }
     } else if (notRequested('nutriments')) {

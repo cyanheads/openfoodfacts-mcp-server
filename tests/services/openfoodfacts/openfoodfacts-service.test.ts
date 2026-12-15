@@ -26,16 +26,18 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 /** `OFF_MIRROR_PATH` as the mocked config reads it: unset unless a mirror test points it at a store. */
 const mirrorConfig = vi.hoisted(() => ({ mirrorPath: undefined as string | undefined }));
 
-vi.mock('@/config/server-config.js', () => ({
-  getServerConfig: vi.fn(() => ({
+vi.mock('@/config/server-config.js', () => {
+  const config = () => ({
     baseUrl: 'https://world.openfoodfacts.org',
     rateLimitProduct: 100,
     rateLimitSearch: 10,
     rateLimitTextSearch: 10,
     rateLimitTaxonomy: 100,
+    clampLimits: true,
     mirrorPath: mirrorConfig.mirrorPath,
-  })),
-}));
+  });
+  return { getServerConfig: vi.fn(config), activeServerConfig: config };
+});
 
 // A pass-through spy, so a case can tell whether the store ran a tag search at all.
 vi.mock('@/services/mirror/mirror-queries.js', async (importOriginal) => {
@@ -233,6 +235,13 @@ function callsBesideProbe(): unknown[][] {
   return vi.mocked(global.fetch).mock.calls.filter((call) => !isTextIndexProbe(call));
 }
 
+/** The JSON bodies of the text searches sent, in order, the date probe and any lookup left out. */
+function searchBodies(): Record<string, unknown>[] {
+  return callsBesideProbe()
+    .filter(([input]) => String(input) === TEXT_SEARCH_URL)
+    .map((call) => JSON.parse(String((call[1] as RequestInit).body)));
+}
+
 /**
  * A fetch stub handing every request but the text index date probe to `answer`, and failing the
  * probe at once with an empty index answer, so answers a case queues are never spent on it.
@@ -251,6 +260,7 @@ function makeService(): OpenFoodFactsService {
     rateLimitSearch: 100,
     rateLimitTextSearch: 100,
     rateLimitTaxonomy: 100,
+    clampLimits: true,
   });
 }
 
@@ -2029,6 +2039,7 @@ describe('OpenFoodFactsService', () => {
         rateLimitSearch: 1,
         rateLimitTextSearch: 1,
         rateLimitTaxonomy: 1,
+        clampLimits: true,
       });
       const ctx = createMockContext({ errors: offGetProductTool.errors });
       global.fetch = vi
@@ -2059,6 +2070,7 @@ describe('OpenFoodFactsService', () => {
         rateLimitSearch: 100,
         rateLimitTextSearch: 100,
         rateLimitTaxonomy: 100,
+        clampLimits: true,
       });
     }
 
@@ -2070,6 +2082,7 @@ describe('OpenFoodFactsService', () => {
         rateLimitSearch,
         rateLimitTextSearch,
         rateLimitTaxonomy: 100,
+        clampLimits: true,
       });
     }
 
@@ -2276,6 +2289,7 @@ describe('OpenFoodFactsService', () => {
         rateLimitSearch: 1,
         rateLimitTextSearch: 1,
         rateLimitTaxonomy: 1,
+        clampLimits: true,
       });
       const ctx = createMockContext({ errors: offSearchProductsTool.errors });
       global.fetch = besideProbe(async (input: unknown) => {
@@ -2300,6 +2314,7 @@ describe('OpenFoodFactsService', () => {
         rateLimitSearch: 100,
         rateLimitTextSearch: 100,
         rateLimitTaxonomy: 2,
+        clampLimits: true,
       });
       const ctx = createMockContext();
       global.fetch = vi.fn().mockResolvedValue(mockResponse('Service Unavailable', 503));
@@ -2320,6 +2335,7 @@ describe('OpenFoodFactsService', () => {
           rateLimitSearch: 100,
           rateLimitTextSearch: 100,
           rateLimitTaxonomy: 100,
+          clampLimits: true,
         })),
       }));
       vi.resetModules();
@@ -3511,6 +3527,8 @@ describe('OpenFoodFactsService', () => {
         fields: [...TEXT_FIELD_LIST, 'nutriments'],
         page: 1,
         page_size: 20,
+        // No query to rank by (#124).
+        sort_by: '-popularity_key',
       });
     });
 
@@ -3724,6 +3742,624 @@ describe('OpenFoodFactsService', () => {
     });
   });
 
+  // ── #124: grade counts over every match, and the order of a search with no query ──
+
+  describe('facets (#124)', () => {
+    type Bucket = { key?: unknown; name?: string; count?: unknown; selected?: unknown };
+    type SearchOutput = {
+      total: number;
+      page_count: number;
+      source: string;
+      facets?: Record<
+        string,
+        { counts: { value: string; count: number }[]; without_value?: number }
+      >;
+      notice?: string;
+      products: { barcode: string }[];
+    };
+
+    /** A facet as the index answers it: `[key, count]` pairs in its order, none selected. */
+    function facet(name: string, buckets: [string, number][], count_error_margin: unknown = 0) {
+      const items: Bucket[] = buckets.map(([key, count]) => ({
+        key,
+        name: key,
+        count,
+        selected: false,
+      }));
+      return { name, items, count_error_margin };
+    }
+
+    /** Breakfast cereals sold in France, live 2026-12-15: 8,047 matches, the same on every page. */
+    const CEREAL_FACETS = {
+      nova_group: facet('nova_group', [
+        ['4', 3097],
+        ['3', 1521],
+        ['1', 716],
+        ['2', 2],
+      ]),
+      nutriscore_grade: facet('nutriscore_grade', [
+        ['d', 2346],
+        ['c', 2255],
+        ['a', 1603],
+        ['unknown', 765],
+        ['b', 593],
+        ['e', 449],
+        ['not-applicable', 36],
+      ]),
+      environmental_score_grade: facet('environmental_score_grade', [
+        ['c', 2078],
+        ['d', 2056],
+        ['b', 1964],
+        ['a', 1575],
+        ['a-plus', 275],
+        ['e', 92],
+        ['unknown', 5],
+        ['f', 2],
+      ]),
+    };
+    const CEREALS = { categories_tag: 'en:breakfast-cereals', countries_tag: 'en:france' };
+    const ROW = { code: '3168930010265', product_name: 'Muesli' };
+    /** The counts above as a result lists them: in grade order, whatever order the index sent. */
+    const CEREAL_NOVA = [
+      { value: '1', count: 716 },
+      { value: '2', count: 2 },
+      { value: '3', count: 1521 },
+      { value: '4', count: 3097 },
+    ];
+
+    beforeEach(() => {
+      initOpenFoodFactsService();
+      initTaxonomyService();
+    });
+
+    /** Answers every text search with `answer` over one row, and confirms every tag asked for. */
+    function answerWith(answer: Record<string, unknown>): void {
+      global.fetch = besideProbe(async (input: unknown) => {
+        const url = new URL(String(input));
+        if (url.pathname === '/autocomplete') {
+          const q = url.searchParams.get('q') ?? '';
+          return mockResponse({ options: [{ id: `en:${q}`, text: q }] });
+        }
+        return mockResponse({
+          count: 8047,
+          is_count_exact: true,
+          page: 1,
+          page_size: 20,
+          page_count: 403,
+          timed_out: false,
+          hits: [ROW],
+          ...answer,
+        });
+      });
+    }
+
+    async function search(input: Record<string, unknown>) {
+      const result = await runToolContract(offSearchProductsTool, input);
+      expect(result.isError, JSON.stringify(result.structuredContent)).toBeFalsy();
+      return {
+        output: result.structuredContent as SearchOutput,
+        text: (result.content ?? []).map((block) => ('text' in block ? block.text : '')).join('\n'),
+      };
+    }
+
+    it('serves the rows and the NOVA counts of every match from one search, adding up to total', async () => {
+      answerWith({ facets: { nova_group: CEREAL_FACETS.nova_group } });
+
+      const { output, text } = await search({ ...CEREALS, facets: ['nova_group'] });
+
+      expect(searchBodies()).toHaveLength(1);
+      expect(searchBodies()[0]).toMatchObject({
+        q: 'categories:"en:breakfast-cereals" countries:"en:france"',
+        facets: ['nova_group'],
+        sort_by: '-popularity_key',
+        page: 1,
+        page_size: 20,
+      });
+      expect(output).toMatchObject({
+        total: 8047,
+        page_count: 1,
+        source: 'off_api',
+        products: [{ barcode: '3168930010265' }],
+      });
+      expect(output.facets).toEqual({
+        nova_group: { counts: CEREAL_NOVA, without_value: 2711 },
+      });
+      const { counts, without_value = 0 } = output.facets?.nova_group ?? { counts: [] };
+      expect(counts.reduce((sum, { count }) => sum + count, without_value)).toBe(output.total);
+      expect(text).toContain(
+        '**nova_group, all matches:** 1: 716 | 2: 2 | 3: 1521 | 4: 3097 | without_value: 2711',
+      );
+    });
+
+    it('asks for each grade under its index name and lists it in grade order, then the two non-grades', async () => {
+      answerWith({ facets: CEREAL_FACETS });
+
+      const { output, text } = await search({
+        ...CEREALS,
+        facets: ['ecoscore_grade', 'nova_group', 'nutrition_grade'],
+      });
+
+      expect(searchBodies()[0]?.facets).toEqual([
+        'environmental_score_grade',
+        'nova_group',
+        'nutriscore_grade',
+      ]);
+      expect(output.facets).toEqual({
+        ecoscore_grade: {
+          counts: [
+            { value: 'a-plus', count: 275 },
+            { value: 'a', count: 1575 },
+            { value: 'b', count: 1964 },
+            { value: 'c', count: 2078 },
+            { value: 'd', count: 2056 },
+            { value: 'e', count: 92 },
+            { value: 'f', count: 2 },
+            { value: 'unknown', count: 5 },
+          ],
+          without_value: 0,
+        },
+        nova_group: { counts: CEREAL_NOVA, without_value: 2711 },
+        nutrition_grade: {
+          counts: [
+            { value: 'a', count: 1603 },
+            { value: 'b', count: 593 },
+            { value: 'c', count: 2255 },
+            { value: 'd', count: 2346 },
+            { value: 'e', count: 449 },
+            { value: 'unknown', count: 765 },
+            { value: 'not-applicable', count: 36 },
+          ],
+          without_value: 0,
+        },
+      });
+      expect(text).toContain(
+        '**nutrition_grade, all matches:** a: 1603 | b: 593 | c: 2255 | d: 2346 | e: 449 | unknown: 765 | not-applicable: 36 | without_value: 0',
+      );
+      expect(text).toContain('**ecoscore_grade, all matches:** a-plus: 275 | a: 1575');
+    });
+
+    it.each([
+      ['page 2', 2, 20, [ROW], '**8047 total products** (page 2 of 403'],
+      ['a page past the end', 82, 100, [], '**Page 82 is past the end of this result set**'],
+      ['a page every row was left off', 2, 20, [{ code: '1' }], 'lists no products**'],
+    ])('carries the same counts on %s, under its header', async (_l, page, size, hits, header) => {
+      answerWith({ page, hits, facets: { nova_group: CEREAL_FACETS.nova_group } });
+
+      const { output, text } = await search({
+        ...CEREALS,
+        facets: ['nova_group'],
+        page,
+        page_size: size,
+      });
+
+      expect(output.facets).toEqual({
+        nova_group: { counts: CEREAL_NOVA, without_value: 2711 },
+      });
+      expect(text.indexOf(header)).toBe(text.startsWith('**8047') ? 0 : text.indexOf(header));
+      expect(text.indexOf('**nova_group, all matches:** 1: 716')).toBeGreaterThan(
+        text.indexOf(header),
+      );
+      expect(text.indexOf('**nova_group, all matches:**')).toBeLessThan(
+        text.indexOf('**Source:**'),
+      );
+    });
+
+    it('reports a selected grade no match holds as 0', async () => {
+      // Organic yogurts sold in Germany at those grades, live 2026-12-15: 18 matches.
+      answerWith({
+        count: 18,
+        page_count: 1,
+        facets: {
+          nova_group: {
+            name: 'nova_group',
+            items: [
+              { key: '1', name: '1', count: 18, selected: true },
+              { key: '2', name: '2', count: null, selected: true },
+            ],
+            count_error_margin: 0,
+          },
+          environmental_score_grade: {
+            name: 'environmental_score_grade',
+            items: [
+              { key: 'a-plus', name: 'a-plus', count: 18, selected: true },
+              { key: 'f', name: 'f', count: null, selected: true },
+            ],
+            count_error_margin: 0,
+          },
+        },
+      });
+
+      const { output, text } = await search({
+        categories_tag: 'en:yogurts',
+        nova_group: ['1', '2'],
+        ecoscore_grade: ['a-plus', 'f'],
+        facets: ['nova_group', 'ecoscore_grade'],
+      });
+
+      expect(output.facets).toEqual({
+        nova_group: {
+          counts: [
+            { value: '1', count: 18 },
+            { value: '2', count: 0 },
+          ],
+          without_value: 0,
+        },
+        ecoscore_grade: {
+          counts: [
+            { value: 'a-plus', count: 18 },
+            { value: 'f', count: 0 },
+          ],
+          without_value: 0,
+        },
+      });
+      expect(text).toContain('**nova_group, all matches:** 1: 18 | 2: 0 | without_value: 0');
+    });
+
+    it('answers a search that matched nothing with its selected grades at 0 and no other count', async () => {
+      // Live 2026-12-15.
+      answerWith({
+        count: 0,
+        page_count: 0,
+        hits: [],
+        facets: {
+          nova_group: {
+            name: 'nova_group',
+            items: [{ key: '4', name: '4', count: null, selected: true }],
+            count_error_margin: 0,
+          },
+          nutriscore_grade: { name: 'nutriscore_grade', items: [], count_error_margin: 0 },
+        },
+      });
+
+      const { output, text } = await search({
+        ...CEREALS,
+        query: 'zzqqxxv',
+        nova_group: '4',
+        facets: ['nova_group', 'nutrition_grade'],
+      });
+
+      expect(output.facets).toEqual({
+        nova_group: { counts: [{ value: '4', count: 0 }], without_value: 0 },
+        nutrition_grade: { counts: [], without_value: 0 },
+      });
+      expect(text.split('\n').slice(0, 3)).toEqual([
+        '**No products found** (total: 0, page 1, 20 per page, showing 0)',
+        '**nova_group, all matches:** 4: 0 | without_value: 0',
+        '**nutrition_grade, all matches:** none counted | without_value: 0',
+      ]);
+      // The way past this index drops facets with the query.
+      expect(output.notice).toContain('re-run the same tag filters without query and facets');
+    });
+
+    it('lists the counts of a clipped total without without_value, and says why beside the paging', async () => {
+      // Products sold in France, live 2026-12-15: total stops at 10,000 while the counts go on.
+      answerWith({
+        count: 10_000,
+        is_count_exact: false,
+        page_count: 500,
+        facets: {
+          nova_group: facet('nova_group', [
+            ['4', 205_689],
+            ['3', 76_370],
+            ['1', 47_395],
+            ['2', 31_612],
+          ]),
+        },
+      });
+
+      const { output, text } = await search({ countries_tag: 'en:france', facets: ['nova_group'] });
+
+      expect(output.facets).toEqual({
+        nova_group: {
+          counts: [
+            { value: '1', count: 47_395 },
+            { value: '2', count: 31_612 },
+            { value: '3', count: 76_370 },
+            { value: '4', count: 205_689 },
+          ],
+        },
+      });
+      expect(output.notice).toContain('Page 1 of 500 reachable pages');
+      expect(output.notice).toContain(
+        'facets leaves out without_value: total stops at 10000, so how many matches hold no value cannot be worked out. The counts still cover every match, those past that total included.',
+      );
+      expect(text).toContain(
+        '**nova_group, all matches:** 1: 47395 | 2: 31612 | 3: 76370 | 4: 205689 | without_value: not known',
+      );
+      expect(text).toContain('facets leaves out without_value: total stops at 10000');
+    });
+
+    /** The NOVA facet above with its first bucket replaced. */
+    const withBucket = (bucket: unknown) => ({
+      ...CEREAL_FACETS.nova_group,
+      items: [bucket, ...CEREAL_FACETS.nova_group.items.slice(1)],
+    });
+
+    it.each<[string, unknown]>([
+      ['no facets at all', undefined],
+      ['a null facets', null],
+      ['no facet under the name asked for', { nova_groups: CEREAL_FACETS.nova_group }],
+      ['a null facet', { nova_group: null }],
+      ['a facet with no items', { nova_group: { name: 'nova_group', count_error_margin: 0 } }],
+      ['items that are no list', { nova_group: { items: { 4: 3097 }, count_error_margin: 0 } }],
+      ['a bucket that is no object', { nova_group: withBucket(3097) }],
+      ['a bucket without a key', { nova_group: withBucket({ count: 3097, selected: false }) }],
+      ['a numeric key', { nova_group: withBucket({ key: 4, count: 3097, selected: false }) }],
+      [
+        'a count in words',
+        { nova_group: withBucket({ key: '4', count: '3097', selected: false }) },
+      ],
+      ['a negative count', { nova_group: withBucket({ key: '4', count: -1, selected: false }) }],
+      ['a fractional count', { nova_group: withBucket({ key: '4', count: 1.5, selected: false }) }],
+      [
+        'a null count on a grade not filtered by',
+        { nova_group: withBucket({ key: '4', count: null, selected: false }) },
+      ],
+      ['one grade twice', { nova_group: withBucket({ key: '3', count: 3097, selected: false }) }],
+      [
+        // The filter's own "4" reads as held by none, while every match sits under another spelling.
+        'a selected grade whose matches are counted under another key',
+        {
+          nova_group: {
+            items: [
+              { key: '4', count: null, selected: true },
+              { key: '4.0', count: 8047, selected: false },
+            ],
+            count_error_margin: 0,
+          },
+        },
+      ],
+      [
+        'selected grades that hold fewer matches than the filter kept',
+        {
+          nova_group: {
+            items: [{ key: '4', count: 8000, selected: true }],
+            count_error_margin: 0,
+          },
+        },
+      ],
+    ])('reports no NOVA count for %s, names it, and still serves the rows', async (_l, facets) => {
+      answerWith({ facets });
+
+      const { output, text } = await search({ ...CEREALS, facets: ['nova_group'] });
+
+      expect(output).toMatchObject({ total: 8047, products: [{ barcode: '3168930010265' }] });
+      expect(output).not.toHaveProperty('facets');
+      expect(output.notice).toContain(
+        'The text index returned no counts this server can read for nova_group, so facets leaves it out. The rows and total stand.',
+      );
+      expect(text).not.toContain('all matches:**');
+    });
+
+    it('keeps the readable facets beside one it cannot read', async () => {
+      answerWith({
+        facets: { ...CEREAL_FACETS, nutriscore_grade: withBucket({ key: 'd', count: 'many' }) },
+      });
+
+      const { output } = await search({ ...CEREALS, facets: ['nova_group', 'nutrition_grade'] });
+
+      expect(output.facets).toEqual({
+        nova_group: { counts: CEREAL_NOVA, without_value: 2711 },
+      });
+      expect(output.notice).toContain('no counts this server can read for nutrition_grade');
+    });
+
+    it.each<[string, unknown, string]>([
+      [
+        'values summed under --other--',
+        facet('nova_group', [
+          ['4', 3097],
+          ['3', 1521],
+          ['1', 716],
+          ['2', 2],
+          ['--other--', 54],
+        ]),
+        'The index also counted "--other--" (54) for nova_group, which is no grade this server knows, so its without_value is left out.',
+      ],
+      [
+        // search-a-licious has carried code for this bucket: products with no value at all.
+        'keys that name no grade',
+        facet('nova_group', [
+          ['4', 3097],
+          ['3', 1521],
+          ['1', 716],
+          ['2', 2],
+          ['--none--', 2711],
+          ['5', 1],
+        ]),
+        'The index also counted "--none--" (2711) and "5" (1) for nova_group, which are no grades this server knows, so its without_value is left out.',
+      ],
+      [
+        'an error margin',
+        { ...CEREAL_FACETS.nova_group, count_error_margin: 3 },
+        'The index says each of its nova_group counts can fall short by up to 3, so its without_value is left out.',
+      ],
+      [
+        'no error margin given',
+        { ...CEREAL_FACETS.nova_group, count_error_margin: null },
+        'The index did not say how exact its nova_group counts are, so its without_value is left out.',
+      ],
+    ])('lists the grades without a without_value, and says why, on %s', async (_l, nova, why) => {
+      answerWith({ facets: { nova_group: nova } });
+
+      const { output, text } = await search({ ...CEREALS, facets: ['nova_group'] });
+
+      expect(output.facets).toEqual({ nova_group: { counts: CEREAL_NOVA } });
+      expect(output.notice).toContain(why);
+      expect(text).toContain('4: 3097 | without_value: not known');
+    });
+
+    it('leaves out without_value when the counts add up to more than total', async () => {
+      answerWith({ count: 5000, facets: { nova_group: CEREAL_FACETS.nova_group } });
+
+      const { output } = await search({ ...CEREALS, facets: ['nova_group'] });
+
+      expect(output.facets).toEqual({ nova_group: { counts: CEREAL_NOVA } });
+      expect(output.notice).toContain(
+        'The nova_group counts add up to 5336, more than total, so its without_value is left out.',
+      );
+    });
+
+    it('says why on a last page, which carries no other notice', async () => {
+      answerWith({
+        count: 1,
+        page_count: 1,
+        facets: { nova_group: facet('nova_group', [['4', 1]], 3) },
+      });
+
+      const { output } = await search({ ...CEREALS, facets: ['nova_group'] });
+
+      expect(output.notice).toBe(
+        'The index says each of its nova_group counts can fall short by up to 3, so its without_value is left out.',
+      );
+      expect(output).not.toHaveProperty('truncated');
+    });
+
+    it('is no filter: alone it is refused as no_filters with nothing sent', async () => {
+      answerWith({ facets: CEREAL_FACETS });
+
+      const result = await runToolContract(offSearchProductsTool, { facets: ['nova_group'] });
+
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          message:
+            'At least one search parameter is required. facets counts the matches of a search and is not one.',
+          data: { reason: 'no_filters' },
+        },
+      });
+      expect(global.fetch).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['a grade it does not count by', ['brands_tag']],
+      ['an index field name', ['nutriscore_grade']],
+      ['four entries', ['nova_group', 'nova_group', 'nova_group', 'nova_group']],
+    ])('refuses %s at its arguments', async (_label, facets) => {
+      const input: Record<string, unknown> = { ...CEREALS, facets };
+      const result = await runToolContract(offSearchProductsTool, input);
+      expect(result.structuredContent).toMatchObject({
+        error: { data: { reason: 'invalid_arguments' } },
+      });
+    });
+
+    it.each([
+      ['absent', {}],
+      ['empty', { facets: [] }],
+    ])('leaves a search alone when facets is %s', async (_label, extra) => {
+      answerWith({ facets: {} });
+      const { output, text } = await search({ query: 'muesli', ...extra });
+      expect(searchBodies()[0]).not.toHaveProperty('facets');
+      expect(output).not.toHaveProperty('facets');
+      expect(text).not.toContain('all matches:**');
+
+      global.fetch = vi.fn().mockResolvedValue(mockResponse(TAG_SEARCH_HITS));
+      await search({ categories_tag: 'en:hummus', ...extra });
+      expect(sentRequest().url).toContain('/api/v2/search?');
+    });
+
+    it('asks for a repeated facet once', async () => {
+      answerWith({ facets: CEREAL_FACETS });
+      await search({ ...CEREALS, facets: ['nova_group', 'nova_group'] });
+      expect(searchBodies()[0]?.facets).toEqual(['nova_group']);
+    });
+
+    it('names dropping facets as the way to the live database', async () => {
+      answerWith({ facets: CEREAL_FACETS });
+
+      const tagOnly = await search({ ...CEREALS, facets: ['nova_group'] });
+      const all = await search({
+        ...CEREALS,
+        query: 'muesli',
+        ingredients_tag: 'en:oat',
+        facets: ['nova_group'],
+      });
+
+      expect(tagOnly.text).toContain(
+        'This server answers facets only from this index. The same tag filters without facets read the live database',
+      );
+      expect(all.text).toContain(
+        'This server answers ingredients_tag and facets only from this index. The same tag filters without ingredients_tag, query, and facets read the live database',
+      );
+    });
+
+    it.each<[string, Record<string, unknown>, string]>([
+      [
+        'beside tag filters',
+        CEREALS,
+        'Re-run this search without nutrient_filters and facets, which reads the live database',
+      ],
+      [
+        'beside a query',
+        { ...CEREALS, query: 'muesli' },
+        'Re-run this search without nutrient_filters, pass up to 10 of its barcodes per call to off_compare_products, and keep the rows meeting sugars_100g < 0. That re-run is answered by this index too, so its candidates still come from it. This server answers facets only from this index. The same tag filters without query and facets read the live database',
+      ],
+      ['with no other filter', {}, 'First add tag filters that describe the products'],
+    ])('routes an empty nutrient search %s past the index', async (_label, filters, route) => {
+      answerWith({ count: 0, hits: [], facets: { nova_group: facet('nova_group', []) } });
+
+      const { output } = await search({
+        ...filters,
+        nutrient_filters: [{ nutrient: 'sugars', operator: 'lt', value: 0 }],
+        facets: ['nova_group'],
+      });
+
+      expect(output.notice).toContain(route);
+    });
+  });
+
+  describe('the order of a text-index search with no sort_by (#124)', () => {
+    const SUGARS = [{ nutrient: 'sugars' as const, operator: 'lt' as const, value: 8 }];
+
+    beforeEach(() => {
+      initOpenFoodFactsService();
+      initTaxonomyService();
+      global.fetch = besideProbe(async (input: unknown) =>
+        String(input).includes('/api/v2/search')
+          ? mockResponse('Service Unavailable', 503)
+          : String(input).includes('/autocomplete')
+            ? mockResponse({ options: [{ id: 'en:sugar', text: 'Sugar' }] })
+            : mockResponse(TEXT_SEARCH_HITS),
+      );
+    });
+
+    /** The body of the one text search a call sent. */
+    async function bodyOf(input: Record<string, unknown>): Promise<Record<string, unknown>> {
+      const result = await runToolContract(offSearchProductsTool, input);
+      expect(result.isError, JSON.stringify(result.structuredContent)).toBeFalsy();
+      const [body, ...more] = searchBodies();
+      expect(more).toEqual([]);
+      return body ?? {};
+    }
+
+    it.each<[string, Record<string, unknown>]>([
+      ['an ingredient filter', { ingredients_tag: 'en:sugar' }],
+      ['nutrient filters alone', { nutrient_filters: SUGARS }],
+      ['facets over a tag filter', { countries_tag: 'en:france', facets: ['nova_group'] }],
+      ['a tag search HTTP 503 moved there', { categories_tag: 'en:sugar' }],
+      ['a blank query', { query: ' ', ingredients_tag: 'en:sugar' }],
+    ])('asks for the most popular first on %s', async (_label, input) => {
+      expect((await bodyOf(input)).sort_by).toBe('-popularity_key');
+    });
+
+    it.each<[string, Record<string, unknown>]>([
+      ['alone', { query: 'chocolate' }],
+      ['beside an ingredient filter', { query: 'chocolate', ingredients_tag: 'en:sugar' }],
+      ['beside facets', { query: 'chocolate', facets: ['nova_group'] }],
+      ['beside nutrient filters', { query: 'chocolate', nutrient_filters: SUGARS }],
+    ])('leaves a query %s to the relevance ranking', async (_label, input) => {
+      expect(await bodyOf(input)).not.toHaveProperty('sort_by');
+    });
+
+    it.each<[string, Record<string, unknown>]>([
+      ['an ingredient filter', { ingredients_tag: 'en:sugar' }],
+      ['facets', { countries_tag: 'en:france', facets: ['nova_group'] }],
+      ['a query', { query: 'chocolate' }],
+      ['a tag search HTTP 503 moved there', { categories_tag: 'en:sugar' }],
+    ])('sends an explicit sort_by as given on %s', async (_label, input) => {
+      expect((await bodyOf({ ...input, sort_by: 'created_t' })).sort_by).toBe('-created_t');
+    });
+  });
+
   // ── #38, #101: the query reaches q as its words, each one required ───────
 
   describe('the query in q (#38, #101)', () => {
@@ -3916,6 +4552,32 @@ describe('OpenFoodFactsService', () => {
       },
     );
 
+    it.each([
+      // A heart and its emoji-style selector, a mark: 0.5.2 sent the selector alone.
+      ['a symbol with a variation selector', '❤️'],
+      ['a symbol keycap', '#️⃣'],
+      ['a zero-width-joined family', '👨‍👩‍👧'],
+      ['a flag', '🇫🇷'],
+      ['a skin tone', '👍🏽'],
+      ['a fraction', '½'],
+      ['a Roman numeral character', 'Ⅳ'],
+      ['two emoji with no space', '☕️🍫'],
+    ])('sends %s, %j, whole (#118)', async (_label, query) => {
+      await expect(qFor({ query })).resolves.toBe(query.toLowerCase());
+    });
+
+    it.each([
+      ['chocolat ❤️', 'chocolat'],
+      ['½ nutella', 'nutella'],
+      ['nutella _ ☕️', 'nutella'],
+      // A keycap holds its digit, and a mixed number its whole part.
+      ['1️⃣ chocolat', '1️⃣ chocolat'],
+      ['1½ chocolat', '1½ chocolat'],
+      ['100% 7-Up', '100 7 up'],
+    ])('leaves out of %j what holds no letter or digit (#118)', async (query, q) => {
+      await expect(qFor({ query })).resolves.toBe(q);
+    });
+
     it('keeps a field:value-shaped query as words rather than a field clause', async () => {
       // The colon separates words, so `nutriscore_grade` is an ordinary word, not a field.
       await expect(qFor({ query: 'nutriscore_grade:a' })).resolves.toBe('nutriscore_grade a');
@@ -4027,8 +4689,8 @@ describe('OpenFoodFactsService', () => {
       return sentRequest().body;
     }
 
-    it('sends the hummus search without the filter as it always has, on both paths', async () => {
-      // Characterization, pinned before the filter existed: the requests it must leave alone.
+    it('sends the hummus search without the filter unchanged by it, on both paths', async () => {
+      // Characterization: the requests the filter must leave alone.
       expect(await tagUrl(HUMMUS)).toBe(HUMMUS_URL);
       expect(await textBody({ ...HUMMUS, query: 'classic' })).toEqual({
         q: `${HUMMUS_Q} classic`,
@@ -4043,6 +4705,7 @@ describe('OpenFoodFactsService', () => {
         fields: [...TEXT_FIELD_LIST, 'nutriments'],
         page: 1,
         page_size: 20,
+        sort_by: '-popularity_key',
       });
     });
 
@@ -4083,6 +4746,7 @@ describe('OpenFoodFactsService', () => {
         fields: [...TEXT_FIELD_LIST, 'nutriments'],
         page: 1,
         page_size: 20,
+        sort_by: '-popularity_key',
       });
     });
 
@@ -5332,28 +5996,32 @@ describe('OpenFoodFactsService', () => {
         expect(listedSugars(outputs[1] as SearchOutput)).toEqual([2, 3.1]);
       });
 
-      it('fills a capped 100-row page from an over-cap page_size with every row returned', async () => {
-        const hits = Array.from({ length: 100 }, (_, i) => ({
+      it('fills a capped 1,000-row page from an over-cap page_size with every row returned', async () => {
+        const hits = Array.from({ length: 1000 }, (_, i) => ({
           code: String(3_017_620_422_003 + i),
           nutriments: { sugars_100g: i % 2 === 0 ? 2 : 3.5 },
         }));
-        global.fetch = vi.fn().mockResolvedValue(textHits(hits, 1813));
+        global.fetch = besideProbe(vi.fn().mockResolvedValue(textHits(hits, 1813)));
 
         const result = await runToolContract(offSearchProductsTool, {
           nutrient_filters: [{ nutrient: 'sugars', operator: 'lte', value: 3 }],
-          page_size: 150,
+          page_size: 1500,
         });
 
-        expect(sentRequest().body?.page_size).toBe(100);
+        expect(callsBesideProbe()).toHaveLength(1);
+        expect(sentRequest().body?.page_size).toBe(1000);
         expect(result.structuredContent).toMatchObject({
-          page_size: 100,
-          page_count: 100,
-          last_page: 19,
+          page_size: 1000,
+          page_count: 1000,
+          last_page: 2,
         });
-        expect(result.structuredContent).not.toHaveProperty('outside_constraints');
-        expect((result.structuredContent as { page_size_capped?: string }).page_size_capped).toBe(
-          'page_size 150 is above the 100 results one call returns; this page was served at page_size 100. Pages are counted at that size: request page 2 for results 101–200.',
+        const output = result.structuredContent as SearchOutput & { page_size_capped?: string };
+        expect(output).not.toHaveProperty('outside_constraints');
+        expect(output.page_size_capped).toBe(
+          'page_size 1500 is above the 1000 results one call returns; this page was served at page_size 1000. Pages are counted at that size: request page 2 for results 1001–1813.',
         );
+        expect(listedSugars(output)).toHaveLength(1000);
+        expect(allText(result).match(/sugars_100g (2|3\.5) g/g)).toHaveLength(1000);
       });
 
       it('sends page 100 at page_size 100 to the text backend, the last page inside its window', async () => {
@@ -5952,6 +6620,7 @@ describe('OpenFoodFactsService', () => {
           rateLimitSearch: 100,
           rateLimitTextSearch: 100,
           rateLimitTaxonomy: 100,
+          clampLimits: true,
         });
         scriptFetch({ status: 429 });
 
@@ -6838,6 +7507,7 @@ describe('OpenFoodFactsService', () => {
           rateLimitSearch: 100,
           rateLimitTextSearch: 100,
           rateLimitTaxonomy: 100,
+          clampLimits: true,
         });
         const sent = routeFetch({ v2: { [NESQUIK]: [{ status: 200, body: v2Capture(NESQUIK) }] } });
         const ctx = createMockContext();
@@ -7376,6 +8046,7 @@ describe('OpenFoodFactsService', () => {
           rateLimitSearch: 100,
           rateLimitTextSearch: 100,
           rateLimitTaxonomy: 100,
+          clampLimits: true,
         });
         forbidFetch();
         const ctx = createMockContext();
@@ -9121,7 +9792,11 @@ describe('OpenFoodFactsService', () => {
             403,
             'ingredients[].percent and nova_markers are absent',
           ],
-          [undefined, 404, 'ingredients[].percent and nova_markers are absent'],
+          [
+            undefined,
+            404,
+            'ingredients[].percent, nova_markers, and nutriments.modifiers are absent',
+          ],
         ] as const)(
           'keeps stored data and identifies only missing parts for %j on HTTP %i',
           async (fields, status, missing) => {
@@ -9185,7 +9860,7 @@ describe('OpenFoodFactsService', () => {
         }
 
         const VERSION_1_UNREAD =
-          "generic_name, lang, ingredients_text_languages, ingredients[].percent, nutriscore_score, nova_markers, ecoscore_score, nutrient_levels, image_ingredients_url, and image_nutrition_url are absent because they were not read, not because Open Food Facts lacks them: this server's local copy of this product predates them, and the live read for them";
+          "generic_name, lang, ingredients_text_languages, ingredients[].percent, nutriscore_score, nova_markers, ecoscore_score, nutrient_levels, nutriments.modifiers, image_ingredients_url, and image_nutrition_url are absent because they were not read, not because Open Food Facts lacks them: this server's local copy of this product predates them, and the live read for them";
 
         const FAILURES: [string, (signal: AbortSignal) => Promise<Response>, string][] = [
           ['HTTP 429', async () => mockResponse('', 429), 'rate_limited'],
@@ -9310,7 +9985,7 @@ describe('OpenFoodFactsService', () => {
           ).toBe(true);
         });
 
-        it('names only nutrient_levels unread for a subset naming it, keeping what it depends on', async () => {
+        it('names nutrient_levels and the modifiers it brings unread for a subset naming it, keeping what it depends on', async () => {
           await writeVersion1Row(OATS);
           const input = { barcode: OATS, fields: ['nutrient_levels'] };
           const { stored, nutrient_levels } = await storedProduct(OATS, input);
@@ -9334,7 +10009,7 @@ describe('OpenFoodFactsService', () => {
             'serving_quantity_unit',
           ]);
           expect(mirror_fields_unread).toBe(
-            'nutrient_levels is absent because it was not read, not because Open Food Facts lacks it: this server\'s local copy of this product predates it, and the live read for it failed (upstream_error: "Open Food Facts is unavailable (HTTP 503). (failed after 4 attempts)"). Retry later to read it.',
+            'nutrient_levels and nutriments.modifiers are absent because they were not read, not because Open Food Facts lacks them: this server\'s local copy of this product predates them, and the live read for them failed (upstream_error: "Open Food Facts is unavailable (HTTP 503). (failed after 4 attempts)"). Retry later to read them.',
           );
         });
 
@@ -9406,7 +10081,7 @@ describe('OpenFoodFactsService', () => {
         }
 
         const VERSION_2_UNREAD =
-          "lang, ingredients_text_languages, ingredients[].percent, nutriscore_score, nova_markers, ecoscore_score, image_ingredients_url, and image_nutrition_url are absent because they were not read, not because Open Food Facts lacks them: this server's local copy of this product predates them, and the live read for them";
+          "lang, ingredients_text_languages, ingredients[].percent, nutriscore_score, nova_markers, ecoscore_score, nutriments.modifiers, image_ingredients_url, and image_nutrition_url are absent because they were not read, not because Open Food Facts lacks them: this server's local copy of this product predates them, and the live read for them";
 
         it('reads a full off_get_product live for the missing fields the row predates', async () => {
           await writeVersion2Row();
@@ -9520,7 +10195,7 @@ describe('OpenFoodFactsService', () => {
 
       /** The note a comparison row from a row built before the points carries. */
       const POINTS_UNREAD =
-        "nutriscore_score and ecoscore_score are absent because they were not read, not because Open Food Facts lacks them: this server's local copy of this product predates them, and no live read was sent for them; off_get_product reads them for this barcode.";
+        "nutriscore_score, ecoscore_score, and nutriments.modifiers are absent because they were not read, not because Open Food Facts lacks them: this server's local copy of this product predates them, and no live read was sent for them; off_get_product reads them for this barcode.";
 
       it('serves the row with no request, naming the fields it predates as skipped', async () => {
         await writeMirror([mirrorFixture(OATS).line], { recordVersion: 1, sql: [VERSION_1_DOC] });
@@ -10017,6 +10692,7 @@ describe('text index date (#95)', () => {
       rateLimitSearch,
       rateLimitTextSearch,
       rateLimitTaxonomy: 100,
+      clampLimits: true,
     });
   }
 

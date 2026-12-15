@@ -1,10 +1,11 @@
 /**
  * @fileoverview Reading primitives for Open Food Facts nutrition input sets — the
  * `nutrition.input_sets` array schema 1003+ records store and API v3.5 returns: one set per
- * preparation state, source, and reference quantity, each with its nutrients as entered. Also the
- * unit facts Product Opener's nutrients and units taxonomies supply (each nutrient's default unit,
- * which units scale with quantity, mass and volume conversion factors), shared by the export
- * mirror's record builder and the as-sold set selection.
+ * preparation state, source, and reference quantity, each with its nutrients as entered. Also how a
+ * figure of a v2 `nutriments` map is read with its modifier, and the unit facts Product Opener's
+ * nutrients and units taxonomies supply (each nutrient's default unit, which units scale with
+ * quantity, mass and volume conversion factors), shared by the export mirror's record builder and
+ * the as-sold set selection.
  * @module services/openfoodfacts/nutrition-sets
  */
 
@@ -14,7 +15,7 @@ type InputSetNutrient = {
   /** Set when Product Opener derived the value (sodium from salt, energy from macronutrients). */
   value_computed?: number;
   unit?: string;
-  /** `<`, `~`, or another qualifier the label printed; `-` marks the nutrient unspecified. */
+  /** See `NutrimentFigure`. */
   modifier?: string;
 };
 
@@ -100,13 +101,62 @@ export function readInputSets(nutrition: unknown): NutritionInputSet[] | 'malfor
   return sets.flatMap((raw) => readInputSet(raw) ?? []);
 }
 
+/* --- Figures and their modifiers ---------------------------------------------------------- */
+
+/** Which quantity a v2 figure is for, as its key ends: per 100 g or 100 ml, or per serving. */
+export type NutrimentBasis = '_100g' | '_serving';
+
 /**
- * A nutrient's number: `value` when numeric, else `value_computed` — the rule Product Opener's
- * aggregated set applies (`set_nutrient_values`), so v2 already serves Nutella's sodium, stored
- * only as `value_computed`. `value_string` is never parsed.
+ * A figure and the modifier Open Food Facts stores with it, absent when the figure is as entered.
+ * Product Opener writes one of `~` (about: entered so, traces stored as 0, estimated, or computed
+ * from other figures) and the bounds `<`, `≤`, `>`, `≥`, normalizing the words and entities a label
+ * or a client gives (`normalize_nutrient_value_string_and_modifier` in
+ * `lib/ProductOpener/Nutrition.pm`). It is passed through as stored, so it stays an open string.
  */
-function nutrientNumber(nutrient: InputSetNutrient): number | undefined {
-  return nutrient.value ?? nutrient.value_computed;
+export type NutrimentFigure = { value: number; modifier?: string };
+
+/** The modifier of a nutrient whose value the label does not give (`-`), so it has no figure. */
+const NO_VALUE_MODIFIER = '-';
+
+/** The modifier Product Opener gives a figure it computed or estimated. */
+const ABOUT_MODIFIER = '~';
+
+/**
+ * One figure of a v2 `nutriments` map. `nutrient` is the hyphenated id, with its `_prepared` suffix
+ * for a prepared figure. Open Food Facts keeps one `<nutrient>_modifier` per nutrient and
+ * preparation state and computes both bases from one value, so it covers both: scaling by a
+ * positive quantity leaves a bound a bound. An empty modifier is none.
+ *
+ * `undefined` when the map holds no number under that key, and when the modifier is `-`: a v2 read
+ * writes a missing value as 0, so the number beside it is not one the record holds.
+ */
+export function nutrimentFigure(
+  nutriments: Readonly<Record<string, unknown>>,
+  nutrient: string,
+  basis: NutrimentBasis,
+): NutrimentFigure | undefined {
+  const value = nutriments[`${nutrient}${basis}`];
+  const modifier = nutriments[`${nutrient}_modifier`];
+  if (typeof value !== 'number' || modifier === NO_VALUE_MODIFIER) return;
+  return { value, ...(typeof modifier === 'string' && modifier !== '' && { modifier }) };
+}
+
+/**
+ * A stored nutrient's figure, in the unit as entered: `value` when numeric, else `value_computed` —
+ * the rule Product Opener's aggregated set applies (`set_nutrient_values`), so v2 already serves
+ * Nutella's sodium, stored only as `value_computed`. `value_string` is never parsed. `undefined`
+ * when the entry holds neither, or its modifier is `-`.
+ *
+ * The entry's own modifier is kept either way. A computed value whose entry has none is `~`, as
+ * that rule marks it: Product Opener creates the missing one of salt and sodium with the other's
+ * modifier, so a bound carries over there, while energy summed from several nutrients is only ever
+ * an approximation, whichever of them was a bound.
+ */
+function storedFigure(nutrient: InputSetNutrient): NutrimentFigure | undefined {
+  const value = nutrient.value ?? nutrient.value_computed;
+  if (value === undefined || nutrient.modifier === NO_VALUE_MODIFIER) return;
+  const modifier = nutrient.modifier || (nutrient.value === undefined ? ABOUT_MODIFIER : undefined);
+  return { value, ...(modifier && { modifier }) };
 }
 
 /**
@@ -453,11 +503,11 @@ export function holdsOnlyPreparedFigures(nutriments: Record<string, unknown> | u
 
 /**
  * The one stored set chosen to supply a prepared-only read's as-sold figures, as v2 nutriment keys
- * (`energy-kcal_100g`, `vitamin-c_100g`) per 100 g or per 100 ml, or `none` when no stored set
- * qualifies.
+ * (`energy-kcal_100g`, `vitamin-c_100g`) per 100 g or per 100 ml, each figure's modifier beside it
+ * (`sodium_modifier`) where it has one, or `none` when no stored set qualifies.
  */
 export type AsSoldSelection =
-  { status: 'read'; nutriments: Record<string, number> } | { status: 'none' };
+  { status: 'read'; nutriments: Record<string, number | string> } | { status: 'none' };
 
 /**
  * Source rank, Product Opener's `%source_priority`; any other source ranks after these three. A
@@ -480,13 +530,15 @@ const MIN_SCALED_SERVING = 5;
  * An as-sold set's figures per 100 g / 100 ml under v2 keys, or `undefined` when the set is not
  * eligible or yields no figure. Eligible: as sold, not an estimate (v2 keeps estimates out of
  * `nutriments`), and per 100 g, per 100 ml, or per serving of at least 5 g or ml. Each nutrient
- * reads `value`, else `value_computed`, in the unit v2 figures use; IU, % DV, and other units are
- * left out. A serving set's values are scaled as `convert_nutrient_to_100g` scales them
- * (`value × 100 / serving`), concentrations and unitless values excepted, then written to 15
- * significant digits. NOVA is already `nova_group`, and `energy` is v2's copy of `energy-kj`, made
- * here the same way, never converted from kcal. Modifiers (`<`, `~`) are dropped as v2 drops them.
+ * reads `value`, else `value_computed` (`storedFigure`), in the unit v2 figures use; IU, % DV, and
+ * other units are left out. A serving set's values are scaled as `convert_nutrient_to_100g` scales
+ * them (`value × 100 / serving`), concentrations and unitless values excepted, then written to 15
+ * significant digits. A figure's modifier joins it as `<nid>_modifier`, as v2 sends it; conversion
+ * and scaling multiply by a positive factor, which leaves it true. NOVA is already `nova_group`, and
+ * `energy` is v2's copy of `energy-kj`, modifier included, made here the same way, never converted
+ * from kcal.
  */
-function asSoldFigures(set: NutritionInputSet): Record<string, number> | undefined {
+function asSoldFigures(set: NutritionInputSet): Record<string, number | string> | undefined {
   if (set.preparation !== 'as_sold' || set.source === 'estimate') return;
   let serving: number | undefined;
   if (set.per === 'serving') {
@@ -496,20 +548,24 @@ function asSoldFigures(set: NutritionInputSet): Record<string, number> | undefin
   } else if (set.per !== '100g' && set.per !== '100ml') {
     return;
   }
-  const figures: Record<string, number> = {};
+  const figures: Record<string, number | string> = {};
+  const put = (nid: string, { value, modifier }: NutrimentFigure) => {
+    figures[`${nid}_100g`] = value;
+    if (modifier !== undefined) figures[`${nid}_modifier`] = modifier;
+  };
   for (const [nid, nutrient] of Object.entries(set.nutrients)) {
     if (nid === 'nova-group' || nid === 'energy') continue;
-    const entered = nutrientNumber(nutrient);
+    const entered = storedFigure(nutrient);
     const { unit } = nutrient;
     if (entered === undefined || unit === undefined) continue;
-    const value = nutrientValueInStandardUnit(nid, entered, unit);
+    const value = nutrientValueInStandardUnit(nid, entered.value, unit);
     if (value === undefined) continue;
     const scaled =
       serving === undefined || CONCENTRATION_UNITS.has(unit) ? value : (value * 100) / serving;
-    figures[`${nid}_100g`] = perlNumber(scaled);
+    put(nid, { ...entered, value: perlNumber(scaled) });
   }
-  const energyKj = figures['energy-kj_100g'];
-  if (energyKj !== undefined) figures.energy_100g = energyKj;
+  const energyKj = nutrimentFigure(figures, 'energy-kj', '_100g');
+  if (energyKj) put('energy', energyKj);
   return Object.keys(figures).length > 0 ? figures : undefined;
 }
 
@@ -539,10 +595,10 @@ export function selectAsSoldSet(sets: readonly NutritionInputSet[]): AsSoldSelec
 }
 
 /**
- * Serve a selection on a raw v2 product: the chosen figures join its `nutriments` as `<nid>_100g`
- * keys beside the `_prepared` ones, which stay as they are, and the product's `stored_as_sold`
- * status is `read`; `none` leaves the product unchanged. No per-serving as-sold figure is
- * synthesized. Pure, so a mirror record's stored sets settle the same way a live read's do.
+ * Serve a selection on a raw v2 product: the chosen figures and their modifiers join its
+ * `nutriments` beside the `_prepared` ones, which stay as they are, and the product's
+ * `stored_as_sold` status is `read`; `none` leaves the product unchanged. No per-serving as-sold
+ * figure is synthesized. Pure, so a mirror record's stored sets settle the same way a live read's do.
  */
 export function applyAsSoldSelection<
   P extends { nutriments?: Record<string, number | string | undefined> },

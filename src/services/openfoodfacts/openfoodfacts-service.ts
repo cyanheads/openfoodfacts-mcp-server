@@ -53,8 +53,13 @@ import {
 import { TEXT_SEARCH_LANGS } from './text-search-langs.js';
 import {
   BARCODE_PATTERN,
+  type FacetCounts,
+  type FacetField,
+  GREEN_SCORE_GRADES,
   type IndexedNutriments,
   indexedNutrientKey,
+  NOVA_GROUPS,
+  NUTRITION_GRADES,
   type NutrientField,
   type NutrientFilter,
   type NutrientOperator,
@@ -607,6 +612,80 @@ function isTextSearchEnvelope(body: RawTextSearchResponse): body is RawTextSearc
   );
 }
 
+/**
+ * The values a grade field can hold beside its grades: `unknown`, when the data entered cannot
+ * compute the score, and `not-applicable`, for a category it does not cover. Nutri-Score and
+ * Green-Score store them (live 2026-12-15); a product with no NOVA group stores nothing.
+ */
+const NON_GRADES = ['unknown', 'not-applicable'] as const;
+
+/** Each grade a search counts by: the index's name for it, and its values in the order listed. */
+const TEXT_FACETS = {
+  nova_group: { field: 'nova_group', values: [...NOVA_GROUPS, ...NON_GRADES] },
+  nutrition_grade: { field: 'nutriscore_grade', values: [...NUTRITION_GRADES, ...NON_GRADES] },
+  ecoscore_grade: {
+    field: 'environmental_score_grade',
+    values: [...GREEN_SCORE_GRADES, ...NON_GRADES],
+  },
+} as const satisfies Record<FacetField, { field: string; values: readonly string[] }>;
+
+/**
+ * One facet of a text search as counts, or `undefined` when any part of it is not in the form
+ * search-a-licious answers (`RawTextSearchFacet`): a bucket read past or guessed at would leave the
+ * others looking complete.
+ *
+ * A null count marks a value the request filters by that no bucket holds, so it reads as 0, and an
+ * echo of the filter under a key that is no grade reads as nothing. Both rest on every match
+ * holding a filtered value: when the selected buckets do not account for `total`, the matches sit
+ * somewhere the keys do not show, and the whole facet is unreadable.
+ */
+function readFacet(
+  raw: unknown,
+  values: readonly string[],
+  total: { count: number; exact: boolean },
+): FacetCounts | undefined {
+  if (!isRecord(raw) || !Array.isArray(raw.items)) return;
+  const counted = new Map<string, number>();
+  let selected: number | undefined;
+  for (const item of raw.items as unknown[]) {
+    if (!isRecord(item) || typeof item.key !== 'string' || counted.has(item.key)) return;
+    const count = item.count === null && item.selected === true ? 0 : item.count;
+    if (typeof count !== 'number' || !Number.isSafeInteger(count) || count < 0) return;
+    counted.set(item.key, count);
+    if (item.selected === true) selected = (selected ?? 0) + count;
+  }
+  if (selected !== undefined) {
+    const accounted = total.exact ? selected === total.count : selected >= total.count;
+    if (!accounted) return;
+  }
+  const margin = raw.count_error_margin;
+  return {
+    counts: values.flatMap((value) => {
+      const count = counted.get(value);
+      return count === undefined ? [] : [{ value, count }];
+    }),
+    unrecognized: [...counted].flatMap(([value, count]) =>
+      count > 0 && !values.includes(value) ? [{ value, count }] : [],
+    ),
+    errorMargin: typeof margin === 'number' && margin >= 0 ? margin : undefined,
+  };
+}
+
+/** The counts of each grade a text search asked for, less any the index did not answer readably. */
+function readFacets(
+  raw: unknown,
+  fields: readonly FacetField[],
+  total: { count: number; exact: boolean },
+): Partial<Record<FacetField, FacetCounts>> {
+  const facets: Partial<Record<FacetField, FacetCounts>> = {};
+  for (const name of fields) {
+    const { field, values } = TEXT_FACETS[name];
+    const read = readFacet(isRecord(raw) ? raw[field] : undefined, values, total);
+    if (read) facets[name] = read;
+  }
+  return facets;
+}
+
 /** An autocomplete answer: an `options` list, empty when nothing matched. */
 function isAutocompleteEnvelope(
   body: unknown,
@@ -771,6 +850,15 @@ export function countQueryWords(query: string): number {
 }
 
 /**
+ * Whether `text` holds a letter or decimal digit, which every analyzer makes a term of. Other number
+ * characters (`½`, `²`, `Ⅳ`), punctuation, and combining marks make none, and an emoji makes one
+ * in some languages only.
+ */
+export function holdsQueryWord(text: string): boolean {
+  return /[\p{L}\p{Nd}]/u.test(text);
+}
+
+/**
  * The query's part of `q`: its words (`ANALYZER_WORD`, the rule the mirror reads a query by too),
  * lowercased and space-separated, escaped. That rule is how 2.x's analyzers split text. Probed
  * live: `milk<sep>xyzzyqq` as one term matched the `milk` products when `<sep>` was `-`, `/`, `+`,
@@ -784,14 +872,16 @@ export function countQueryWords(query: string): number {
  * the parts its analyzers split it into (`coca-cola` 10,000+ against `coca cola` 2,969), so the
  * words are sent apart, each required. Lowercasing turns a caller's `AND`/`OR`/`NOT`/`TO` into
  * plain words, since the parser reserves only the uppercase forms, and costs nothing because every
- * analyzer lowercases. A query holding no word is sent as typed: the backend matches it against no
- * product (live: `%%%` 0), where sending nothing would match every one. Escaping keeps whatever
- * reaches `q` from parsing as query syntax (see `LUCENE_RESERVED_CHARS`).
+ * analyzer lowercases. A run with no letter or digit, such as the variation selector of `❤️`, `_`,
+ * or `½`, is no word (`holdsQueryWord`) and is left out. A query holding no word is sent as typed:
+ * alone, the backend matches an emoji by name (live 2026-12-15: `🍫` 62, `❤️` 18) and punctuation
+ * against no product (`%%%` 0), where sending nothing would match every one. Escaping keeps
+ * whatever reaches `q` from parsing as query syntax (see `LUCENE_RESERVED_CHARS`).
  */
 function textQueryTerms(query: string): string {
   const lowercased = query.toLowerCase();
-  const words = lowercased.match(ANALYZER_WORD);
-  return escapeLuceneQueryText(words ? words.join(' ') : lowercased);
+  const words = (lowercased.match(ANALYZER_WORD) ?? []).filter(holdsQueryWord);
+  return escapeLuceneQueryText(words.length > 0 ? words.join(' ') : lowercased);
 }
 
 /**
@@ -799,10 +889,10 @@ function textQueryTerms(query: string): string {
  * everything it matched below that (live, 2026-10-30: `a` on categories is 249 at every size from
  * 500 to 20,000, and `size=201` answers 201). This sits above the largest answer measured, 1,580
  * for `c` on categories (about 232 KB, live 2026-11-30), so a lookup reads a term's whole answer in
- * one request and a count taken
- * from it is exact. An answer that reached this size would be cut here with nothing flagging it.
+ * one request and a count taken from it is exact. Nothing in an answer says it was cut, so one this
+ * long is treated as one that may have been (`TaxonomyService.search`).
  */
-const MAX_AUTOCOMPLETE_SIZE = 2000;
+export const MAX_AUTOCOMPLETE_SIZE = 2000;
 
 /**
  * Reserved characters in search-a-licious's Lucene-style `q` syntax (field:value clauses, boolean
@@ -999,7 +1089,8 @@ function mirrorTagSearch(params: ProductSearch, text?: MirrorTextMatch): MirrorT
  * The match the mirror answers `query` with, or `undefined` when only the text index answers it as
  * the text path promises: a query past `MAX_QUERY_WORDS` (the tool refuses one before calling, and
  * the mirror's match ANDs at most that many phrases), one holding Han, Kana, or Thai, one of stop
- * words alone, and one holding no word, which 2.x answers with no product (`mirrorTextMatch`).
+ * words alone, and one holding no word, which 2.x matches by name when it is an emoji
+ * (`mirrorTextMatch`).
  */
 function mirrorQueryMatch(query: string): MirrorTextMatch | undefined {
   if (countQueryWords(query) > MAX_QUERY_WORDS) return;
@@ -1711,6 +1802,8 @@ export class OpenFoodFactsService {
    *   free text, whatever `tags_confirmed` says. The mirror indexes no ingredients, and
    *   /api/v2/search, which filters on them, serves a tag-only search through `TAG_SEARCH_MAX_PAGE`
    *   only.
+   * - `facets` present: 2.x the same way, so one answer holds the rows, the total, and the counts.
+   *   Neither /api/v2/search nor the mirror counts matches by grade.
    * - `query`, `nutrient_filters`, or both, every tag value confirmed (`tags_confirmed`): the local
    *   mirror, when its last full load indexed all requested fields and it reads the query as 2.x
    *   would (`mirrorQueryMatch`) — the query's
@@ -1753,11 +1846,12 @@ export class OpenFoodFactsService {
     ctx: Context,
     purpose: 'results' | 'live_count' = 'results',
   ): Promise<SearchOutcome> {
-    // `ingredients_tag` is a string or an array; either one empty is no filter.
-    const ingredients = Boolean(params.ingredients_tag?.length);
-    if (params.query || params.nutrient_filters?.length || ingredients) {
+    // Only the text index answers these. `ingredients_tag` is a string or an array; either one empty
+    // is no filter.
+    const indexOnly = Boolean(params.ingredients_tag?.length || params.facets?.length);
+    if (params.query || params.nutrient_filters?.length || indexOnly) {
       if (params.tags_confirmed) {
-        const mirrored = ingredients ? undefined : await this.searchProductsOnMirror(params, ctx);
+        const mirrored = indexOnly ? undefined : await this.searchProductsOnMirror(params, ctx);
         if (mirrored) return mirrored;
         if ((params.page ?? 1) * (params.page_size ?? 20) > TEXT_SEARCH_RESULT_WINDOW) {
           return { status: 'page_out_of_range', bound: 'text_window' };
@@ -1898,11 +1992,16 @@ export class OpenFoodFactsService {
 
   /**
    * Text search via search.openfoodfacts.org (search-a-licious 2.x). Serves every search carrying a
-   * query, nutrient constraints, or an ingredient filter that the mirror does not (see
-   * `searchProducts`), with or without tag filters: the filters are ANDed into the Lucene `q` as
-   * hard clauses, and the query's words both filter and rank the results (see
-   * `buildTextSearchQuery`). Every row the index returns is a match, so the page holds
-   * them all and `count`, `count_is_exact`, and paging are the backend's.
+   * query, nutrient constraints, an ingredient filter, or facets that the mirror does not (see
+   * `searchProducts`), and a tag-only search after a live HTTP 503, with or without tag filters: the
+   * filters are ANDed into the Lucene `q` as hard clauses, and the query's words both filter and
+   * rank the results (see `buildTextSearchQuery`). Every row the index returns is a match, so the
+   * page holds them all and `count`, `count_is_exact`, and paging are the backend's.
+   *
+   * With no query word to rank by, every match scores the same and the index falls back to
+   * ascending barcode (live 2026-12-15: `ingredients_tags:"en:sugar"` opened at `00000010`). So a
+   * search carrying neither a query nor a `sort_by` asks for `popularity_key`, the order the live
+   * search and the mirror give it.
    *
    * Sent as a POST with the parameters in a JSON body, the form search-a-licious offers so a query
    * stays out of URLs. The GET form takes the same parameters and answers identically (live: the
@@ -1926,6 +2025,8 @@ export class OpenFoodFactsService {
     const page = params.page ?? 1;
     const pageSize = params.page_size ?? 20;
     const pageData = { page, page_size: pageSize };
+    const sortBy = params.sort_by ?? (params.query ? undefined : 'popularity_key');
+    const facets = params.facets ?? [];
     let asked = false;
     let indexDate: Promise<string | undefined> | undefined;
     const result = await retryRead(
@@ -1945,7 +2046,8 @@ export class OpenFoodFactsService {
           // search-a-licious sorts on a bare field name ascending and on a `-` prefix descending,
           // and rejects an unknown field with HTTP 422. /api/v2/search reads the same bare value
           // as descending, so the prefix keeps one enum value meaning one thing on both paths.
-          ...(params.sort_by && { sort_by: `-${params.sort_by}` }),
+          ...(sortBy && { sort_by: `-${sortBy}` }),
+          ...(facets.length > 0 && { facets: facets.map((name) => TEXT_FACETS[name].field) }),
         };
 
         ctx.log.debug('Text-searching products', { query: params.query, q: body.q });
@@ -2032,6 +2134,12 @@ export class OpenFoodFactsService {
           page_size: pageSize,
           products,
           dropped: hits.length - products.length,
+          ...(facets.length > 0 && {
+            facets: readFacets(data.facets, facets, {
+              count: data.count,
+              exact: data.is_count_exact,
+            }),
+          }),
         };
       },
       {
@@ -2271,10 +2379,12 @@ export class OpenFoodFactsService {
    * (`add_params_to_query` in `lib/ProductOpener/Display.pm`), so several labels, an allergen or
    * trace inclusion with its exclusions, several grades, and a tag value's several IDs each travel
    * as one parameter (live: `allergens_tags=en:nuts,-en:milk` narrows `en:nuts` to the products
-   * without milk). A brand's IDs are the caller's: the brand as given, which Product Opener
-   * canonicalizes, then a key as `xx:<key>!`, which it matches as that exact stored tag. A parameter
-   * is set only when a value for it is, so a request without the newer filters is the one this path
-   * always sent.
+   * without milk). Every comma, leading `-`, and `|` in those parameters is written here: each ID
+   * handed in is one tag holding none of them, since the caller refuses or normalizes a value that
+   * does (`taxonomyLiveIds`, `brandLiveIds`). A brand goes as given, which Product Opener
+   * canonicalizes, or as `xx:<tag>!`, which it matches as that exact stored tag, where a hyphen can
+   * lead the tag since the prefix stands before it. A parameter is set only when a value for it is,
+   * so a request without the newer filters is the one this path always sent.
    */
   private buildSearchUrl(params: SearchParams): string {
     const url = new URL(`${this.baseUrl}/api/v2/search`);

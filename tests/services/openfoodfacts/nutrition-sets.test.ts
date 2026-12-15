@@ -1,8 +1,8 @@
 /**
- * @fileoverview Tests for the stored as-sold selection in nutrition-sets (#73): the prepared-only
- * trigger, the one-set choice, unit and basis conversion, and how a selection lands on a raw v2
- * product. Expected figures are read off the captured input sets by hand, never computed by the
- * code under test.
+ * @fileoverview Tests for nutrition-sets: a v2 figure read with its modifier (#120), and the stored
+ * as-sold selection (#73) — the prepared-only trigger, the one-set choice, unit and basis
+ * conversion, each figure's modifier, and how a selection lands on a raw v2 product. Expected
+ * figures are read off the captured input sets by hand, never computed by the code under test.
  * @module tests/services/openfoodfacts/nutrition-sets.test
  */
 
@@ -13,6 +13,7 @@ import {
   holdsOnlyPreparedFigures,
   type NutritionInputSet,
   nutrientValueInStandardUnit,
+  nutrimentFigure,
   perlNumber,
   printfSignificant,
   readInputSets,
@@ -89,6 +90,50 @@ describe('holdsOnlyPreparedFigures', () => {
   });
 });
 
+describe('nutrimentFigure (#120)', () => {
+  // The set Product Opener writes: `normalize_nutrient_value_string_and_modifier` in Nutrition.pm.
+  it.each(['~', '<', '≤', '>', '≥'])('reads a figure with its %s modifier', (modifier) => {
+    const nutriments = { sugars_100g: 0.5, sugars_serving: 0.1, sugars_modifier: modifier };
+
+    expect(nutrimentFigure(nutriments, 'sugars', '_100g')).toEqual({ value: 0.5, modifier });
+    // One modifier per nutrient covers both bases.
+    expect(nutrimentFigure(nutriments, 'sugars', '_serving')).toEqual({ value: 0.1, modifier });
+  });
+
+  it.each<[string, Record<string, string>]>([
+    ['no modifier key', {}],
+    ['an empty string', { sugars_modifier: '' }],
+    // A prepared figure keeps its own; the two states never lend each other theirs.
+    ['the prepared figure’s modifier alone', { sugars_prepared_modifier: '<' }],
+  ])('reads a plain figure beside %s', (_label, modifier) => {
+    expect(nutrimentFigure({ sugars_100g: 0.5, ...modifier }, 'sugars', '_100g')).toEqual({
+      value: 0.5,
+    });
+  });
+
+  it('reads a prepared figure with the modifier of its own state', () => {
+    const live = { sugars_prepared_100g: 0.5, sugars_prepared_modifier: '<', sugars_modifier: '~' };
+    expect(nutrimentFigure(live, 'sugars_prepared', '_100g')).toEqual({
+      value: 0.5,
+      modifier: '<',
+    });
+  });
+
+  it('reads no figure beside "-", the label giving none: v2 writes the missing value as 0', () => {
+    const nutriments = { fat_100g: 0, fat_serving: 0, fat_modifier: '-', sugars_100g: 0 };
+
+    expect(nutrimentFigure(nutriments, 'fat', '_100g')).toBeUndefined();
+    expect(nutrimentFigure(nutriments, 'fat', '_serving')).toBeUndefined();
+    // A 0 with no "-" beside it is a figure.
+    expect(nutrimentFigure(nutriments, 'sugars', '_100g')).toEqual({ value: 0 });
+  });
+
+  it('reads no figure where the map holds no number, whatever modifier sits beside it', () => {
+    expect(nutrimentFigure({ fat_modifier: '<' }, 'fat', '_100g')).toBeUndefined();
+    expect(nutrimentFigure({ fat_100g: '0.5', fat_modifier: '<' }, 'fat', '_100g')).toBeUndefined();
+  });
+});
+
 describe('selectAsSoldSet', () => {
   describe('captured records', () => {
     it('reads the sparse as-sold set of 7613035530799, NOVA and estimates left out', () => {
@@ -119,6 +164,8 @@ describe('selectAsSoldSet', () => {
           salt_100g: 0.41,
           'saturated-fat_100g': 1.6,
           sodium_100g: 0.164,
+          // Stored as value_computed alone, so it is marked as Product Opener marks one (#120).
+          sodium_modifier: '~',
           sugars_100g: 75.1,
           'vitamin-c_100g': 0.15,
           'vitamin-d_100g': 0.000011,
@@ -163,7 +210,10 @@ describe('selectAsSoldSet', () => {
           carbohydrates_100g: 63,
           'energy-kcal_100g': 515,
           'energy-kj_100g': 2161.7,
+          // Computed, so about; energy is a copy of it and carries its modifier (#120).
+          'energy-kj_modifier': '~',
           energy_100g: 2161.7,
+          energy_modifier: '~',
           fat_100g: 26,
           fiber_100g: 1,
           proteins_100g: 7.1,
@@ -192,6 +242,7 @@ describe('selectAsSoldSet', () => {
           salt_100g: 0.22,
           'saturated-fat_100g': 2.4,
           sodium_100g: 0.088,
+          sodium_modifier: '~',
           sugars_100g: 17,
         },
       });
@@ -337,20 +388,22 @@ describe('selectAsSoldSet', () => {
             fiber: { unit: 'g' },
           }),
         ]),
-      ).toEqual({ status: 'read', nutriments: { salt_100g: 0.22, sodium_100g: 0.088 } });
+      ).toEqual({
+        status: 'read',
+        nutriments: { salt_100g: 0.22, sodium_100g: 0.088, sodium_modifier: '~' },
+      });
     });
 
-    it('drops modifiers and skips NOVA and a stored energy figure', () => {
+    it('skips NOVA and a stored energy figure, modifiers included', () => {
       expect(
         selectAsSoldSet([
           set({
-            sugars: { value: 0.5, unit: 'g', modifier: '<' },
-            'nova-group': { value: 4, unit: '' },
-            energy: { value: 900, unit: 'kJ' },
+            'nova-group': { value: 4, unit: '', modifier: '~' },
+            energy: { value: 900, unit: 'kJ', modifier: '~' },
             'energy-kcal': { value: 215, unit: 'kcal' },
           }),
         ]),
-      ).toEqual({ status: 'read', nutriments: { sugars_100g: 0.5, 'energy-kcal_100g': 215 } });
+      ).toEqual({ status: 'read', nutriments: { 'energy-kcal_100g': 215 } });
     });
 
     it('makes energy_100g from energy-kj alone, never from a stored energy figure in any unit', () => {
@@ -408,6 +461,114 @@ describe('selectAsSoldSet', () => {
       if (selection.status !== 'read') return;
       expect(Object.keys(selection.nutriments).length).toBeGreaterThan(0);
       expect(Object.keys(selection.nutriments).every((key) => key.endsWith('_100g'))).toBe(true);
+    });
+  });
+
+  describe('modifiers (#120)', () => {
+    it.each<[string, NutritionInputSet['nutrients'][string], Record<string, number | string>]>([
+      [
+        'an entered figure with its own',
+        { value: 0.01, unit: 'g', modifier: '<' },
+        { sodium_100g: 0.01, sodium_modifier: '<' },
+      ],
+      [
+        'an entered figure beside a computed one with its own',
+        { value: 0.01, value_computed: 0.02, unit: 'g', modifier: '≤' },
+        { sodium_100g: 0.01, sodium_modifier: '≤' },
+      ],
+      [
+        'an entered figure beside a computed one with none',
+        { value: 0.01, value_computed: 0.02, unit: 'g' },
+        { sodium_100g: 0.01 },
+      ],
+      // Product Opener creates the missing one of salt and sodium with the other's modifier.
+      [
+        'a computed figure that has one with that one',
+        { value_computed: 0.004, unit: 'g', modifier: '<' },
+        { sodium_100g: 0.004, sodium_modifier: '<' },
+      ],
+      [
+        'a computed figure with none as about',
+        { value_computed: 0.004, unit: 'g' },
+        { sodium_100g: 0.004, sodium_modifier: '~' },
+      ],
+      [
+        'a computed figure with an empty one as about',
+        { value_computed: 0.004, unit: 'g', modifier: '' },
+        { sodium_100g: 0.004, sodium_modifier: '~' },
+      ],
+      [
+        'an entered figure with an empty one as plain',
+        { value: 0.01, unit: 'g', modifier: '' },
+        { sodium_100g: 0.01 },
+      ],
+    ])('reads %s', (_label, sodium, nutriments) => {
+      expect(selectAsSoldSet([set({ sodium })])).toEqual({ status: 'read', nutriments });
+    });
+
+    it('keeps a bound a bound through unit conversion and scaling from a serving', () => {
+      expect(
+        selectAsSoldSet([
+          set(
+            {
+              iron: { value: 2, unit: 'mg', modifier: '<' },
+              alcohol: { value: 0.5, unit: '% vol', modifier: '≥' },
+            },
+            { per: 'serving', per_quantity: 20 },
+          ),
+        ]),
+      ).toEqual({
+        status: 'read',
+        nutriments: {
+          iron_100g: 0.01,
+          iron_modifier: '<',
+          alcohol_100g: 0.5,
+          alcohol_modifier: '≥',
+        },
+      });
+    });
+
+    it('copies the energy-kj modifier to energy, and leaves energy-kcal’s on energy-kcal', () => {
+      expect(
+        selectAsSoldSet([
+          set({
+            'energy-kj': { value: 900, unit: 'kJ', modifier: '<' },
+            'energy-kcal': { value: 215, unit: 'kcal', modifier: '~' },
+          }),
+        ]),
+      ).toEqual({
+        status: 'read',
+        nutriments: {
+          'energy-kj_100g': 900,
+          'energy-kj_modifier': '<',
+          'energy-kcal_100g': 215,
+          'energy-kcal_modifier': '~',
+          energy_100g: 900,
+          energy_modifier: '<',
+        },
+      });
+    });
+
+    it('carries no modifier for an entry left out: no value, or a unit v2 figures do not use', () => {
+      expect(
+        selectAsSoldSet([
+          set({
+            fat: { value: 2, unit: 'g' },
+            fiber: { unit: 'g', modifier: '<' },
+            'vitamin-a': { value: 400, unit: 'IU', modifier: '~' },
+          }),
+        ]),
+      ).toEqual({ status: 'read', nutriments: { fat_100g: 2 } });
+    });
+
+    it('reads no figure from a "-" entry, and passes over a set holding nothing else', () => {
+      const unspecified = { value: 0, unit: 'g', modifier: '-' };
+      expect(
+        selectAsSoldSet([
+          set({ fat: unspecified }),
+          set({ fat: unspecified, sugars: { value: 2, unit: 'g' } }, { source: 'packaging' }),
+        ]),
+      ).toEqual({ status: 'read', nutriments: { sugars_100g: 2 } });
     });
   });
 
@@ -489,7 +650,7 @@ describe('applyAsSoldSelection', () => {
 
     const applied = applyAsSoldSelection(product, {
       status: 'read',
-      nutriments: { 'energy-kcal_100g': 327, fat_100g: 5.4 },
+      nutriments: { 'energy-kcal_100g': 327, fat_100g: 5.4, fat_modifier: '<' },
     });
 
     expect(applied).toEqual({
@@ -500,6 +661,7 @@ describe('applyAsSoldSelection', () => {
           'energy-kcal_prepared_serving': 143,
           'energy-kcal_100g': 327,
           fat_100g: 5.4,
+          fat_modifier: '<',
         },
       },
       stored_as_sold: { status: 'read' },

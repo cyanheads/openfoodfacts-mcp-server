@@ -1,6 +1,8 @@
 /**
  * @fileoverview Tests for the tag-value canonicalizer the text search path runs every tag filter
- * through (GH issue #39), the IDs a brand is sent under on each search path (GH issue #98),
+ * through (GH issue #39), the IDs a brand is sent under on each search path (GH issue #98), what a
+ * tag value must hold to be sent (GH issue #118), the IDs the live search reads as one tag (GH issue
+ * #126),
  * offline-sample and live-autocomplete resolution under the
  * exact-match rule, best-effort fallback (timed-out answers from GH issue #68, the retry deadline
  * from GH issue #72), the in-process cache, and caller cancellation (GH issue #60), including the
@@ -15,12 +17,15 @@ import { createMockContext, type MockContextLogger } from '@cyanheads/mcp-ts-cor
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { OpenFoodFactsService } from '@/services/openfoodfacts/openfoodfacts-service.js';
 import { brandKey, brandKeys } from '@/services/taxonomy/brand-keys.js';
-import { tagIdOf } from '@/services/taxonomy/tag-id.js';
+import { namesTag, tagIdOf } from '@/services/taxonomy/tag-id.js';
+import { readTagOperators } from '@/services/taxonomy/tag-operators.js';
 import {
   brandLiveIds,
   brandTextIds,
+  namesBrand,
   slugTagValue,
   TaxonomyService,
+  taxonomyLiveIds,
   taxonomyTextIds,
 } from '@/services/taxonomy/taxonomy-service.js';
 import {
@@ -116,6 +121,7 @@ function makeTaxonomy(rateLimitTaxonomy = 100): TaxonomyService {
       rateLimitSearch: 100,
       rateLimitTextSearch: 100,
       rateLimitTaxonomy,
+      clampLimits: true,
     }),
   );
 }
@@ -946,7 +952,7 @@ describe('TaxonomyService.search — fallback notice by cause (#77)', () => {
           return await taxonomy.search('ingredients', 'inulin', 20, createMockContext());
         });
 
-        expect(result).toEqual({ facet: 'ingredients', tags: [], matched_in_facet: 0, notice });
+        expect(result).toEqual({ facet: 'ingredients', tags: [], lookup_failed: true, notice });
         expect(result.notice).not.toContain('offline');
       },
     );
@@ -1025,7 +1031,6 @@ describe('TaxonomyService.search — the no-term and no-match notices', () => {
         ).resolves.toEqual({
           facet: 'ingredients',
           tags: [],
-          matched_in_facet: 0,
           notice: NO_TERM,
         });
         expect(global.fetch).not.toHaveBeenCalled();
@@ -1233,6 +1238,8 @@ describe('TaxonomyService.search — accents and separators folded as 2.x folds 
       tags: [],
       total_in_facet: 4,
       matched_in_facet: 0,
+      notice:
+        'No nova_groups tag matched "—". The facet is complete: omit search to list all 4 of its tags.',
     });
   });
 
@@ -1243,6 +1250,259 @@ describe('TaxonomyService.search — accents and separators folded as 2.x folds 
 
     expect(result.tags.map((tag) => tag.id)).toEqual(['1']);
   });
+});
+
+describe('TaxonomyService.search — the closed facets (#116)', () => {
+  const ids = async (facet: 'nova_groups' | 'nutrition_grades', term?: string, limit = 20) => {
+    const { tags } = await makeTaxonomy().search(facet, term, limit, createMockContext());
+    return tags.map((tag) => tag.id);
+  };
+
+  it.each([
+    ['nova_groups', '1', ['1']],
+    ['nova_groups', '2', ['2']],
+    ['nova_groups', '3', ['3']],
+    ['nova_groups', '4', ['4']],
+    ['nova_groups', 'ultra-processed', ['4']],
+    ['nutrition_grades', 'nutri-score e', ['e']],
+    ['nutrition_grades', 'highest', ['a']],
+    ['nutrition_grades', 'average', ['c', 'd']],
+    // Each folds to a letter without being an ID, so it matches the descriptions.
+    ['nutrition_grades', 'é', ['a', 'b', 'c', 'd', 'e']],
+    ['nutrition_grades', 'a+', ['a', 'b', 'c', 'd', 'e']],
+  ] as const)('answers %s %j from the descriptions with %j', async (facet, term, expected) => {
+    await expect(ids(facet, term)).resolves.toEqual(expected);
+  });
+
+  it.each([
+    ['nova_groups', ['1', '2', '3', '4']],
+    ['nutrition_grades', ['a', 'b', 'c', 'd', 'e']],
+  ] as const)('lists the whole of %s without a term, with no notice', async (facet, expected) => {
+    const result = await makeTaxonomy().search(facet, undefined, 20, createMockContext());
+
+    expect(result.tags.map((tag) => tag.id)).toEqual(expected);
+    expect(result).not.toHaveProperty('notice');
+  });
+
+  it.each([
+    { id: 'a', name: 'Nutri-Score A — Highest nutritional quality' },
+    { id: 'b', name: 'Nutri-Score B — Good nutritional quality' },
+    { id: 'c', name: 'Nutri-Score C — Average nutritional quality' },
+    { id: 'd', name: 'Nutri-Score D — Below average nutritional quality' },
+    { id: 'e', name: 'Nutri-Score E — Lowest nutritional quality' },
+  ])('answers the ID $id alone, in either case or padded, at any limit', async (grade) => {
+    const taxonomy = makeTaxonomy();
+    for (const term of [grade.id, grade.id.toUpperCase(), ` ${grade.id}\t`]) {
+      for (const limit of [1, 20]) {
+        const result = await taxonomy.search('nutrition_grades', term, limit, createMockContext());
+        expect(result, `${JSON.stringify(term)} at limit ${limit}`).toEqual({
+          facet: 'nutrition_grades',
+          tags: [grade],
+          total_in_facet: 5,
+          matched_in_facet: 1,
+        });
+      }
+    }
+  });
+
+  it.each([
+    ['nova_groups', '5', 4],
+    ['nova_groups', 'en:4', 4],
+    ['nutrition_grades', 'unknown', 5],
+    ['nutrition_grades', 'grade e', 5],
+    ['nutrition_grades', 'ee', 5],
+  ] as const)('says %s is complete when %j matches nothing', async (facet, term, size) => {
+    await expect(
+      makeTaxonomy().search(facet, ` ${term} `, 20, createMockContext()),
+    ).resolves.toEqual({
+      facet,
+      tags: [],
+      total_in_facet: size,
+      matched_in_facet: 0,
+      notice: `No ${facet} tag matched "${term}". The facet is complete: omit search to list all ${size} of its tags.`,
+    });
+  });
+});
+
+describe('TaxonomyService.search — paging (#121)', () => {
+  const globalFetch = global.fetch;
+
+  afterEach(() => {
+    global.fetch = globalFetch;
+    vi.restoreAllMocks();
+  });
+
+  /** The page at `offset`, as its tag IDs and what the service says of the list. */
+  async function page(
+    taxonomy: TaxonomyService,
+    [facet, term]: [Parameters<TaxonomyService['search']>[0], string?],
+    offset: number,
+    limit: number,
+  ) {
+    const { tags, ...rest } = await taxonomy.search(
+      facet,
+      term,
+      limit,
+      createMockContext(),
+      offset,
+    );
+    return { ids: tags.map((tag) => tag.id), ...rest };
+  }
+
+  it('pages one ranked list across the named tag, the sample, and the live matches, one lookup a page', async () => {
+    const taxonomy = makeTaxonomy();
+    stubOptions([
+      { id: 'en:milk-chocolates', text: 'Milk chocolates' },
+      { id: 'en:milks', text: 'Milks' },
+      { id: 'en:whole-milks', text: 'Whole milks' },
+    ]);
+
+    const pages = [];
+    for (const offset of [0, 2, 4]) {
+      pages.push(await page(taxonomy, ['categories', 'milk'], offset, 2));
+    }
+
+    // en:milks, the plural the answer confirms, leads the first page and returns on no other.
+    expect(pages).toEqual([
+      {
+        ids: ['en:milks', 'en:fermented-milk-products'],
+        facet: 'categories',
+        matched_in_facet: 5,
+      },
+      {
+        ids: ['en:plant-based-milk-alternatives', 'en:milk-chocolates'],
+        facet: 'categories',
+        matched_in_facet: 5,
+      },
+      { ids: ['en:whole-milks'], facet: 'categories', matched_in_facet: 5 },
+    ]);
+    expect(sentTerms()).toEqual(['milk', 'milk', 'milk']);
+  });
+
+  it.each([5, 6, 1e15])(
+    'lists nothing at offset %d of five matches, and still counts them',
+    async (offset) => {
+      const taxonomy = makeTaxonomy();
+      stubOptions([1, 2, 3, 4, 5].map((n) => ({ id: `en:zork-${n}`, text: `Zork ${n}` })));
+
+      await expect(page(taxonomy, ['categories', 'zork'], offset, 2)).resolves.toEqual({
+        ids: [],
+        facet: 'categories',
+        matched_in_facet: 5,
+      });
+    },
+  );
+
+  // A lookup asks for 2,000 suggestions and the endpoint has no offset, so an answer that long may
+  // be cut, and nothing in it says so.
+  it.each([
+    [1999, undefined],
+    [
+      2000,
+      'Open Food Facts answered "zork" with 2000 suggestions, the most one lookup asks for, so this list and its count may leave tags out. Narrow the search term with a more specific word.',
+    ],
+  ])('says whether an answer of %d suggestions may be cut', async (size, notice) => {
+    const taxonomy = makeTaxonomy();
+    stubOptions(
+      Array.from({ length: size }, (_, n) => ({ id: `en:zork-${n}`, text: `Zork ${n}` })),
+    );
+
+    await expect(page(taxonomy, ['categories', 'zork'], size - 1, 20)).resolves.toEqual({
+      ids: [`en:zork-${size - 1}`],
+      facet: 'categories',
+      matched_in_facet: size,
+      ...(notice && { notice }),
+    });
+  });
+
+  it('says both that nothing matched and that the answer may be cut', async () => {
+    const taxonomy = makeTaxonomy();
+    stubOptions(
+      Array.from({ length: 2000 }, (_, n) => ({ id: `en:other-${n}`, text: `Other ${n}` })),
+    );
+
+    const { matched_in_facet, notice } = await page(taxonomy, ['categories', 'zork'], 0, 20);
+    expect(matched_in_facet).toBe(0);
+    expect(notice).toMatch(
+      /^No categories tag matched "zork" .* with 2000 suggestions, the most one/,
+    );
+  });
+
+  it('pages the closed facets and the reference lists without a request', async () => {
+    const taxonomy = makeTaxonomy();
+    stubOptions([]);
+
+    await expect(page(taxonomy, ['nova_groups'], 2, 20)).resolves.toEqual({
+      ids: ['3', '4'],
+      facet: 'nova_groups',
+      total_in_facet: 4,
+      matched_in_facet: 4,
+    });
+    await expect(page(taxonomy, ['nutrition_grades', 'average'], 1, 20)).resolves.toMatchObject({
+      ids: ['d'],
+      matched_in_facet: 2,
+    });
+    await expect(page(taxonomy, ['categories'], 70, 20)).resolves.toEqual({
+      ids: ['en:vinegars', 'en:whipped-creams', 'en:wholemeal-breads'],
+      facet: 'categories',
+      matched_in_facet: 73,
+      notice: expect.stringContaining("This is this server's offline categories sample"),
+    });
+    expect(global.fetch).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { offset: 0, ids: ['en:fermented-milk-products', 'en:milks'] },
+    { offset: 2, ids: ['en:plant-based-milk-alternatives'] },
+    { offset: 200, ids: [] },
+  ])(
+    'marks a failed lookup at offset $offset, counting the sample it pages instead',
+    async ({ offset, ids }) => {
+      const taxonomy = makeTaxonomy();
+      global.fetch = vi.fn(async () => mockResponse('unavailable', 503));
+
+      await expect(
+        onFakeTimers(() => page(taxonomy, ['categories', 'milk'], offset, 2)),
+      ).resolves.toEqual({
+        ids,
+        facet: 'categories',
+        lookup_failed: true,
+        matched_in_facet: 3,
+        notice: `The live Open Food Facts categories vocabulary could not be reached or gave no usable answer (Open Food Facts is unavailable (HTTP 503): unavailable (failed after 4 attempts)). These ${ids.length} result(s) come from this server's offline sample of 73 entries, so a term the sample does not cover reads as no match here even when the tag exists upstream. Retry for an authoritative answer.`,
+      });
+    },
+  );
+
+  it('counts nothing when a lookup fails on a term the sample holds nothing for', async () => {
+    const taxonomy = makeTaxonomy();
+    global.fetch = vi.fn(async () => mockResponse('unavailable', 503));
+
+    const result = await onFakeTimers(() => page(taxonomy, ['categories', 'kombucha'], 0, 20));
+
+    expect(result).toMatchObject({ ids: [], lookup_failed: true });
+    expect(result.notice).toContain('a term the sample does not cover reads as no match here');
+    // A count of 0 belongs to a vocabulary that answered.
+    expect(result).not.toHaveProperty('matched_in_facet');
+  });
+
+  it.each(['origins', 'ingredients'] as const)(
+    'counts nothing for %s, which has no sample, when a lookup fails or no term is given',
+    async (facet) => {
+      const taxonomy = makeTaxonomy();
+      stubSilentVocabulary();
+
+      const failed = await page(taxonomy, [facet, 'a'], 200, 200);
+      expect(failed).toMatchObject({ ids: [], lookup_failed: true });
+      expect(failed.notice).toContain('the empty list does not mean the term has no tag');
+      expect(failed).not.toHaveProperty('matched_in_facet');
+
+      const termless = await page(taxonomy, [facet], 200, 200);
+      expect(termless).toMatchObject({ ids: [], facet });
+      expect(termless.notice).toContain('without a search term');
+      expect(termless).not.toHaveProperty('matched_in_facet');
+      expect(termless).not.toHaveProperty('lookup_failed');
+    },
+  );
 });
 
 describe('TaxonomyService — the known-present check after an empty answer (#105)', () => {
@@ -2039,8 +2299,194 @@ describe('brandLiveIds', () => {
     expect(brandLiveIds(input)).toEqual(ids);
   });
 
-  it.each([['™'], ['xx:']])('sends %j, which keys to nothing, as given alone', (brand) => {
-    expect(brandLiveIds(brand)).toEqual([brand]);
+  it.each<[string, string]>([
+    // Live 2026-12-15 the text index held 13 products under the brand `-`.
+    ['-', 'xx:-!'],
+    ['™', 'xx:™!'],
+    ['xx:-', 'xx:-!'],
+    ['!!!', 'xx:!!!!'],
+  ])('sends %j, which keys to nothing, as its exact stored tag (#118)', (brand, id) => {
+    expect(brandLiveIds(brand)).toEqual([id]);
+  });
+
+  it.each<[string, string[]]>([
+    ['-196', ['xx:-196!', 'xx:196!']],
+    ['-PLOSION', ['xx:-PLOSION!', 'xx:plosion!']],
+    // Not hyphen-led to Product Opener, which reads the prefix first.
+    ['xx:-196', ['xx:-196', 'xx:196!']],
+  ])('sends %j, a hyphen-led brand, so the hyphen never negates (#126)', (brand, ids) => {
+    expect(brandLiveIds(brand)).toEqual(ids);
+  });
+
+  it.each<[string, string[]]>([
+    ['Dolce, Gusto', ['xx:dolce-gusto!', 'xx:nescafe-dolce-gusto!', 'xx:by-nescafe-dolce-gusto!']],
+    ['GOOD | PROTEIN', ['xx:good-protein!']],
+    ['Salt <b> Straw', ['xx:salt-b-straw!']],
+    ['-a,b', ['xx:a-b!']],
+  ])(
+    'sends %j under its keys alone, since the live search would split or cut it (#126)',
+    (brand, ids) => {
+      expect(brandLiveIds(brand)).toEqual(ids);
+    },
+  );
+});
+
+describe('what a tag value must hold to be sent (#118)', () => {
+  it.each([
+    ['-'],
+    [','],
+    ['!!!'],
+    ['en:'],
+    ['en:-'],
+    ['<>'],
+    ['|'],
+    ['%'],
+    ['…'],
+    ['\u200B'],
+    ['FR: ™'],
+  ])('finds no tag in %j', (value) => {
+    expect(namesTag(value)).toBe(false);
+  });
+
+  it.each([['en:milk'], ['0'], ['🍫'], ['チーズ'], ['。'], ['<cheeses>'], ['-50%'], ['en:-milk']])(
+    'finds a tag in %j',
+    (value) => {
+      expect(namesTag(value)).toBe(true);
+    },
+  );
+
+  it.each([['xx:'], [' en: '], ['xx:\u200B'], [','], ['|'], ['-|'], ['xx:,'], ['<>'], ['<']])(
+    'finds no brand in %j, a bare prefix or punctuation the live search would split or cut',
+    (value) => {
+      expect(namesBrand(value)).toBe(false);
+    },
+  );
+
+  it.each([['-'], ['™'], ['xx:-'], ['!!!'], ['🍫'], ['Nutella'], ['Dolce, Gusto'], ['a|b']])(
+    'finds a brand in %j',
+    (value) => {
+      expect(namesBrand(value)).toBe(true);
+    },
+  );
+});
+
+describe('taxonomyLiveIds', () => {
+  it.each([
+    ['en:milk'],
+    ['Milk'],
+    ['🍫'],
+    ['チーズ'],
+    ['黄豆，大豆，酱油'],
+    ['fr:-50% de sucre'],
+    ['it:-schiacciatine'],
+    ['EL:ΣΑΛΑΤΕΣ'],
+  ])('sends %j as typed, which Product Opener canonicalizes itself (#126)', (value) => {
+    expect(taxonomyLiveIds(value)).toEqual([value]);
+  });
+
+  it.each<[string, string[]]>([
+    ['<cheeses>', ['en:cheeses']],
+    ['L-Glutamic acid, monosodium salt', ['en:l-glutamic-acid-monosodium-salt']],
+    ['-50% de sucre', ['en:50-de-sucre']],
+    ['\u0085-50% de sucre', ['en:50-de-sucre']],
+    ['organic,fair-trade', ['en:organic-fair-trade']],
+    ['fr:Kéfir 2,5 %', ['fr:kéfir-2-5']],
+    ['CO<sub>2</sub>', ['en:co-sub-2-sub']],
+    ['a|b', ['en:a-b']],
+    ['EL:ΣΑΛΑΤΕΣ, ΦΡΟΥΤΑ', ['el:σαλατεσ-φρουτα', 'el:σαλατες-φρουτα']],
+  ])('sends %j as the IDs the text index gets, never as syntax (#126)', (value, ids) => {
+    expect(taxonomyLiveIds(value)).toEqual(ids);
+  });
+});
+
+/**
+ * How `/api/v2/search` reads a `*_tags` parameter: `remove_tags_and_quote`, then
+ * `add_params_to_query` (Product Opener, lib/ProductOpener/Text.pm and Display.pm, 2026-12-14).
+ * Perl's `\s` holds U+0085 and not U+FEFF, the reverse of JavaScript's, and its `split` drops
+ * trailing empty fields.
+ */
+function productOpenerClauses(param: string): { negated: boolean; anyOf: string[] }[] {
+  const PERL_SPACE =
+    '[\\t-\\r \\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]';
+  const text = param
+    .replace(/<[^>]*>/g, '')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(new RegExp(`^${PERL_SPACE}+|${PERL_SPACE}+$`, 'g'), '');
+  const tags = text.split(',');
+  while (tags.at(-1) === '') tags.pop();
+  return tags.map((tag) => ({
+    negated: tag.startsWith('-'),
+    anyOf: tag.replace(/^-/, '').split('|'),
+  }));
+}
+
+describe('a value as /api/v2/search reads it (#126)', () => {
+  it('parses the operators Product Opener documents', () => {
+    expect(productOpenerClauses('a,b|c,-d')).toEqual([
+      { negated: false, anyOf: ['a'] },
+      { negated: false, anyOf: ['b', 'c'] },
+      { negated: true, anyOf: ['d'] },
+    ]);
+    expect(productOpenerClauses('<cheeses>')).toEqual([]);
+    expect(productOpenerClauses('\u0085-milk')).toEqual([{ negated: true, anyOf: ['milk'] }]);
+  });
+
+  /**
+   * Every ID sent must arrive as one required clause whose alternatives are those IDs: none
+   * dropped, split, negated, or cut. The values are random runs of the characters that parser
+   * reads, those that look like them, and letters of several scripts.
+   */
+  it('reads every ID a value is sent under as one clause', () => {
+    const PIECES = [
+      ...'-,|<>!:. aenxb1½%"&’',
+      '🍫',
+      'é',
+      'ー',
+      'Σ',
+      '\u200B',
+      '\u2060',
+      '\u0085',
+      '\u0301',
+      '\u2212',
+      '\u2013',
+      '\uFF0C',
+      '\uFF5C',
+      '\n',
+      'en:',
+      'xx:',
+    ];
+    // Park and Miller's generator, so a failure names the same value on every run.
+    let state = 20261214;
+    const next = (bound: number) => {
+      state = (state * 48271) % 2147483647;
+      return state % bound;
+    };
+    const unspaced = (text: string) => text.replace(/[\s\u0085]/g, '');
+    const mangled: string[] = [];
+    let sent = 0;
+    for (let i = 0; i < 40_000; i++) {
+      const value = Array.from({ length: 1 + next(8) }, () => PIECES[next(PIECES.length)])
+        .join('')
+        .trim();
+      const sendable = [
+        ...(namesTag(value) && !readTagOperators(value) ? [taxonomyLiveIds(value)] : []),
+        ...(namesBrand(value) ? [brandLiveIds(value)] : []),
+      ];
+      for (const ids of sendable) {
+        sent++;
+        const clauses = productOpenerClauses(ids.join('|'));
+        const whole =
+          clauses.length === 1 &&
+          clauses[0]?.negated === false &&
+          clauses[0].anyOf.length === ids.length &&
+          unspaced(clauses[0].anyOf.join('|')) === unspaced(ids.join('|')).replace(/"/g, '&quot;');
+        if (!whole) mangled.push(`${JSON.stringify(value)} -> ${ids.join('|')}`);
+      }
+    }
+    expect(mangled).toEqual([]);
+    expect(sent).toBeGreaterThan(40_000);
   });
 });
 
