@@ -48,7 +48,7 @@ const ServerConfigSchema = z.object({
     .min(1)
     .default(10)
     .describe(
-      'Text search rate limit (requests/min), for search.openfoodfacts.org: searches carrying a query, nutrient filters, or an ingredient filter, tag searches after HTTP 503, and the text index date probe',
+      'Text search rate limit (requests/min), for search.openfoodfacts.org: searches carrying a query, nutrient filters, an ingredient filter, or facets, tag searches after HTTP 503, and the text index date probe',
     ),
   rateLimitTaxonomy: z.coerce
     .number()

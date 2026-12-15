@@ -2236,9 +2236,9 @@ export class OpenFoodFactsService {
   }
 
   /**
-   * Tag-only search via /api/v2/search — structured facet filtering for requests carrying neither a
-   * text query nor nutrient constraints. Those route through searchProductsByText instead, which
-   * folds the tag facets into the Lucene `q`.
+   * Tag-only search via /api/v2/search — structured tag filtering for requests carrying no text
+   * query, nutrient constraints, ingredient filter, or facets. Those route through
+   * searchProductsByText instead, which folds the tag filters into the Lucene `q`.
    */
   private async searchProductsByTags(
     params: SearchParams,
