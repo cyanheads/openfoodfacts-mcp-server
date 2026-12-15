@@ -1,6 +1,6 @@
 # openfoodfacts-mcp-server - Directory Structure
 
-Generated on: 2026-12-13 21:09:12
+Generated on: 2026-12-15 07:27:25
 
 ```text
 openfoodfacts-mcp-server/
@@ -163,8 +163,10 @@ openfoodfacts-mcp-server/
 │   │       │   ├── get-product.tool.ts
 │   │       │   ├── index.ts
 │   │       │   └── search-products.tool.ts
+│   │       ├── count-limit.ts
 │   │       ├── read-source.ts
-│   │       └── record-metadata.ts
+│   │       ├── record-metadata.ts
+│   │       └── search-facets.ts
 │   ├── services/
 │   │   ├── mirror/
 │   │   │   ├── analyzer-stop-words.ts
@@ -194,6 +196,7 @@ openfoodfacts-mcp-server/
 │   │       ├── brand-synonyms.ts
 │   │       ├── stream-safe.ts
 │   │       ├── tag-id.ts
+│   │       ├── tag-operators.ts
 │   │       └── taxonomy-service.ts
 │   ├── utils/
 │   │   ├── markdown.ts
@@ -269,6 +272,7 @@ openfoodfacts-mcp-server/
 │   │       │   ├── get-product.tool.test.ts
 │   │       │   ├── index.test.ts
 │   │       │   └── search-products.tool.test.ts
+│   │       ├── count-limit.test.ts
 │   │       └── record-metadata.test.ts
 │   ├── prompts/
 │   ├── resources/
@@ -289,6 +293,7 @@ openfoodfacts-mcp-server/
 │   │   │   └── openfoodfacts-service.test.ts
 │   │   └── taxonomy/
 │   │       ├── brand-keys.test.ts
+│   │       ├── tag-operators.test.ts
 │   │       └── taxonomy-service.test.ts
 │   ├── tools/
 │   └── utils/
