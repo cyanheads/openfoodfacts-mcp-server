@@ -9,11 +9,11 @@ import { describe, expect, it } from 'vitest';
 import { holdsLiveSyntax, readTagOperators } from '@/services/taxonomy/tag-operators.js';
 
 /** Characters written as escapes: each looks like another, or like nothing. */
-const ZERO_WIDTH_SPACE = '​';
-const WORD_JOINER = '⁠';
+const ZERO_WIDTH_SPACE = '\u200B';
+const WORD_JOINER = '\u2060';
 const NEXT_LINE = '\u0085';
-const EN_DASH = '–';
-const EM_DASH = '—';
+const EN_DASH = '\u2013';
+const EM_DASH = '\u2014';
 
 /** A value that only leaves `name` out. */
 const without = (...names: string[]) => ({ include: [], exclude: names, anyOf: false });

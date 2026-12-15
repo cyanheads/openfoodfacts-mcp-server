@@ -3935,7 +3935,7 @@ describe('OpenFoodFactsService', () => {
       expect(output.facets).toEqual({
         nova_group: { counts: CEREAL_NOVA, without_value: 2711 },
       });
-      expect(text.indexOf(header)).toBe(text.startsWith('**8047') ? 0 : text.indexOf(header));
+      expect(text.split('\n')[0]).toContain(header);
       expect(text.indexOf('**nova_group, all matches:** 1: 716')).toBeGreaterThan(
         text.indexOf(header),
       );
