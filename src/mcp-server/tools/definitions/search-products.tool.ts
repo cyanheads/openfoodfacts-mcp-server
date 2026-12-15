@@ -338,14 +338,16 @@ type OperatorTag = GivenTag & { operators: TagOperators };
 
 /**
  * The calls that do what the refused values of one input ask, one sentence each, with the values its
- * array holds besides (`kept`) still required. Only allergens and traces can be left out, only a
- * filter marked `allOf` requires several tags, and no tag input matches any one of several, so where
- * nothing does the job the sentence says so.
+ * array holds besides (`kept`) still required and those the call already leaves out (`excluded`)
+ * still left out. Only allergens and traces can be left out, only a filter marked `allOf` requires
+ * several tags, and no tag input matches any one of several, so where nothing does the job the
+ * sentence says so.
  */
 function operatorSteps(
   { key, label, example, allOf, excludeWith }: TagInput,
   operators: readonly TagOperators[],
   kept: readonly string[],
+  excluded: readonly string[],
 ): string[] {
   const include = operators.flatMap((operator) => operator.include);
   const exclude = operators.flatMap((operator) => operator.exclude);
@@ -353,7 +355,7 @@ function operatorSteps(
   if (exclude.length > 0) {
     steps.push(
       excludeWith
-        ? `Leave products out with ${excludeWith}: ${quotedArray(exclude.slice(0, EXCLUSION_MAX))}.`
+        ? `Leave products out with ${excludeWith}: ${quotedArray([...new Set([...excluded, ...exclude])].slice(0, EXCLUSION_MAX))}.`
         : `No input leaves products out by ${label}; only exclude_allergens and exclude_traces leave any out.`,
     );
   }
@@ -391,6 +393,7 @@ function operatorSteps(
 function tagOperatorRefusal(
   tags: readonly OperatorTag[],
   kept: (input: TagInput) => string[],
+  excluded: (input: TagInput) => string[],
 ): {
   message: string;
   data: Record<string, unknown>;
@@ -417,6 +420,7 @@ function tagOperatorRefusal(
           input,
           refused.map(({ operators }) => operators),
           kept(input),
+          excluded(input),
         ),
       ),
     ),
@@ -1544,7 +1548,11 @@ export const offSearchProductsTool = tool('off_search_products', {
       return operators ? [{ ...given, operators }] : [];
     });
     if (operatorTags.length > 0) {
-      const { message, data } = tagOperatorRefusal(operatorTags, keptBeside(operatorTags));
+      const { message, data } = tagOperatorRefusal(
+        operatorTags,
+        keptBeside(operatorTags),
+        ({ excludeWith }) => (excludeWith ? tagValues(input[excludeWith]) : []),
+      );
       throw ctx.fail('tag_operator', message, data);
     }
 
@@ -1588,10 +1596,10 @@ export const offSearchProductsTool = tool('off_search_products', {
     // serves a tag-only page past TAG_SEARCH_MAX_PAGE, so a search asks first whether it is ready
     // and, when it is, confirms its values against it; the service then decides whether the mirror
     // serves it. The mirror indexes no ingredients and counts no facets, so a search carrying
-    // ingredients_tag or facets never asks. Rows built before the mirror indexed Green-Score carry no Green-Score tag, and rows
-    // built before it indexed the ingredients-completed state carry no state, so a search carrying
-    // ecoscore_grade or ingredients_entered also asks whether its last full load did, and until one
-    // has, runs exactly as with no mirror.
+    // ingredients_tag or facets never asks. Rows built before the mirror indexed Green-Score carry
+    // no Green-Score tag, and rows built before it indexed the ingredients-completed state carry no
+    // state, so a search carrying ecoscore_grade or ingredients_entered also asks whether its last
+    // full load did, and until one has, runs exactly as with no mirror.
     const mirrorReady = !hasIngredients && facets.length === 0 && (await svc.mirrorReady(ctx));
     const greenScoreUnindexed =
       mirrorReady &&

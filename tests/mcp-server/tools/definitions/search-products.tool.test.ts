@@ -691,6 +691,17 @@ describe('off_search_products', () => {
           'allergens_tag "-en:milk" is not one tag: a value selects the products carrying the tag it names, and a mark such as "-" in front does not leave them out.',
           'Leave products out with exclude_allergens: ["en:milk"].',
         ],
+        // What the call already leaves out stays in the list the hint prints.
+        [
+          { allergens_tag: '-en:milk', exclude_allergens: ['en:nuts', 'en:milk'] },
+          'allergens_tag "-en:milk" is not one tag: a value selects the products carrying the tag it names, and a mark such as "-" in front does not leave them out.',
+          'Leave products out with exclude_allergens: ["en:nuts", "en:milk"].',
+        ],
+        [
+          { traces_tag: '-en:milk', exclude_traces: ['en:nuts'], exclude_allergens: ['en:eggs'] },
+          'traces_tag "-en:milk" is not one tag: a value selects the products carrying the tag it names, and a mark such as "-" in front does not leave them out.',
+          'Leave products out with exclude_traces: ["en:nuts", "en:milk"].',
+        ],
         [
           { traces_tag: 'en:nuts,-en:milk' },
           'traces_tag "en:nuts,-en:milk" is not one tag: a value selects the products carrying the tag it names, a mark such as "-" in front does not leave them out, and a comma or vertical bar does not separate tags.',
