@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.6.0](changelog/0.6.x/0.6.0.md) — 2026-12-15 · ⚠️ Breaking
+
+Grade counts across all matches, text-search pages up to 1,000 rows, offset paging for taxonomy lookups, and one tag per filter value. Breaking: text searches at page_size above 100 repage, and tag values that list or negate tags, or hold no letter or digit, are refused.
+
 ## [0.5.2](changelog/0.5.x/0.5.2.md) — 2026-12-13
 
 Multilingual search, ingredient origins and NOVA markers

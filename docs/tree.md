@@ -1,6 +1,6 @@
 # openfoodfacts-mcp-server - Directory Structure
 
-Generated on: 2026-12-15 07:27:25
+Generated on: 2026-12-15 08:32:14
 
 ```text
 openfoodfacts-mcp-server/
@@ -29,6 +29,7 @@ openfoodfacts-mcp-server/
 │   ├── 0.3.x/
 │   ├── 0.4.x/
 │   ├── 0.5.x/
+│   ├── 0.6.x/
 │   └── template.md
 ├── docs/
 │   ├── design.md
