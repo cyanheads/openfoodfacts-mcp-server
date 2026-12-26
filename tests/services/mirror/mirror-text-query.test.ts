@@ -56,13 +56,60 @@ describe('language-specific name terms', () => {
 
 describe('mirrorTextMatch', () => {
   it.each([
+    ['½ milk', ['milk']],
+    ['² milk', ['milk']],
+    ['Rocky Ⅳ', ['rocky']],
+    ['½ ٣', ['٣']],
+    ['½ soy', undefined],
+    ['Ⅳ', undefined],
+    ['½.²', undefined],
+  ])('requires only words sent for %j (#131)', (query, match) => {
+    expect(mirrorTextMatch(query)).toEqual(match);
+  });
+
+  it.each([
+    'so.y',
+    's_o_y',
+    '_soy',
+    'with_the',
+    'with.the',
+    "s'oy",
+    'so’y',
+    "don't",
+    "soy's",
+    "l'and",
+    "a'b",
+  ])('never drops %j and answers for rocky alone (#129)', (word) => {
+    expect(mirrorTextMatch(`rocky ${word}`)).toBeUndefined();
+  });
+
+  it.each(["l'a", 'l’a', "d'une", 'dell’un', "nell'una", 'd’an', "the's", 'it’s', "ve'süt"])(
+    'keeps the mirror answer when one analyzer makes %s a stop word',
+    (word) => {
+      expect(mirrorTextMatch(`rocky ${word}`)).toEqual(['rocky']);
+      expect(mirrorTextMatch(`${word} ½ rocky soy`)).toEqual(['rocky']);
+      expect(mirrorTextMatch(word)).toBeUndefined();
+    },
+  );
+
+  it.each([
     ['soy sauce', ['sauce']],
     ['just mayo', ['mayo']],
     ['macaroni and cheese', ['macaroni', 'cheese']],
     ['confiture de fraise', ['confiture', 'fraise']],
     ["jus d'orange", ["d'orange"]],
+    ["rocky l'eau", ['rocky', "l'eau"]],
+    ["rocky c'est", ['rocky', "c'est"]],
+    ["farmer's market", ["farmer's", 'market']],
     ['Cookies', ['cookies']],
     ['lait 1,5%', ['lait', '1,5']],
+    ['1½ milk', ['1½', 'milk']],
+    ['١٫٥', ['١', '٥']],
+    ['٣,٥', ['٣,٥']],
+    ['Ⅳ.rocky', ['ⅳ.rocky']],
+    ['½_milk', ['½_milk']],
+    ['jus d’orange', ['d’orange']],
+    ["rocky d'un", ['rocky']],
     ['milk-chocolate', ['milk', 'chocolate']],
     ['AND OR NOT milk', ['milk']],
   ])('keeps the required words of %j intact', (query, match) => {
@@ -74,6 +121,9 @@ describe('mirrorTextMatch', () => {
       expect({ word, stop: isStopWord(word) }).toEqual({ word, stop: true });
     }
     expect(isStopWord('mayo')).toBe(false);
+    for (const word of ['so.y', 's_o_y', 'with_the', 'dunes', 'lin', "so'y"]) {
+      expect(isStopWord(word)).toBe(false);
+    }
   });
 
   it.each(['巧克力', 'ชาเขียว', 'matcha 抹茶', 'カレー'])(
@@ -124,6 +174,8 @@ describe('query scanner timing', () => {
     ['one long line ending in a break', (size) => `${"§1 d'x".repeat(size / 6)}\ny`],
     ['breaks throughout', (size) => '  \r\n'.repeat(size / 4)],
     ['one joined word', (size) => `${"a'".repeat(size / 2)}b`],
+    ['ambiguous joined parts', (size) => `${'a_'.repeat(size / 2)}a`],
+    ['one long run ending in a joiner', (size) => `${'1'.repeat(size)}_`],
     ['a long digit run with decimal commas', (size) => `${'1,'.repeat(size / 2)}1`],
   ];
 

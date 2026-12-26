@@ -1,7 +1,7 @@
 /**
  * @fileoverview Selects the required words before the mirror analyzes them by language.
- * A word dropped by any searched language is not required. Queries with no usable terms or
- * scripts that require segmentation stay on search-a-licious.
+ * Queries with no usable terms, ambiguous joins or scripts that require segmentation
+ * stay on search-a-licious.
  * @module services/mirror/mirror-text-query
  */
 
@@ -26,36 +26,77 @@ export const ANALYZER_WORD =
 /** A character of a script no built-in FTS5 tokenizer segments into words. */
 const UNSEGMENTED_SCRIPT = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}]/u;
 
-/** A run of the characters the names index keeps in a token; anything else separates parts. */
-const TOKEN_PART = /[\p{L}\p{M}\p{N}]+/gu;
-
-/** How a word or part is compared against the stop lists: lowercased, letters, marks, and digits. */
-function stopKey(text: string): string {
-  return text.toLowerCase().replace(/[^\p{L}\p{M}\p{N}]/gu, '');
+/** A standalone fraction, exponent or Roman numeral is not a word. A mixed number like 1½ is. */
+export function holdsQueryWord(text: string): boolean {
+  return /[\p{L}\p{Nd}]/u.test(text);
 }
 
-/** The union of every searched language's stop words, by `stopKey`: 5,928 words. */
+/** The words sent to the text index, in order and with repetitions. A lone symbol travels separately. */
+export function queryWords(query: string): string[] {
+  return (query.toLowerCase().match(ANALYZER_WORD) ?? []).filter(holdsQueryWord);
+}
+
+/** Split a joined word only to detect uncertain matches, never to construct a query. */
+const TOKEN_PART = /[\p{L}\p{M}\p{N}]+/gu;
+
+/** Exact spellings only. Removing punctuation would turn so.y and s_o_y into Spanish soy. */
 const STOP_WORDS: ReadonlySet<string> = new Set(
-  Object.values(ANALYZER_STOP_WORDS).flatMap((list) =>
-    list.split(/\s+/).filter(Boolean).map(stopKey),
-  ),
+  Object.values(ANALYZER_STOP_WORDS).flatMap((list) => list.split(/\s+/).filter(Boolean)),
 );
 
-/** Whether `text` is a stop word of some searched language. */
-export function isStopWord(text: string): boolean {
-  return STOP_WORDS.has(stopKey(text));
+/** Lucene's elision, possessive and suffix filters run before the language's stop filter. */
+const APOSTROPHE_RULES = [
+  ['fr', /^(?:l|m|t|qu|n|s|j|d|c|jusqu|quoiqu|lorsqu|puisqu)['’]/u],
+  ['it', /^(?:c|l|all|dall|dell|nell|sull|coll|pell|gl|agl|dagl|degl|negl|sugl|un|m|t|s|v|d)['’]/u],
+  ['ca', /^[dlmnst]['’]/u],
+  ['ga', /^[dmb]['’]/u],
+  ['en', /['’]s$/u],
+  ['tr', /['’].*/u],
+] as const;
+
+/** Shared with the name index. The extra main-only stream has no upstream stop list. */
+export const APOSTROPHE_FILTERS: ReadonlyMap<string, RegExp> = new Map<string, RegExp>([
+  ...APOSTROPHE_RULES,
+  ['pl', /^[dl]['’]/u],
+]);
+
+const apostropheStops = APOSTROPHE_RULES.map(([lang, pattern]) => ({
+  pattern,
+  stops: new Set(ANALYZER_STOP_WORDS[lang].split(/\s+/).filter(Boolean)),
+}));
+
+/** Whether a lowercased query word occurs in a searched language's stop list. */
+export function isStopWord(word: string): boolean {
+  return STOP_WORDS.has(word);
+}
+
+/** A single language must account for both steps. Eliding `l'` in French and dropping `and` in English would lose `l'and`. */
+function optionalWord(word: string): boolean {
+  return (
+    isStopWord(word) ||
+    (/['’]/u.test(word) &&
+      apostropheStops.some(
+        ({ pattern, stops }) => pattern.test(word) && stops.has(word.replace(pattern, '')),
+      ))
+  );
 }
 
 /**
- * Keep each joined word with at least one meaningful part. Searching 2.x directly handles
- * stop words alone and queries with no letters or numbers, which cannot form a local match.
+ * The analyzers disagree on joined forms. Beside rocky, 2.x ignores l'a but requires so.y,
+ * with_the and don't. When only the parts or their concatenation look like stop words, let
+ * 2.x decide the whole query. Keep ordinary elisions like d'orange intact for each analyzer.
  */
 export function mirrorTextMatch(query: string): MirrorTextMatch | undefined {
   if (UNSEGMENTED_SCRIPT.test(query)) return;
-  const terms: readonly string[] = (query.toLowerCase().match(ANALYZER_WORD) ?? []).filter(
-    (word) =>
-      !isStopWord(word) &&
-      word.match(TOKEN_PART)?.some((part) => /[\p{L}\p{N}]/u.test(part) && !isStopWord(part)),
-  );
+  const terms: readonly string[] = queryWords(query).filter((word) => !optionalWord(word));
+  for (const word of terms) {
+    if (!/['’._]/u.test(word)) continue;
+    const parts = word.match(TOKEN_PART) ?? [];
+    if (
+      isStopWord(parts.join('')) ||
+      !parts.some((part) => holdsQueryWord(part) && !isStopWord(part))
+    )
+      return;
+  }
   return terms.length ? (terms as MirrorTextMatch) : undefined;
 }

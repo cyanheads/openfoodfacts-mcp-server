@@ -601,6 +601,7 @@ describe('off_search_products', () => {
       );
 
       it('comes before the word bound, so a run of fractions is not called too long', async () => {
+        await refusal({ query: '½', brands_tag: 'nutella' }, 'no_searchable_term');
         await refusal({ query: Array(30).fill('½').join(' ') }, 'no_searchable_term');
       });
 
@@ -2786,11 +2787,138 @@ describe('off_search_products', () => {
 
   // ── #38 / #47: what a text query matches ──────────────────────────────────
 
+  describe('stop words (#129)', () => {
+    const one = {
+      count: 1,
+      page: 1,
+      page_count: 1,
+      page_size: 20,
+      products: [{ code: '3017620422003' }],
+    };
+
+    it.each([
+      ['with the', 'with the'],
+      ['WITH-the', 'with the'],
+      ['soy soy', 'soy soy'],
+      ['½ soy ❤️ THE', 'soy the'],
+      ['de la', 'de la'],
+      ["d'un soy", "d'un soy"],
+    ])('names the sent words of %j on both surfaces', async (query, sent) => {
+      mockSearch(one);
+      const result = await runToolContract(offSearchProductsTool, { query });
+      expect(mockSearchProducts.mock.calls[0]?.[0]).toMatchObject({ query });
+      const { notice } = result.structuredContent as { notice: string };
+      for (const output of [notice, contractText(result)]) {
+        expect(output).toContain(`"${sent}"`);
+        expect(output).toContain('stop word');
+        expect(output).toContain('may affect relevance without narrowing');
+        expect(output).toMatch(/categories_tag.*ingredients_tag/);
+      }
+    });
+
+    it('keeps the word and page size caps independent of the notice', async () => {
+      const query = Array(24).fill('soy').join(' ');
+      mockSearch({ ...one, count: 1500, page_size: 1000 });
+      const result = await runToolContract(offSearchProductsTool, { query, page_size: 1001 });
+      expect(result.structuredContent).toMatchObject({
+        page_size: 1000,
+        cap: 1000,
+        truncated: true,
+        page_size_capped: expect.stringContaining('page_size 1001'),
+        notice: expect.stringContaining(query),
+      });
+      expect(contractText(result)).toContain(query);
+      expect(contractText(result)).toContain('page_size 1001');
+    });
+
+    it('keeps the sort, brand, missing facet and paging guidance together', async () => {
+      mockSearch({ ...one, count: 42 });
+      const result = await runToolContract(offSearchProductsTool, {
+        query: '½ soy',
+        brands_tag: '-nutella',
+        sort_by: 'created_t',
+        facets: ['nova_group'],
+      });
+      expect(mockSearchProducts.mock.calls[0]?.[0]).toMatchObject({
+        query: '½ soy',
+        sort_by: 'created_t',
+      });
+      expect(result.structuredContent).toMatchObject({
+        total: 42,
+        page: 1,
+        last_page: 3,
+        truncated: true,
+      });
+      const { notice } = result.structuredContent as { notice: string };
+      for (const output of [notice, contractText(result)]) {
+        expect(output).toContain('"soy"');
+        expect(output).toContain('may not narrow');
+        expect(output).not.toMatch(/relevance|rank/i);
+        expect(output).toContain('was read as a brand');
+        expect(output).toContain('no counts');
+        expect(output).toContain('subsequent pages');
+      }
+    });
+
+    it.each([
+      [0, 1, 0, 'No products found'],
+      [1, 2, 0, 'past the end'],
+      [40, 1, 1, 'Request page 2'],
+      [1, 1, 1, 'No further page'],
+    ] as const)(
+      'keeps guidance on an empty page (%j, %j, %j)',
+      async (count, page, dropped, guidance) => {
+        mockSearch({ count, page, page_size: 20, page_count: 0, dropped, products: [] });
+        const result = await runToolContract(offSearchProductsTool, {
+          query: 'soy',
+          brands_tag: 'nutella',
+          page,
+        });
+        const { notice } = result.structuredContent as { notice: string };
+        for (const output of [notice, contractText(result)]) {
+          expect(output).toContain(guidance);
+          expect(output).toContain('stop word');
+          expect(output).not.toMatch(/every word of query must match|a required word missing/i);
+        }
+      },
+    );
+
+    it('keeps field:value guidance without claiming the field name had to match', async () => {
+      mockSearch({ count: 0, page: 1, page_size: 20, page_count: 0, products: [] });
+      const result = await runToolContract(offSearchProductsTool, { query: 'with:the' });
+      const { notice } = result.structuredContent as { notice: string };
+      for (const output of [notice, contractText(result)]) {
+        expect(output).toContain('field:value');
+        expect(output).toContain('stop word');
+        expect(output).not.toMatch(/had to match|every word of query must match/i);
+      }
+    });
+
+    it.each([
+      { query: 'soy' },
+      { query: '½ soy', sort_by: 'created_t' as const, facets: ['nova_group' as const] },
+      { query: 'soy', facets: ['nova_group' as const], labels_tag: [], ingredients_entered: false },
+      ...['soy sauce', 'with_the', 'so.y', 's_o_y', "so'y", '123', '巧克力', 'ชาเขียว'].map(
+        (query) => ({ query, brands_tag: 'nutella' }),
+      ),
+      { query: '🍫' },
+    ])('makes no stop-word claim for %j', async (args) => {
+      mockSearch(one);
+      const result = await runToolContract(offSearchProductsTool, args);
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).not.toHaveProperty(
+        'notice',
+        expect.stringMatching(/stop word/i),
+      );
+      expect(contractText(result)).not.toMatch(/stop word/i);
+    });
+  });
+
   describe('query matching (#38, #47)', () => {
-    it('says every word must match a name, and routes category, label, and brand to their tag filters (#101)', () => {
+    it('distinguishes a lone stop word from one with another clause, and routes category, label, and brand to their tag filters (#101)', () => {
       const query = inputDescription('query');
 
-      expect(query).toContain('Every word must match the product name or generic name');
+      expect(query).toContain('A word on a stop list');
       expect(query).toContain(
         'Categories, labels, brand, ingredients, and quantity are not searched, so express a category, label, or brand as categories_tag, labels_tag, or brands_tag',
       );
@@ -2800,7 +2928,7 @@ describe('off_search_products', () => {
       expect(query).not.toContain('English, French, Spanish, German, and Italian');
       const description = offSearchProductsTool.description;
       expect(description).toContain(
-        'every word of the query must match the product name or generic name',
+        'can narrow a search by itself but may be optional alongside a filter or another word',
       );
       expect(description).toContain(
         'express a category, label, or brand as categories_tag, labels_tag, or brands_tag',
@@ -2864,9 +2992,9 @@ describe('off_search_products', () => {
       const entry = offSearchProductsTool.errors?.find((e) => e.reason === 'query_too_long');
 
       expect(entry?.recovery).toMatch(/24/);
-      // Every word is required, so a 24-word query that survives the bound almost always matches
-      // nothing — the recovery points at a few distinctive words, not at the bound.
-      expect(entry?.recovery).toMatch(/every one must match/);
+      // The word limit includes stop words, even when the index makes them optional.
+      // The recovery points at a few distinctive words.
+      expect(entry?.recovery).toMatch(/counting stop words too/);
       // Query words match names only, so the recovery sends brand and category wording to tags.
       expect(entry?.recovery).toContain(
         "Keep only the few distinctive words of the product's name",
@@ -3021,7 +3149,7 @@ describe('off_search_products', () => {
 
       const notice = String(getEnrichment(ctx).notice ?? '');
       expect(notice).toContain('No products found');
-      expect(notice).toMatch(/every word of query must match/i);
+      expect(notice).toMatch(/a required word missing/i);
       expect(notice).toMatch(/matched exactly/i);
       expect(notice).toContain(
         'brand="Nutell" was sent as "xx:Nutell" or "nutell" or "xx:nutell" (as given, under its slug, and under every other name of its Open Food Facts brand entry, any of which matches, never as part of a name)',
@@ -3289,7 +3417,7 @@ describe('off_search_products', () => {
       });
 
       const notice =
-        'No products found for query="muesli", category="en:breakfast-cereals". Every word of query must match the product name or generic name, so one word the name does not carry empties the result; drop or change such words, and express a category, label, or brand as categories_tag, labels_tag, or brands_tag. Tag values are matched exactly on this path. The text index may not hold recently contributed products, so an empty result here does not settle whether a matching product has been contributed: re-run the same tag filters without query to read the live database, this server\'s local copy of the export, or the text index after HTTP 503, or call off_get_product when the barcode is known.';
+        'No products found for query="muesli", category="en:breakfast-cereals". A required word missing from the product name and generic name rules out a product. Try fewer or different words and express a category, label, or brand as categories_tag, labels_tag, or brands_tag. Tag values are matched exactly on this path. The text index may not hold recently contributed products, so an empty result here does not settle whether a matching product has been contributed: re-run the same tag filters without query to read the live database, this server\'s local copy of the export, or the text index after HTTP 503, or call off_get_product when the barcode is known.';
       expect((result.structuredContent as { notice?: string }).notice).toBe(notice);
       expect(contractText(result)).toContain(`> ${mdInline(notice)}`);
     });
@@ -3340,7 +3468,7 @@ describe('off_search_products', () => {
       const notice = String(getEnrichment(ctx).notice ?? '');
       expect(notice).not.toMatch(/without query/i);
       expect(notice).not.toMatch(/drop query/i);
-      expect(notice).not.toMatch(/every word/i);
+      expect(notice).not.toMatch(/a required word missing/i);
       expect(notice).toMatch(/matched exactly/i);
       // Dropping the constraints reaches the products; the filters left decide where (#107).
       expect(notice).toContain(
@@ -3349,13 +3477,13 @@ describe('off_search_products', () => {
       expect(notice).toContain('off_get_product');
     });
 
-    it('names the every-word cause and no tag cause on a query-only zero', async () => {
+    it('names the required-word cause and no tag cause on a query-only zero', async () => {
       mockSearch(empty);
 
       await offSearchProductsTool.handler({ query: 'xyzzyqq milk', page: 1, page_size: 20 }, ctx);
 
       const notice = String(getEnrichment(ctx).notice ?? '');
-      expect(notice).toMatch(/every word of query must match/i);
+      expect(notice).toMatch(/a required word missing/i);
       expect(notice).not.toMatch(/matched exactly/i);
       expect(notice).toMatch(/tag filters/i);
     });
@@ -3372,9 +3500,9 @@ describe('off_search_products', () => {
       });
 
       const notice = String((result.structuredContent as Record<string, unknown>).notice ?? '');
-      expect(notice).toContain('"Brands" had to match as a word');
+      expect(notice).toContain('"Brands" as text');
       expect(notice).toContain('brands_tag');
-      expect(contractText(result)).toContain('"Brands" had to match as a word');
+      expect(contractText(result)).toContain('"Brands" as text');
     });
 
     it('names the first field:value-shaped word of several', async () => {
@@ -3386,8 +3514,8 @@ describe('off_search_products', () => {
       );
 
       const notice = String(getEnrichment(ctx).notice ?? '');
-      expect(notice).toContain('"nutriscore_grade" had to match as a word');
-      expect(notice).not.toContain('"labels" had to match');
+      expect(notice).toContain('"nutriscore_grade" as text');
+      expect(notice).not.toContain('"labels" as text');
     });
 
     it('adds no field-syntax cause to a zero without a field:value-shaped word', async () => {
@@ -3398,7 +3526,7 @@ describe('off_search_products', () => {
         ctx,
       );
 
-      expect(String(getEnrichment(ctx).notice ?? '')).not.toMatch(/had to match as a word/);
+      expect(String(getEnrichment(ctx).notice ?? '')).not.toMatch(/field:value/);
     });
 
     /** How a tag-path zero says a brand was matched, after its advice. */
@@ -3531,7 +3659,7 @@ describe('off_search_products', () => {
       const text = contractText(result);
       expect(text).toContain('No products found');
       expect(text).toContain(sent);
-      expect(text).toMatch(/every word of query must match/i);
+      expect(text).toMatch(/a required word missing/i);
     });
   });
 
@@ -7216,7 +7344,7 @@ describe('off_search_products', () => {
     const STAYS =
       'That re-run is answered by this index too, so its candidates still come from it.';
     const WORDS =
-      'Every word of query must match the product name or generic name, so one word the name does not carry empties the result; drop or change such words, and express a category, label, or brand as categories_tag, labels_tag, or brands_tag.';
+      'A required word missing from the product name and generic name rules out a product. Try fewer or different words and express a category, label, or brand as categories_tag, labels_tag, or brands_tag.';
 
     beforeEach(() => {
       // The live ingredient taxonomy confirms inulin, so an ingredient case names no unconfirmed value.
@@ -7524,13 +7652,13 @@ describe('off_search_products', () => {
       // structuredContent echoes the query as sent; the blockquote escapes it.
       const notice = String((result.structuredContent as Record<string, unknown>).notice ?? '');
       expect(notice.startsWith('No products found for query="zz`y_*q". ')).toBe(true);
-      expect(notice).toContain('Every word of query must match');
+      expect(notice).toContain('A required word missing');
 
       const text = contractText(result);
       const quoted = quoteLines(text);
       expect(quoted).toHaveLength(1);
       expect(quoted[0]?.startsWith('> No products found for query="zz\\`y\\_\\*q". ')).toBe(true);
-      expect(quoted[0]).toContain('Every word of query must match');
+      expect(quoted[0]).toContain('A required word missing');
       expect(text).not.toContain('**notice:**');
       expect(text).not.toMatch(/`+No products found/);
     });
@@ -7632,7 +7760,7 @@ describe('off_search_products', () => {
     const TAG_ONLY_EMPTY_NOTICE =
       'No products found for category="en:breakfast-cereals", nutriscore="b", nova="3". Try broader terms, check tag IDs via off_browse_taxonomy, or remove some filters.';
     const TEXT_EMPTY_NOTICE =
-      'No products found for query="muesli", nutriscore="b", nova="3". Every word of query must match the product name or generic name, so one word the name does not carry empties the result; drop or change such words, and express a category, label, or brand as categories_tag, labels_tag, or brands_tag. The text index may not hold recently contributed products, so an empty result here does not settle whether a matching product has been contributed: re-run the same tag filters without query to read the live database, this server\'s local copy of the export, or the text index after HTTP 503, or call off_get_product when the barcode is known.';
+      'No products found for query="muesli", nutriscore="b", nova="3". A required word missing from the product name and generic name rules out a product. Try fewer or different words and express a category, label, or brand as categories_tag, labels_tag, or brands_tag. The text index may not hold recently contributed products, so an empty result here does not settle whether a matching product has been contributed: re-run the same tag filters without query to read the live database, this server\'s local copy of the export, or the text index after HTTP 503, or call off_get_product when the barcode is known.';
     const INDEX_NOTE =
       'These results come from the text-search index, a snapshot that lags the live Open Food Facts database, so a recently contributed product can be missing from them.';
     const SNAPSHOT_LEAD = `${INDEX_NOTE} The same tag filters without query read the live database, this server's local copy of the export, or the text index after HTTP 503 (check source, mirror_as_of and text_index_snapshot).`;
@@ -7885,7 +8013,7 @@ describe('off_search_products', () => {
         });
 
         expect(String(structured.notice)).toMatch(
-          /^No products found for query="muesli", nutriscore="a" or "b"\. Every word/,
+          /^No products found for query="muesli", nutriscore="a" or "b"\. A required word missing/,
         );
       });
 
@@ -8615,7 +8743,7 @@ describe('off_search_products', () => {
     const FILTERED_ALLERGEN_NOTE =
       'ingredients_entered kept only products with an ingredient list entered, but that list can still name an allergen under a word Open Food Facts did not tag, and "may contain" trace data is entered apart from it, so a result here is not confirmed free of the excluded allergens. Check each product\'s ingredients_text and allergens_tags with off_get_product before relying on it.';
     const WORDS =
-      'Every word of query must match the product name or generic name, so one word the name does not carry empties the result; drop or change such words, and express a category, label, or brand as categories_tag, labels_tag, or brands_tag.';
+      'A required word missing from the product name and generic name rules out a product. Try fewer or different words and express a category, label, or brand as categories_tag, labels_tag, or brands_tag.';
     const INDEX_NOTE =
       'These results come from the text-search index, a snapshot that lags the live Open Food Facts database, so a recently contributed product can be missing from them.';
 
@@ -9701,7 +9829,7 @@ describe('off_search_products on a local mirror, end to end (#79)', () => {
         expect(structured).not.toHaveProperty('text_index_snapshot');
         expect(structured).not.toHaveProperty('text_index_as_of');
         expect(String(structured.mirror_snapshot)).toContain(
-          "The query's words matched the product and generic names stored with each record",
+          'The mirror checked the query against the product and generic names stored with each record',
         );
         expect(text).toContain(`**Source:** off_mirror`);
         expect(text).not.toContain('Text index');
@@ -9710,6 +9838,9 @@ describe('off_search_products on a local mirror, end to end (#79)', () => {
       });
 
       it.each<[string, number[]]>([
+        ['½ sauce', [1, 2]],
+        ['² sauce', [1, 2]],
+        ['cookie Ⅳ', [7, 8]],
         ['just mayo', [3, 4]],
         ['macaroni and cheese', [5, 6]],
         ['cookie', [7, 8]],
@@ -9722,6 +9853,36 @@ describe('off_search_products on a local mirror, end to end (#79)', () => {
         expect(structured.source).toBe('off_mirror');
         expect(barcodes).toEqual(at(...ns));
         expect(structured.total).toBe(ns.length);
+      });
+
+      it('serves elided stop words locally past the default text budget', async () => {
+        for (const word of ["l'a", 'l’a', "d'une", 'dell’un', 'the’s', 'it’s']) {
+          for (const query of [`sauce ${word}`, `${word} ½ sauce soy`]) {
+            const { structured, text, barcodes } = await call({ query });
+            expect(structured.source).toBe('off_mirror');
+            expect(text).toContain('**Source:** off_mirror');
+            expect(barcodes).toEqual(at(1, 2));
+          }
+        }
+        expect(global.fetch).not.toHaveBeenCalled();
+      });
+
+      it.each([
+        ['½ soy', 'soy'],
+        ['½', '½'],
+        ["sauce l'and", "sauce l'and"],
+        ['sauce with_the', 'sauce with_the'],
+        ['sauce so.y', 'sauce so.y'],
+        ['sauce s_o_y', 'sauce s_o_y'],
+      ])('leaves %j to the text index intact after tokenization', async (query, q) => {
+        const { structured, text } = await call({ query });
+        expect(structured.source).toBe('off_api');
+        expect(structured.notice).not.toEqual(expect.stringMatching(/stop word/i));
+        expect(text).not.toMatch(/stop word/i);
+        expect(paths()).toEqual(['/search']);
+        expect(JSON.parse(String(vi.mocked(global.fetch).mock.calls[0]?.[1]?.body))).toMatchObject({
+          q,
+        });
       });
 
       it.each(['巧克力', 'ชาเขียว'])(
@@ -9779,7 +9940,7 @@ describe('off_search_products on a local mirror, end to end (#79)', () => {
         const bound = await call({ query: 'granola', nutrient_filters: SUGARS_GT(50) });
 
         const WORDS =
-          'Every word of query must match the product name or generic name, so one word the name does not carry empties the result; drop or change such words, and express a category, label, or brand as categories_tag, labels_tag, or brands_tag.';
+          'A required word missing from the product name and generic name rules out a product. Try fewer or different words and express a category, label, or brand as categories_tag, labels_tag, or brands_tag.';
         const COPY =
           "This server's local copy of the export reflects edits through mirror_as_of, so a product contributed since is missing; call off_get_product when the barcode is known.";
         expect(words.structured).toMatchObject({ source: 'off_mirror', total: 0 });

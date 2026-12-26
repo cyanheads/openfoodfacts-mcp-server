@@ -38,9 +38,9 @@ import {
   mirrorAsOf,
 } from '@/services/mirror/mirror-store.js';
 import {
-  ANALYZER_WORD,
   type MirrorTextMatch,
   mirrorTextMatch,
+  queryWords,
 } from '@/services/mirror/mirror-text-query.js';
 import { fieldsNewerThan, INGREDIENTS_COMPLETED_STATE } from '@/services/mirror/record-builder.js';
 import { untilCancelled } from '@/utils/until-cancelled.js';
@@ -850,15 +850,6 @@ export function countQueryWords(query: string): number {
 }
 
 /**
- * Whether `text` holds a letter or decimal digit, which every analyzer makes a term of. Other number
- * characters (`½`, `²`, `Ⅳ`), punctuation, and combining marks make none, and an emoji makes one
- * in some languages only.
- */
-export function holdsQueryWord(text: string): boolean {
-  return /[\p{L}\p{Nd}]/u.test(text);
-}
-
-/**
  * The query's part of `q`: its words (`ANALYZER_WORD`, the rule the mirror reads a query by too),
  * lowercased and space-separated, escaped. That rule is how 2.x's analyzers split text. Probed
  * live: `milk<sep>xyzzyqq` as one term matched the `milk` products when `<sep>` was `-`, `/`, `+`,
@@ -866,8 +857,8 @@ export function holdsQueryWord(text: string): boolean {
  * token (2026-10-13, and on 2.x 2026-11-24 for `-`, `,`, and `.`). A decimal comma stays inside its
  * number (live: `lait 1,5%` requiring `1` and `5` matched 27 products, only names spelling it
  * `1, 5%`; requiring `1,5`, 324).
- * search-a-licious 2.x requires every space-separated bare word, and its analyzers leave stop
- * words out of that requirement (live 2026-11-24: `confiture de fraise` and `confiture fraise` both
+ * Beside another clause, search-a-licious 2.x can leave stop words out of the requirement
+ * (live 2026-11-24: `confiture de fraise` and `confiture fraise` both
  * 1,956). A word joined to another by punctuation is one term to it, though, matched by any one of
  * the parts its analyzers split it into (`coca-cola` 10,000+ against `coca cola` 2,969), so the
  * words are sent apart, each required. Lowercasing turns a caller's `AND`/`OR`/`NOT`/`TO` into
@@ -879,9 +870,8 @@ export function holdsQueryWord(text: string): boolean {
  * whatever reaches `q` from parsing as query syntax (see `LUCENE_RESERVED_CHARS`).
  */
 function textQueryTerms(query: string): string {
-  const lowercased = query.toLowerCase();
-  const words = (lowercased.match(ANALYZER_WORD) ?? []).filter(holdsQueryWord);
-  return escapeLuceneQueryText(words.length > 0 ? words.join(' ') : lowercased);
+  const words = queryWords(query);
+  return escapeLuceneQueryText(words.length > 0 ? words.join(' ') : query.toLowerCase());
 }
 
 /**
@@ -960,8 +950,9 @@ function quotedTerm(value: string): string {
  * several IDs one tag value can be stored under (`TagValue`) form a quoted group the same way, in
  * every tag field, and each member of a list that must all apply is its own clause.
  *
- * The query's words come last, bare (`textQueryTerms`): 2.x requires each of them and ranks the
- * results by them. They reach product and generic names only — the category, label, and brand
+ * The query's words come last, bare (`textQueryTerms`). A lone stop word can narrow matches on
+ * its own even when it does not beside a filter or another word. The words reach product and
+ * generic names only — the category, label, and brand
  * fields it also searches hold tag IDs no word equals (live 2026-11-24: `hummus` matched 2,643 of
  * the 4,616 `en:hummus` products) — so that intent goes through the tag filters.
  *
@@ -1089,7 +1080,7 @@ function mirrorTagSearch(params: ProductSearch, text?: MirrorTextMatch): MirrorT
  * The match the mirror answers `query` with, or `undefined` when only the text index answers it as
  * the text path promises: a query past `MAX_QUERY_WORDS` (the tool refuses one before calling, and
  * the mirror's match ANDs at most that many phrases), one holding Han, Kana, or Thai, one of stop
- * words alone, and one holding no word, which 2.x matches by name when it is an emoji
+ * words alone, an ambiguous joined word, and one holding no word, which 2.x matches by name when it is an emoji
  * (`mirrorTextMatch`).
  */
 function mirrorQueryMatch(query: string): MirrorTextMatch | undefined {
@@ -1528,7 +1519,8 @@ export class OpenFoodFactsService {
   /**
    * One product from the mirror, cut to `fields`, with the record's stored nutrition sets and the
    * requested fields its row predates — built at a record version before they were projected —
-   * or `undefined` to read it live: no mirror, a barcode it lacks, or a store error. The version
+   * or `undefined` to read it live: no mirror, a barcode it lacks, a GS1 candidate that needs
+   * Product Opener's interpretation, or a store error. The version
    * is checked per read, so a reload rewriting rows to a newer version leaves reads that name only
    * older fields on the mirror throughout. The barcode is looked up as Product Opener normalizes
    * it, so `030000010402` finds `0030000010402`. A record whose stored nutrition sets are not a
@@ -1994,8 +1986,8 @@ export class OpenFoodFactsService {
    * Text search via search.openfoodfacts.org (search-a-licious 2.x). Serves every search carrying a
    * query, nutrient constraints, an ingredient filter, or facets that the mirror does not (see
    * `searchProducts`), and a tag-only search after a live HTTP 503, with or without tag filters: the
-   * filters are ANDed into the Lucene `q` as hard clauses, and the query's words both filter and
-   * rank the results (see `buildTextSearchQuery`). Every row the index returns is a match, so the
+   * filters are ANDed into the Lucene `q` as hard clauses. Words can affect the default ranking
+   * without narrowing matches (see `buildTextSearchQuery`). Every row the index returns is a match, so the
    * page holds them all and `count`, `count_is_exact`, and paging are the backend's.
    *
    * With no query word to rank by, every match scores the same and the index falls back to

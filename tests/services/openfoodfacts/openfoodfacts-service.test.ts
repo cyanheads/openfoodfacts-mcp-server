@@ -4569,6 +4569,14 @@ describe('OpenFoodFactsService', () => {
     it.each([
       ['chocolat ❤️', 'chocolat'],
       ['½ nutella', 'nutella'],
+      ['½ milk', 'milk'],
+      ['Rocky Ⅳ', 'rocky'],
+      ['² milk', 'milk'],
+      ['½ soy', 'soy'],
+      ['² 1½ 1,5 ٣', '1½ 1,5 ٣'],
+      ['½ SOY soy', 'soy soy'],
+      ['with-the', 'with the'],
+      ['so.y with_the s_o_y', 'so.y with_the s_o_y'],
       ['nutella _ ☕️', 'nutella'],
       // A keycap holds its digit, and a mixed number its whole part.
       ['1️⃣ chocolat', '1️⃣ chocolat'],
@@ -9694,11 +9702,13 @@ describe('OpenFoodFactsService', () => {
       };
 
       /**
-       * Runs `run` on fake timers, a second at a time, until it settles. A mirror read awaits the
-       * store before the live read schedules its first backoff, so one `runAllTimersAsync`
-       * returns before there is a timer to run.
+       * The mirror opens on real I/O. Start the virtual retry clock only once fetch starts,
+       * or the whole budget can elapse before the first timer exists.
        */
-      async function onSteppedTimers<T>(run: () => Promise<T>): Promise<T> {
+      async function onSteppedTimers<T>(
+        firstRead: Promise<void>,
+        run: () => Promise<T>,
+      ): Promise<T> {
         vi.useFakeTimers({
           toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'],
         });
@@ -9707,10 +9717,11 @@ describe('OpenFoodFactsService', () => {
           const pending = run().finally(() => {
             settled = true;
           });
-          pending.catch(() => undefined);
+          await Promise.race([firstRead, pending]);
           for (let second = 0; second < 120 && !settled; second++) {
             await vi.advanceTimersByTimeAsync(1_000);
           }
+          expect(settled, 'Live read exceeded 120 seconds of virtual time').toBe(true);
           return await pending;
         } finally {
           vi.useRealTimers();
@@ -9721,9 +9732,11 @@ describe('OpenFoodFactsService', () => {
       function stubProductRoute(
         code: string,
         answer: (signal: AbortSignal) => Promise<Response>,
-      ): string[] {
+      ): { requests: string[]; firstRead: Promise<void> } {
+        const firstRead = Promise.withResolvers<void>();
         const requests: string[] = [];
         global.fetch = vi.fn(async (input: unknown, init?: RequestInit) => {
+          firstRead.resolve();
           const url = new URL(String(input));
           requests.push(url.pathname);
           if (
@@ -9734,7 +9747,7 @@ describe('OpenFoodFactsService', () => {
           }
           return answer(init?.signal as AbortSignal);
         }) as typeof fetch;
-        return requests;
+        return { requests, firstRead: firstRead.promise };
       }
 
       /** Every text block of a run, joined: format() output plus trailer. */
@@ -9807,7 +9820,7 @@ describe('OpenFoodFactsService', () => {
               [{ ...mirrorFixture(OATS).line, nova_groups_markers: undefined, ingredients }],
               { recordVersion: 5 },
             );
-            const requests = stubProductRoute(OATS, async () => mockResponse('', status));
+            const { requests } = stubProductRoute(OATS, async () => mockResponse('', status));
             const result = await runToolContract(offGetProductTool, {
               barcode: OATS,
               ...(fields && { fields: [...fields] }),
@@ -9895,9 +9908,9 @@ describe('OpenFoodFactsService', () => {
             await writeVersion1Row(OATS);
             const { stored, generic_name } = await storedProduct(OATS, { barcode: OATS });
             expect(generic_name).toBe('Rolled oats');
-            const requests = stubProductRoute(OATS, answer);
+            const { requests, firstRead } = stubProductRoute(OATS, answer);
 
-            const result = await onSteppedTimers(() =>
+            const result = await onSteppedTimers(firstRead, () =>
               runToolContract(offGetProductTool, { barcode: OATS }),
             );
 
@@ -9922,9 +9935,9 @@ describe('OpenFoodFactsService', () => {
 
         it('names the failure an HTTP 503 ended the live read with, on both surfaces', async () => {
           await writeVersion1Row(OATS);
-          stubProductRoute(OATS, async () => mockResponse('', 503));
+          const { firstRead } = stubProductRoute(OATS, async () => mockResponse('', 503));
 
-          const result = await onSteppedTimers(() =>
+          const result = await onSteppedTimers(firstRead, () =>
             runToolContract(offGetProductTool, { barcode: OATS }),
           );
 
@@ -9941,7 +9954,7 @@ describe('OpenFoodFactsService', () => {
           async (_label, answer) => {
             await writeVersion1Row(OATS);
             const { stored } = await storedProduct(OATS, { barcode: OATS });
-            const requests = stubProductRoute(OATS, answer);
+            const { requests } = stubProductRoute(OATS, answer);
 
             const result = await runToolContract(offGetProductTool, { barcode: OATS });
 
@@ -9991,9 +10004,9 @@ describe('OpenFoodFactsService', () => {
           const { stored, nutrient_levels } = await storedProduct(OATS, input);
           expect(nutrient_levels).toBeDefined();
           expect(Object.keys(stored)).toContain('nutriments');
-          stubProductRoute(OATS, async () => mockResponse('', 503));
+          const { firstRead } = stubProductRoute(OATS, async () => mockResponse('', 503));
 
-          const result = await onSteppedTimers(() =>
+          const result = await onSteppedTimers(firstRead, () =>
             runToolContract(offGetProductTool, input as { barcode: string }),
           );
 
@@ -10018,12 +10031,24 @@ describe('OpenFoodFactsService', () => {
             recordVersion: 1,
             sql: [VERSION_1_DOC],
           });
-          const requests = stubProductRoute(NESQUIK, async () => mockResponse('', 503));
+          let stepped = false;
+          let steppedBeforeRead: boolean | undefined;
+          const { requests, firstRead } = stubProductRoute(NESQUIK, async () => {
+            steppedBeforeRead ??= stepped;
+            return mockResponse('', 503);
+          });
 
-          const result = await onSteppedTimers(() =>
-            runToolContract(offGetProductTool, { barcode: NESQUIK }),
-          );
+          const result = await onSteppedTimers(firstRead, async () => {
+            setTimeout(() => {
+              stepped = true;
+            }, 1);
+            // A real store open can finish several event-loop turns after fake timers start.
+            for (let turn = 0; turn < 4; turn++)
+              await new Promise<void>((resolve) => setImmediate(resolve));
+            return runToolContract(offGetProductTool, { barcode: NESQUIK });
+          });
 
+          expect(steppedBeforeRead).toBe(false);
           expect(result.isError).toBeFalsy();
           expect(new Set(requests)).toEqual(new Set([`/api/v2/product/${NESQUIK}.json`]));
           const { product, source } = result.structuredContent as Degraded;
@@ -10121,9 +10146,9 @@ describe('OpenFoodFactsService', () => {
           'answers from the row, the missing fields named unread, when the live read answers %s',
           async (_label, answer, note) => {
             await writeVersion2Row();
-            const requests = stubProductRoute(OATS, answer);
+            const { requests, firstRead } = stubProductRoute(OATS, answer);
 
-            const result = await onSteppedTimers(() =>
+            const result = await onSteppedTimers(firstRead, () =>
               runToolContract(offGetProductTool, { barcode: OATS }),
             );
 

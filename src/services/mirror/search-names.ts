@@ -10,7 +10,7 @@ import { newStemmer } from 'snowball-stemmers-js';
 import { TEXT_SEARCH_LANGS } from '@/services/openfoodfacts/text-search-langs.js';
 import { galician } from './galician.js';
 import { french, german, italian, portuguese, spanish } from './light-stemmers.js';
-import { ANALYZER_WORD, type MirrorTextMatch } from './mirror-text-query.js';
+import { ANALYZER_WORD, APOSTROPHE_FILTERS, type MirrorTextMatch } from './mirror-text-query.js';
 import { arabic, bengali, bulgarian, hindi, latvian, persian } from './script-stemmers.js';
 
 type Language = (typeof TEXT_SEARCH_LANGS)[number];
@@ -78,22 +78,9 @@ const STEM = {
 
 const ANALYZERS = [...TEXT_SEARCH_LANGS, 'pl'] as const;
 
-/** Default elision lists from Lucene's French, Italian, Catalan and Irish analyzers. */
-const ELISIONS = new Map<string, RegExp>([
-  ['fr', /^(?:l|m|t|qu|n|s|j|d|c|jusqu|quoiqu|lorsqu|puisqu)['’]/u],
-  ['it', /^(?:c|l|all|dall|dell|nell|sull|coll|pell|gl|agl|dagl|degl|negl|sugl|un|m|t|s|v|d)['’]/u],
-  ['ca', /^[dlmnst]['’]/u],
-  ['ga', /^[dmb]['’]/u],
-  // Main-only rows may contain the bare noun, as in jus orange for jus d'orange.
-  ['pl', /^[dl]['’]/u],
-]);
-
 function analyze(word: string, lang: keyof typeof STEM): string {
-  const elision = ELISIONS.get(lang);
-  if (elision) return STEM[lang](word.replace(elision, ''));
-  if (lang === 'en') return STEM.en(word.replace(/['’]s$/u, ''));
-  if (lang === 'tr') return STEM.tr(word.split(/['’]/u, 1)[0] ?? '');
-  return STEM[lang](word);
+  const pattern = APOSTROPHE_FILTERS.get(lang);
+  return STEM[lang](pattern ? word.replace(pattern, '') : word);
 }
 
 /**

@@ -20,10 +20,10 @@ import {
   recordDatesLine,
 } from '@/mcp-server/tools/record-metadata.js';
 import { facetLines, facetOutput, facetSummary } from '@/mcp-server/tools/search-facets.js';
+import { holdsQueryWord, isStopWord, queryWords } from '@/services/mirror/mirror-text-query.js';
 import {
   countQueryWords,
   getOpenFoodFactsService,
-  holdsQueryWord,
   MAX_QUERY_WORDS,
   MIRROR_SEARCH_RESULT_WINDOW,
   type ProductSearch,
@@ -930,7 +930,7 @@ function mirrorSnapshotNote(
       ? ` ${sortBy === undefined ? 'The default order follows' : 'The order follows'} each record's stored ${scanSort}, which can differ page for page from a live search, where Open Food Facts orders it by its current scan counts.`
       : '';
   const words = query
-    ? " The query's words matched the product and generic names stored with each record, in its main language and each language the text index analyzes."
+    ? ' The mirror checked the query against the product and generic names stored with each record, in its main language and each language the text index analyzes.'
     : '';
   const nutrients =
     nutrientFilters.length > 0
@@ -1001,7 +1001,7 @@ function textIndexSnapshotNote(asOf: string | undefined): string {
 export const offSearchProductsTool = tool('off_search_products', {
   title: 'Search Food Products',
   description:
-    'Search Open Food Facts by full-text query, structured tag filters, or both. Returns a summary list — barcodes, product names, brands, quantity (which tells pack sizes apart), Nutri-Score, NOVA group, Green-Score, categories, data completeness, and when each record was last modified and created — for triage, not full label data; use off_get_product on the barcodes for details. A text query and tag filters combine: every word of the query must match the product name or generic name, and every filter provided must hold (query "dark chocolate" with labels_tag "en:organic" and countries_tag "en:france" returns organic chocolate sold in France). The query searches names only, so express a category, label, or brand as categories_tag, labels_tag, or brands_tag rather than as query words. nutrient_filters set thresholds per 100 g, or per 100 ml for liquids (sugars below 8 g), each row then carrying the values compared, and on the text index a threshold reaches only products whose entry carries that nutrient. ingredients_tag requires canonical ingredient IDs among those parsed from the label. Both combine the same way, and each grade filter takes one grade or an array matching any. Tag filter values are canonical tag IDs (e.g. "en:organic") — resolve human terms with off_browse_taxonomy; a case variant, synonym, or singular Open Food Facts recognizes is resolved, anything else matched exactly. exclude_allergens and exclude_traces pass a product with no allergen or trace data entered, so confirm a candidate with off_get_product before relying on it. facets adds how many matches hold each NOVA group, Nutri-Score, or Green-Score grade over the whole result set, and, when total is exact, how many hold none. At least one search parameter is required. A search carrying query, nutrient_filters, ingredients_tag, or facets is answered by the text index, a snapshot that lags the live database and whose newest record text_index_as_of dates, while a tag-only search reads the live database unless it returns HTTP 503, when the text index answers and text_index_snapshot reports the switch. Where this server keeps a local copy of the Open Food Facts export, it serves from that copy a tag-only search, and a query or nutrient_filters search whose every tag value it confirms (not one carrying ingredients_tag or facets, nor a query in Chinese, Japanese, or Thai script or of stop words alone); source and mirror_as_of then report it. Result counts reflect contributed products, not every product on the market. Data under ODbL 1.0 — cite Open Food Facts in downstream use.',
+    'Search Open Food Facts by full-text query, structured tag filters, or both. Returns a summary list — barcodes, product names, brands, quantity (which tells pack sizes apart), Nutri-Score, NOVA group, Green-Score, categories, data completeness, and when each record was last modified and created — for triage, not full label data; use off_get_product on the barcodes for details. A text query and tag filters combine: query words target the product name or generic name, and every filter provided must hold (query "dark chocolate" with labels_tag "en:organic" and countries_tag "en:france" returns organic chocolate sold in France). A stop word such as "soy" can narrow a search by itself but may be optional alongside a filter or another word. The query searches names only, so express a category, label, or brand as categories_tag, labels_tag, or brands_tag rather than as query words. nutrient_filters set thresholds per 100 g, or per 100 ml for liquids (sugars below 8 g), each row then carrying the values compared, and on the text index a threshold reaches only products whose entry carries that nutrient. ingredients_tag requires canonical ingredient IDs among those parsed from the label. Both combine the same way, and each grade filter takes one grade or an array matching any. Tag filter values are canonical tag IDs (e.g. "en:organic") — resolve human terms with off_browse_taxonomy; a case variant, synonym, or singular Open Food Facts recognizes is resolved, anything else matched exactly. exclude_allergens and exclude_traces pass a product with no allergen or trace data entered, so confirm a candidate with off_get_product before relying on it. facets adds how many matches hold each NOVA group, Nutri-Score, or Green-Score grade over the whole result set, and, when total is exact, how many hold none. At least one search parameter is required. A search carrying query, nutrient_filters, ingredients_tag, or facets is answered by the text index, a snapshot that lags the live database and whose newest record text_index_as_of dates, while a tag-only search reads the live database unless it returns HTTP 503, when the text index answers and text_index_snapshot reports the switch. Where this server keeps a local copy of the Open Food Facts export, it serves from that copy a tag-only search, and a query or nutrient_filters search whose every tag value it confirms (not one carrying ingredients_tag or facets, nor a query in Chinese, Japanese, or Thai script, of stop words alone, or with an ambiguous joined word); source and mirror_as_of then report it. Result counts reflect contributed products, not every product on the market. Data under ODbL 1.0 — cite Open Food Facts in downstream use.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
   input: z
@@ -1010,7 +1010,7 @@ export const offSearchProductsTool = tool('off_search_products', {
         .string()
         .optional()
         .describe(
-          `Words to find. Every word must match the product name or generic name, in the product's main language or any of the major languages the text index analyzes, so a product named only in French is found by its French name. Categories, labels, brand, ingredients, and quantity are not searched, so express a category, label, or brand as categories_tag, labels_tag, or brands_tag (off_browse_taxonomy resolves category and label IDs). Punctuation separates words — except an underscore, an apostrophe or period inside a word, and a decimal comma inside a number — so each part of "milk-chocolate" must match, while "l'eau" and "1,5" stay one word. Stop words ("with", "the", "de") are not required, nor is a word that is a stop word in any language searched (Spanish "soy"). At most ${MAX_QUERY_WORDS} words, counted as runs of letters and digits, so each part of a hyphenated word counts. Example: "dark chocolate 70%". Supplying it routes the search to the text index, a snapshot that lags the live Open Food Facts database and whose newest record text_index_as_of dates, or to this server's local copy of the export where it keeps one and confirms every tag value (source says which); a query in Chinese, Japanese, or Thai script, or of stop words alone, stays on the text index.`,
+          `Words to find in the product name or generic name, in the product's main language or any of the major languages the text index analyzes, so a product named only in French is found by its French name. Categories, labels, brand, ingredients, and quantity are not searched, so express a category, label, or brand as categories_tag, labels_tag, or brands_tag (off_browse_taxonomy resolves category and label IDs). Punctuation separates words — except an underscore, an apostrophe or period inside a word, and a decimal comma inside a number — so each part of "milk-chocolate" must match, while "l'eau" and "1,5" stay one word. A word on a stop list in any language searched (Spanish "soy", English "with" or "the") can narrow results alone but may be optional alongside a filter or another word. When every word is a stop word in such a search, notice names the words. Facets and sort_by add no filter. At most ${MAX_QUERY_WORDS} words, counted as runs of letters and digits, so each part of a hyphenated word counts. Example: "dark chocolate 70%". Supplying it routes the search to the text index, a snapshot that lags the live Open Food Facts database and whose newest record text_index_as_of dates, or to this server's local copy of the export where it keeps one and confirms every tag value (source says which); a query in Chinese, Japanese, or Thai script, of stop words alone, or with an ambiguous joined word stays on the text index.`,
         ),
       categories_tag: z
         .string()
@@ -1345,7 +1345,7 @@ export const offSearchProductsTool = tool('off_search_products', {
       .string()
       .optional()
       .describe(
-        'Guidance on this result set: why nothing matched and how to broaden, how far paging reaches, which page to request instead, or why facets is missing a count.',
+        'Guidance on this result set, including when stop words may not narrow matches, why nothing matched and how to broaden, how far paging reaches, which page to request instead, or why facets is missing a count.',
       ),
     text_index_snapshot: z
       .string()
@@ -1428,7 +1428,7 @@ export const offSearchProductsTool = tool('off_search_products', {
       when: `query carries more than ${MAX_QUERY_WORDS} words, the most one text search accepts`,
       retryable: false,
       severity: 'warning',
-      recovery: `Keep only the few distinctive words of the product's name (at most ${MAX_QUERY_WORDS}, and every one must match), and move brand, category, label, allergen, or country wording into the matching tag filter.`,
+      recovery: `Keep only the few distinctive words of the product's name (at most ${MAX_QUERY_WORDS}, counting stop words too), and move brand, category, label, allergen, or country wording into the matching tag filter.`,
     },
     {
       reason: 'page_out_of_range',
@@ -2065,11 +2065,16 @@ export const offSearchProductsTool = tool('off_search_products', {
 
     const counted = facets.length > 0 ? facetSummary(facets, response) : undefined;
     const brandNote = readAsBrandNote(brand);
-    /**
-     * `notice` is one field whose last writer wins, so what the brand and the facets need said joins
-     * the rest.
-     */
-    const withNotes = (notice = '') => [notice, brandNote, counted?.note].filter(Boolean).join(' ');
+    // A lone stop word can narrow matches by itself. Only a second clause changes that,
+    // and the index does not report which words it required. Facets and sorting add no clause.
+    const words = textIndexAnswered && query ? queryWords(query) : [];
+    const stopNote =
+      words.length && (hasFilter || words.length > 1) && words.every(isStopWord)
+        ? `The text index received only stop words in query ("${words.join(' ')}"). They ${input.sort_by ? 'may not narrow' : 'may affect relevance without narrowing'} the matches. Use categories_tag or ingredients_tag to require a category or ingredient.`
+        : '';
+    // The last notice wins, so include every note in the same notice or truncation guidance.
+    const withNotes = (notice = '') =>
+      [notice, brandNote, counted?.note, stopNote].filter(Boolean).join(' ');
 
     if (response.products.length === 0 && response.dropped > 0) {
       // Every match on this page was left off, for a code no product lookup can serve. The page is
@@ -2166,14 +2171,16 @@ export const offSearchProductsTool = tool('off_search_products', {
       // How a query's words are matched, on the text index and on the mirror alike.
       const queryCauses: string[] = [];
       if (query) {
-        queryCauses.push(
-          'Every word of query must match the product name or generic name, so one word the name does not carry empties the result; drop or change such words, and express a category, label, or brand as categories_tag, labels_tag, or brands_tag.',
-        );
-        // A field:value form is matched as words, so its field name is required as a word too.
+        if (!stopNote) {
+          queryCauses.push(
+            'A required word missing from the product name and generic name rules out a product. Try fewer or different words and express a category, label, or brand as categories_tag, labels_tag, or brands_tag.',
+          );
+        }
+        // A field name can itself be a stop word.
         const fieldName = /([\p{L}_]+):/u.exec(query)?.[1];
         if (fieldName) {
           queryCauses.push(
-            `query is matched as words, never as field:value syntax, so "${fieldName}" had to match as a word as well; put a field constraint in its filter input instead (brands_tag, categories_tag, nutrition_grade, …).`,
+            `query treats "${fieldName}" as text, never as field:value syntax. Put a field constraint in its filter input instead (brands_tag, categories_tag, nutrition_grade, …).`,
           );
         }
       }
