@@ -13,7 +13,7 @@ import {
   unreadFieldsNote,
 } from '@/mcp-server/tools/read-source.js';
 import { completenessScore } from '@/mcp-server/tools/record-metadata.js';
-import { UNREAD_MODIFIERS } from '@/services/mirror/record-builder.js';
+import { barcodeLookupKey, UNREAD_MODIFIERS } from '@/services/mirror/record-builder.js';
 import {
   applyAsSoldSelection,
   holdsOnlyPreparedFigures,
@@ -37,7 +37,7 @@ import { mdInline } from '@/utils/markdown.js';
 
 /**
  * Fields needed for comparison — narrower than full product fetch. Every one is a field the local
- * copy holds, so a comparison is served from it for each barcode it holds.
+ * copy holds, so a comparison can use it for each barcode it can identify.
  */
 const COMPARE_FIELDS =
   'product_name,brands,nutriscore_grade,nutriscore_score,nova_group,ecoscore_grade,ecoscore_score,nutriments,completeness';
@@ -550,7 +550,7 @@ function buildCompareRow(
 export const offCompareProductsTool = tool('off_compare_products', {
   title: 'Compare Food Products Side-by-Side',
   description:
-    'Side-by-side nutrition and scoring comparison for 2–10 products by barcode; two identical barcodes yield one row, and barcodes past the 10th distinct one are listed in unprocessed rather than fetched. Returns energy (kcal), fat, saturated fat, carbohydrates, total carbohydrates including fiber, sugars, salt, sodium, protein, and fiber per 100 g, or per 100 ml for liquids, plus Nutri-Score and Green-Score with the points behind each grade, and NOVA group. Open Food Facts returns one preparation state per read, so prepared-product figures arrive in a prepared object on the row and never fill an as-sold field; a row whose read returned only prepared figures gets one more read, of the as-sold set its record stores, reported in stored_as_sold. Missing nutrition stays absent, never imputed. A batch is not all-or-nothing: resolved barcodes are returned even when others fail, confirmed-missing ones are listed in not_found, and failed fetches in failed. Scores carry regional formula caveats; Nutri-Score points break a grade tie only between products of one kind. Data under ODbL 1.0 — cite Open Food Facts in downstream use.',
+    'Side-by-side nutrition and scoring comparison for 2–10 products by barcode; two identical barcodes yield one row, and barcodes past the 10th distinct one are listed in unprocessed rather than fetched. Leading-zero variants share one slot (see aliases) unless they may encode GS1 data. Returns energy (kcal), fat, saturated fat, carbohydrates, total carbohydrates including fiber, sugars, salt, sodium, protein, and fiber per 100 g, or per 100 ml for liquids, plus Nutri-Score and Green-Score with the points behind each grade, and NOVA group. Open Food Facts returns one preparation state per read, so prepared-product figures arrive in a prepared object on the row and never fill an as-sold field; a row whose read returned only prepared figures gets one more read, of the as-sold set its record stores, reported in stored_as_sold. Missing nutrition stays absent, never imputed. A batch is not all-or-nothing: resolved barcodes are returned even when others fail, confirmed-missing ones are listed in not_found, and failed fetches in failed. Scores carry regional formula caveats; Nutri-Score points break a grade tie only between products of one kind. Data under ODbL 1.0 — cite Open Food Facts in downstream use.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
   input: z.object({
@@ -565,7 +565,7 @@ export const offCompareProductsTool = tool('off_compare_products', {
       .min(2)
       .max(100)
       .describe(
-        `Barcodes to compare, one row each in input order; a repeated barcode is compared once, so two identical barcodes yield one row. One call fetches at most ${COMPARE_BARCODE_CAP} distinct barcodes: up to 100 are accepted, and those past the ${COMPARE_BARCODE_CAP}th distinct one are returned in unprocessed. Example: ["3017620422003", "7622210449283"].`,
+        `Barcodes in input order; two identical barcodes yield one row. Leading-zero variants share the first spelling (see aliases), except codes starting with 01 followed by at least 14 digits, which Open Food Facts may read as GS1. One call fetches at most ${COMPARE_BARCODE_CAP} distinct barcodes: up to 100 are accepted, and those past the ${COMPARE_BARCODE_CAP}th distinct one are returned in unprocessed. Example: ["3017620422003", "7622210449283"].`,
       ),
   }),
 
@@ -692,6 +692,21 @@ export const offCompareProductsTool = tool('off_compare_products', {
       .describe(
         `Distinct barcodes past the ${COMPARE_BARCODE_CAP}th, in input order, never fetched; absent at ${COMPARE_BARCODE_CAP} or fewer. Compare them in another call, or look one up with off_get_product.`,
       ),
+    aliases: z
+      .array(
+        z
+          .object({
+            barcode: z.string().describe('First input spelling for this group, digits only.'),
+            spellings: z
+              .array(z.string().describe('Alternative input spelling, digits only.'))
+              .describe('Distinct alternatives in input order, excluding the first spelling.'),
+          })
+          .describe('One barcode and the spellings that share its outcome.'),
+      )
+      .optional()
+      .describe(
+        'Other leading-zero spellings grouped by the first spelling, including for missing, failed and unprocessed barcodes. Absent when no spellings merged.',
+      ),
   }),
 
   enrichment: {
@@ -749,9 +764,18 @@ export const offCompareProductsTool = tool('off_compare_products', {
   async handler(input, ctx) {
     const svc = getOpenFoodFactsService();
 
-    // A repeated barcode takes one slot and one fetch. Past the cap, distinct barcodes are listed
-    // rather than fetched, so the product budget is spent only on the barcodes compared.
-    const distinct = [...new Set(input.barcodes)];
+    // Group before the cap so even an unprocessed barcode owns its aliases. A GS1 candidate
+    // stays literal: no normalized key can begin with zero and still be 16 or more digits long.
+    const groups = new Map<string, { barcode: string; spellings: string[] }>();
+    for (const code of new Set(input.barcodes)) {
+      const key = barcodeLookupKey(code) ?? code;
+      const group = groups.get(key);
+      if (group) group.spellings.push(code);
+      else groups.set(key, { barcode: code, spellings: [] });
+    }
+    const ordered = [...groups.values()];
+    const aliases = ordered.filter(({ spellings }) => spellings.length > 0);
+    const distinct = ordered.map(({ barcode }) => barcode);
     const compared = distinct.slice(0, COMPARE_BARCODE_CAP);
     const unprocessed = distinct.slice(COMPARE_BARCODE_CAP);
 
@@ -852,12 +876,21 @@ export const offCompareProductsTool = tool('off_compare_products', {
       not_found,
       ...(failed.length > 0 && { failed }),
       ...(unprocessed.length > 0 && { unprocessed }),
+      ...(aliases.length > 0 && { aliases }),
     };
   },
 
   format: (result) => {
     const attempted = result.products.length + (result.failed?.length ?? 0);
     const lines: string[] = [`## Product Comparison (${result.succeeded}/${attempted} found)\n`];
+
+    if (result.aliases) {
+      lines.push('**Barcode aliases (first spelling → other spellings):**');
+      for (const { barcode, spellings } of result.aliases) {
+        lines.push(`- ${barcode} → ${spellings.join(', ')}`);
+      }
+      lines.push('');
+    }
 
     if (result.not_found.length > 0) {
       lines.push(

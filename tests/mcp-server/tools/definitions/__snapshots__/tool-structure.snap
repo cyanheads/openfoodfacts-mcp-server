@@ -1424,6 +1424,28 @@
             "type": "string"
           }
         },
+        "aliases": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "barcode": {
+                "type": "string"
+              },
+              "spellings": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            },
+            "required": [
+              "barcode",
+              "spellings"
+            ],
+            "additionalProperties": false
+          }
+        },
         "mirror_snapshot": {
           "type": "string"
         }

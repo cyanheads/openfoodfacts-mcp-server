@@ -269,6 +269,14 @@ export function normalizeCodeZeroes(code: string): string {
   return padded.length === 13 && padded.startsWith('00000') ? padded.slice(5) : padded;
 }
 
+/**
+ * Lookup key for validated digits. Product Opener tries GS1 before stripping zeros, so only
+ * a live read can identify a possible 01 application identifier followed by a 14-digit GTIN.
+ */
+export function barcodeLookupKey(code: string): string | undefined {
+  return code.length >= 16 && code.startsWith('01') ? undefined : normalizeCodeZeroes(code);
+}
+
 type Raw = Record<string, unknown>;
 
 function isRecord(value: unknown): value is Raw {

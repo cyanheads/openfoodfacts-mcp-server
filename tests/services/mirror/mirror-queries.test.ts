@@ -278,6 +278,23 @@ describe('getByCodes', () => {
     expect(docs.get('0000001723380')?.doc.code).toBe('01723380');
   });
 
+  it('finds an ordinary padded code one digit short of a GS1 candidate (#128)', async () => {
+    await write([{ code: '13017620422000' }]);
+    const docs = await getByCodes(store, ['013017620422000']);
+    expect(docs.get('013017620422000')?.doc.code).toBe('13017620422000');
+  });
+
+  it('defers GS1 candidates to live lookup despite a colliding stored code (#128)', async () => {
+    await write([{ code: '103017620422003' }, { code: '10301762042200310' }]);
+    const docs = await getByCodes(store, [
+      '0103017620422003',
+      '103017620422003',
+      '010301762042200310',
+      '0010301762042200310',
+    ]);
+    expect([...docs.keys()]).toEqual(['103017620422003', '0010301762042200310']);
+  });
+
   it('accepts duplicate inputs, a miss among them', async () => {
     const docs = await getByCodes(store, [
       '01723380',

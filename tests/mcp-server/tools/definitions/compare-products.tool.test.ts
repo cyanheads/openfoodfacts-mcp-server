@@ -1264,6 +1264,8 @@ describe('off_compare_products', () => {
       const digits = ['3017620422003', '7622210449283', '030000010402'];
       expect(mockGetProductFields.mock.calls.map(([barcode]) => barcode)).toEqual(digits);
       const { products } = result.structuredContent as { products: { barcode: string }[] };
+      expect(result.structuredContent).not.toHaveProperty('aliases');
+      expect(contractText(result)).not.toContain('Barcode aliases');
       expect(products.map((row) => row.barcode)).toEqual(digits);
       expect(tableUnder(contractText(result), '### Scores')?.map((row) => row.Barcode)).toEqual(
         digits,
@@ -1307,8 +1309,120 @@ describe('off_compare_products', () => {
     it('advertises each barcode as a digits-only string with its pattern, byte for byte (#127)', () => {
       const { properties } = z.toJSONSchema(offCompareProductsTool.input, { io: 'input' });
       expect(JSON.stringify(properties)).toBe(
-        String.raw`{"barcodes":{"minItems":2,"maxItems":100,"type":"array","items":{"type":"string","pattern":"^0*[1-9]\\d{3,39}$","description":"Product barcode, digits only: 4–40 digits after any leading zeros."},"description":"Barcodes to compare, one row each in input order; a repeated barcode is compared once, so two identical barcodes yield one row. One call fetches at most 10 distinct barcodes: up to 100 are accepted, and those past the 10th distinct one are returned in unprocessed. Example: [\"3017620422003\", \"7622210449283\"]."}}`,
+        String.raw`{"barcodes":{"minItems":2,"maxItems":100,"type":"array","items":{"type":"string","pattern":"^0*[1-9]\\d{3,39}$","description":"Product barcode, digits only: 4–40 digits after any leading zeros."},"description":"Barcodes in input order; two identical barcodes yield one row. Leading-zero variants share the first spelling (see aliases), except codes starting with 01 followed by at least 14 digits, which Open Food Facts may read as GS1. One call fetches at most 10 distinct barcodes: up to 100 are accepted, and those past the 10th distinct one are returned in unprocessed. Example: [\"3017620422003\", \"7622210449283\"]."}}`,
       );
+    });
+  });
+
+  describe('barcode identity (#128)', () => {
+    it('lists a heavily padded first spelling only once in the aliases for 100 inputs', async () => {
+      const barcode = `${'0'.repeat(80_000)}1212`;
+      const spellings = Array.from({ length: 99 }, (_, i) => `${'0'.repeat(i)}1212`);
+      mockGetProductFields.mockResolvedValue(null);
+      const result = await runToolContract(offCompareProductsTool, {
+        barcodes: [barcode, ...spellings],
+      });
+
+      expect(mockGetProductFields).toHaveBeenCalledTimes(1);
+      const { aliases } = offCompareProductsTool.output.parse(result.structuredContent);
+      expect(aliases?.length).toBe(1);
+      expect(aliases).toEqual([{ barcode, spellings }]);
+      const text = contractText(result);
+      expect(text).toContain(`- ${barcode} → ${spellings.join(', ')}`);
+      expect(text.split(barcode)).toHaveLength(3); // Not found, then the alias group.
+    });
+
+    it.each([
+      ['030000010402', '0030000010402'],
+      ['0030000010402', '030000010402'],
+      ['1212', '00001212'],
+      ['6035215', '06035215'],
+      ['3017620422003', '03017620422003'],
+      ['13017620422000', '013017620422000'],
+      ['356470016977305', '0356470016977305'],
+      ['103017620422003', '00103017620422003'],
+      ['5458913599654733609159', '05458913599654733609159'],
+      ['1'.repeat(40), `000${'1'.repeat(40)}`],
+    ])('reads %s once and maps %s to it', async (barcode, alias) => {
+      mockGetProductFields.mockResolvedValue(liveRead({ product_name: 'Found' }));
+      const result = await runToolContract(offCompareProductsTool, { barcodes: [barcode, alias] });
+
+      expect(mockGetProductFields.mock.calls.map(([code]) => code)).toEqual([barcode]);
+      expect(result.structuredContent).toMatchObject({
+        succeeded: 1,
+        products: [{ barcode, found: true }],
+        aliases: [{ barcode, spellings: [alias] }],
+      });
+      const text = contractText(result);
+      expect(text).toContain(`${barcode} → ${alias}`);
+      expect(tableUnder(text, '### Scores')?.map((row) => row.Barcode)).toEqual([barcode]);
+    });
+
+    it('reports every distinct alias even with no found rows and inputs beyond the cap', async () => {
+      const codes = [
+        '030000010402',
+        '6035215',
+        '3001',
+        '3002',
+        '3003',
+        '3004',
+        '3005',
+        '3006',
+        '3007',
+        '3008',
+        '3017620422003',
+      ];
+      mockGetProductFields
+        .mockRejectedValueOnce(serviceUnavailable('Unavailable'))
+        .mockResolvedValue(null);
+      const result = await runToolContract(offCompareProductsTool, {
+        barcodes: [
+          '0 30000 01040 2',
+          '0030000010402',
+          ...codes,
+          '06035215',
+          '0030000010402',
+          '\u200e0 3017620 422003',
+          '30000010402',
+        ],
+      });
+
+      expect(mockGetProductFields.mock.calls.map(([code]) => code)).toEqual(codes.slice(0, 10));
+      expect(result.structuredContent).toMatchObject({
+        succeeded: 0,
+        failed: [{ barcode: '030000010402', reason: 'upstream_error' }],
+        not_found: codes.slice(1, 10),
+        unprocessed: ['3017620422003'],
+        aliases: [
+          { barcode: '030000010402', spellings: ['0030000010402', '30000010402'] },
+          { barcode: '6035215', spellings: ['06035215'] },
+          { barcode: '3017620422003', spellings: ['03017620422003'] },
+        ],
+      });
+      const text = contractText(result);
+      expect(text).toContain('## Product Comparison (0/10 found)');
+      expect(text).toContain(
+        '- 030000010402 → 0030000010402, 30000010402\n- 6035215 → 06035215\n- 3017620422003 → 03017620422003',
+      );
+    });
+
+    it('keeps GS1 candidates separate from the digits after their leading zero', async () => {
+      mockGetProductFields.mockResolvedValue(null);
+      const codes = [
+        '0103017620422003',
+        '103017620422003',
+        '010301762042200310',
+        '10301762042200310',
+      ];
+      const result = await runToolContract(offCompareProductsTool, {
+        barcodes: [...codes, ...codes],
+      });
+
+      expect(mockGetProductFields.mock.calls.map(([code]) => code)).toEqual(codes);
+      expect(result.structuredContent).toMatchObject({ not_found: codes });
+      expect(result.structuredContent).not.toHaveProperty('aliases');
+      expect(contractText(result)).toContain(`**Not found:** ${codes.join(', ')}`);
+      expect(contractText(result)).not.toContain('Barcode aliases');
     });
   });
 
@@ -3103,6 +3217,47 @@ describe('off_compare_products', () => {
         ]);
         expect(output.products[1]?.prepared?.energy_kcal_100g).toBe(355);
         expect(output).not.toHaveProperty('failed');
+      });
+
+      it('spends the default 15 requests on ten reads and five prepared follow-ups despite aliases (#128)', async () => {
+        await useRealService(15);
+        const codes = Array.from({ length: 10 }, (_, i) => String(3000 + i));
+        const answers = captures();
+        for (const code of codes) {
+          answers.v2[code] = [{ status: 200, body: v2Capture(NESQUIK_CODE) }];
+          answers['v3.5'][code] = [{ status: 200, body: v35Capture(NESQUIK_CODE) }];
+        }
+        const sent = routeFetch(answers);
+        vi.useFakeTimers({ toFake: ['Date'] });
+        const result = await runToolContract(offCompareProductsTool, {
+          barcodes: codes.flatMap((code) =>
+            Array.from({ length: 10 }, (_, i) => '0'.repeat(i) + code),
+          ),
+        });
+
+        expect(
+          sent
+            .filter(({ api }) => api === 'v2')
+            .map(({ code }) => code)
+            .sort(),
+        ).toEqual(codes);
+        const followUps = sent.filter(({ api }) => api === 'v3.5').map(({ code }) => code);
+        expect(followUps).toHaveLength(5);
+        expect(new Set(followUps).size).toBe(5);
+        expect(codes).toEqual(expect.arrayContaining(followUps));
+        const output = offCompareProductsTool.output.parse(result.structuredContent);
+        expect(output.succeeded).toBe(10);
+        expect(output.aliases).toHaveLength(10);
+        expect(output.aliases?.flatMap((group) => group.spellings)).toHaveLength(90);
+        expect(output).not.toHaveProperty('unprocessed');
+        expect(output.products.filter((p) => p.stored_as_sold?.status === 'read')).toHaveLength(5);
+        expect(
+          output.products.filter(
+            ({ stored_as_sold: stored }) =>
+              stored?.status === 'unread' && stored.reason === 'rate_limited',
+          ),
+        ).toHaveLength(5);
+        expect(contractText(result)).toContain('- 3009 → 03009, 003009');
       });
 
       it('leaves the follow-up the product budget refuses unread as rate_limited, never failed', async () => {

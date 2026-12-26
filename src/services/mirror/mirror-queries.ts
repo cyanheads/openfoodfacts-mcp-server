@@ -2,7 +2,7 @@
  * @fileoverview The mirror's read queries — barcode lookup, tag search with an optional names match
  * and nutrient bounds, and which tags are held — over the store `mirror-store.ts` defines. The one
  * module that turns caller values into the store's keys and SQL:
- * a barcode through `normalizeCodeZeroes`, a tag filter through `toStoredTag` and `mirrorTagKey`.
+ * a barcode through `barcodeLookupKey`, a tag filter through `toStoredTag` and `mirrorTagKey`.
  *
  * A tag search reads its matches as a stream of codes in code order: the rarest include's postings,
  * merged with each filter whose postings cost less to read whole than to seek (SQLite reads every
@@ -38,10 +38,10 @@ import {
 } from './mirror-store.js';
 import type { MirrorTextMatch } from './mirror-text-query.js';
 import {
+  barcodeLookupKey,
   type MIRROR_TAG_FACETS,
   type MirrorRecord,
   mirrorTagKey,
-  normalizeCodeZeroes,
   toStoredTag,
 } from './record-builder.js';
 import { compileNameMatch } from './search-names.js';
@@ -156,17 +156,21 @@ function datedDoc(row: DatedRow): MirrorDoc {
 }
 
 /**
- * Looks barcodes up as Product Opener does, by the code `normalizeCodeZeroes` makes of each, so
- * `030000010402` finds the product stored as `0030000010402`. The map holds an entry for each input
- * barcode the store has, keyed by the barcode as given; a barcode it lacks has none. Inputs that
- * normalize to one code, a duplicate included, share one parsed row.
+ * Looks up ordinary barcodes by their stored code, deferring GS1 candidates to live reads.
+ * `030000010402` finds the product stored as `0030000010402`. The map holds an entry for each
+ * hit, keyed by the barcode as given. Inputs that normalize to one code share one parsed row.
  */
 export async function getByCodes(
   store: MirrorReader,
   codes: readonly string[],
 ): Promise<Map<string, StoredProduct>> {
+  const keys = new Map<string, string>();
+  for (const code of codes) {
+    const key = barcodeLookupKey(code);
+    if (key !== undefined) keys.set(code, key);
+  }
+  if (keys.size === 0) return new Map();
   const handle = await store.raw();
-  const keys = new Map(codes.map((code) => [code, normalizeCodeZeroes(code)]));
   const stored = new Map(
     handle
       .prepare<DatedRow & { code: string; record_version: number }>(
