@@ -1909,8 +1909,8 @@ export class OpenFoodFactsService {
    *   /api/v2/search, which filters on them, serves a tag-only search through `TAG_SEARCH_MAX_PAGE`
    *   only.
    * - `facets` present: 2.x the same way, so one answer holds the rows, the total, and the counts.
+   *   Neither /api/v2/search nor the mirror counts matches by grade or tag.
    * - `facet_filter` present: only the text index can match its own stored keys verbatim.
-   *   Neither /api/v2/search nor the mirror counts matches by grade.
    * - `query`, `nutrient_filters`, or both, every tag value confirmed (`tags_confirmed`): the local
    *   mirror, when its last full load indexed all requested fields and it reads the query as 2.x
    *   would (`mirrorQueryMatch`) — the query's
