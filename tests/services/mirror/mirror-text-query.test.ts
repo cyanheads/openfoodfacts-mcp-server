@@ -210,12 +210,16 @@ describe('query scanner timing', () => {
       expect(ms).toBeLessThan(5 + query.length * 0.002);
       return ms;
     };
-    for (const size of sizes.slice(0, -1)) timed(size);
     const [smallest, largest] = [sizes[0] as number, sizes.at(-1) as number];
-    let growth = Number.POSITIVE_INFINITY;
-    for (let pair = 0; pair < 3 && growth >= 256; pair += 1) {
-      growth = Math.min(growth, timed(largest) / timed(smallest));
+    let slowestBaseMs = timed(smallest);
+    for (const size of sizes.slice(1, -1)) timed(size);
+    // The engine can compile the short query's path partway through while the long one still runs on
+    // the slower path, so the least time at the largest size is divided by the slowest baseline.
+    let largestMs = Number.POSITIVE_INFINITY;
+    for (let pair = 0; pair < 3 && largestMs / slowestBaseMs >= 256; pair += 1) {
+      largestMs = Math.min(largestMs, timed(largest));
+      slowestBaseMs = Math.max(slowestBaseMs, timed(smallest));
     }
-    expect(growth).toBeLessThan(256);
+    expect(largestMs / slowestBaseMs).toBeLessThan(256);
   });
 });

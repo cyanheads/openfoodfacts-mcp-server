@@ -355,24 +355,32 @@ function cpuMsPerCall(run: () => unknown): number {
 /**
  * Asserts `run` costs CPU time linear in its input's length, from 5,000 characters doubling to
  * 320,000 (`make` builds the input of a length). At each length the 5,000-character baseline is
- * timed again beside it, and the least growth over three such pairs stays under four times the
- * length's growth — 256 across the whole 64× span, where a quadratic reaches 4,096 — and one call
- * stays under 250 ms. Each length is checked before the next is built, so a super-linear cost
- * fails at the first length it shows at rather than hanging on the largest.
+ * timed three times beside it, and the least time at that length over the slowest baseline so far
+ * stays under four times the length's growth — 256 across the whole 64× span, where a quadratic
+ * reaches 4,096 — and one call stays under 250 ms. The slowest baseline counts because the engine
+ * can compile the short input's path partway through while the long input still runs on the slower
+ * one: on Bun a baseline has dropped 16-fold between two lengths, which reads as growth. Each length
+ * is checked before the next is built, so a super-linear cost fails at the first length it shows at
+ * rather than hanging on the largest.
  */
 function expectLinearCpu(run: (input: string) => unknown, make: (length: number) => string): void {
   const baseLength = 5_000;
   const base = make(baseLength);
+  let slowestBaseMs = 0;
   for (let length = baseLength * 2; length <= 320_000; length *= 2) {
     const input = make(length);
-    let growth = Number.POSITIVE_INFINITY;
     let callMs = Number.POSITIVE_INFINITY;
     for (let pair = 0; pair < 3; pair++) {
-      const baseMs = cpuMsPerCall(() => run(base));
-      const inputMs = cpuMsPerCall(() => run(input));
-      growth = Math.min(growth, inputMs / baseMs);
-      callMs = Math.min(callMs, inputMs);
+      slowestBaseMs = Math.max(
+        slowestBaseMs,
+        cpuMsPerCall(() => run(base)),
+      );
+      callMs = Math.min(
+        callMs,
+        cpuMsPerCall(() => run(input)),
+      );
     }
+    const growth = callMs / slowestBaseMs;
     expect(growth, `growth at ${length} characters`).toBeLessThan((4 * length) / baseLength);
     expect(callMs, `one call at ${length} characters`).toBeLessThan(250);
   }
