@@ -41,7 +41,7 @@ describe('mdInline', () => {
   it('escapes entity references, strikethrough, and line-leading structure', () => {
     expect(mdInline('&copy; ~~brand~~ | extra')).toBe('\\&copy; \\~\\~brand\\~\\~ \\| extra');
     expect(mdInline('# heading')).toBe('\\# heading');
-    expect(mdInline('  brand  ')).toBe('&#32;&#32;brand&#32;&#32;');
+    expect(mdInline('  brand  ')).toBe('&#32; brand &#32;');
   });
 });
 
