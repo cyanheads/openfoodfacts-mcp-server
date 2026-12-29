@@ -12,6 +12,7 @@ import {
 } from './services/mirror/mirror-scheduler.js';
 import { closeMirrorStore } from './services/mirror/mirror-store.js';
 import { initOpenFoodFactsService } from './services/openfoodfacts/openfoodfacts-service.js';
+import { initOpenPricesService } from './services/openprices/openprices-service.js';
 import { initTaxonomyService } from './services/taxonomy/taxonomy-service.js';
 
 await createApp({
@@ -21,10 +22,11 @@ await createApp({
   skills: 'skills',
   usageReporting: { endpoint: 'https://telemetry.cyanheads.com/v1/reports' },
   instructions:
-    'Query Open Food Facts, a free crowd-sourced database of 3M+ packaged foods: off_get_product looks up one product by barcode (4–40 digits), off_search_products finds products by text or tag filters, off_compare_products puts several side by side on nutrition, and off_browse_taxonomy resolves a human term to the canonical tag ID the other tools filter on — so start there when you have a category or label rather than a barcode. Every field is contributor-entered, so a missing one means "not yet recorded" rather than absent, except that a product read returning only prepared-product nutrition is followed by a read of the as-sold figures the record stores, reported as stored_as_sold, and the computed Nutri-Score, NOVA, and Green-Score grades carry regional caveats. No API key is required; the data is ODbL 1.0, so cite Open Food Facts wherever you pass it on.',
+    'Open Food Facts covers over 3 million crowd-sourced packaged foods. Use off_get_product for one barcode (4–40 digits). To find a barcode, use off_search_products with a name, tags, store or packager code. Start with off_browse_taxonomy when you have a category or label and need its tag ID. Use off_compare_products to compare nutrition and off_get_prices for shelf and receipt observations. Keep currencies separate. Missing data leaves the answer unknown, including whether a product is available or an allergen is present. A barcode can identify a withdrawn product or a record in a sister database. For prepared-only nutrition, stored_as_sold reports the separate read of stored figures. Nutri-Score, NOVA and Green-Score are computed from contributor records and can have regional caveats. No key required. Cite Open Food Facts and, for prices, Open Prices under ODbL 1.0.',
   sessionMode: 'stateless',
   async setup() {
     initOpenFoodFactsService();
+    initOpenPricesService();
     initTaxonomyService();
     await startMirrorRefreshSchedule();
   },

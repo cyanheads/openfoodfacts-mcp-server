@@ -8,11 +8,13 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 /** Load the framework dependency graph during collection, outside an individual test's deadline. */
-import '@/config/server-config.js';
+import { getPricesConfig } from '@/config/server-config.js';
 
 /** Every env var the config reads. Cleared per case so a caller's shell cannot colour a default. */
 const CONFIG_ENV_VARS = [
   'OFF_BASE_URL',
+  'OFF_PRICES_BASE_URL',
+  'OFF_RATE_LIMIT_PRICES',
   'OFF_RATE_LIMIT_PRODUCT',
   'OFF_RATE_LIMIT_SEARCH',
   'OFF_RATE_LIMIT_TEXT_SEARCH',
@@ -51,6 +53,35 @@ describe('getServerConfig rate-limit defaults', () => {
   it('defaults search to the 10 req/min Open Food Facts publishes', async () => {
     const config = await loadConfig();
     expect(config.rateLimitSearch).toBe(10);
+  });
+
+  it('keeps the prices host and budget independent of food reads', () => {
+    vi.stubEnv('OFF_BASE_URL', 'https://food.example');
+    vi.stubEnv('OFF_RATE_LIMIT_PRODUCT', '1');
+    expect(getPricesConfig()).toEqual({
+      baseUrl: 'https://prices.openfoodfacts.org',
+      requestsPerMinute: 10,
+    });
+    vi.stubEnv('OFF_PRICES_BASE_URL', 'https://prices.example');
+    vi.stubEnv('OFF_RATE_LIMIT_PRICES', '4');
+    expect(getPricesConfig()).toEqual({ baseUrl: 'https://prices.example', requestsPerMinute: 4 });
+  });
+
+  it.each(['http://127.0.0.1:9999', 'http://localhost:9999', 'http://prices-proxy:8080/open'])(
+    'accepts a prices host that is not a public domain: %s',
+    (value) => {
+      vi.stubEnv('OFF_PRICES_BASE_URL', value);
+      expect(getPricesConfig().baseUrl).toBe(value);
+    },
+  );
+
+  it.each([
+    ['OFF_PRICES_BASE_URL', 'file:///prices'],
+    ['OFF_PRICES_BASE_URL', 'prices.example'],
+    ['OFF_RATE_LIMIT_PRICES', '0'],
+  ])('rejects invalid %s', (name, value) => {
+    vi.stubEnv(name, value);
+    expect(getPricesConfig).toThrow(name);
   });
 
   it('defaults taxonomy resolution to 10 req/min', async () => {

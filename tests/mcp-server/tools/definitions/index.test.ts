@@ -104,12 +104,13 @@ function repeatedSentences(def: AnyToolDefinition): string[] {
 const BARE_PER_100_G = /(?<![_\d])100[ -]?g(?:rams?)?\b(?!, or per 100 ml for liquids)/i;
 
 describe('the advertised tool surface (#108)', () => {
-  it('registers the four tools', () => {
+  it('registers the five tools', () => {
     expect(TOOLS.map(({ name }) => name)).toEqual([
       'off_get_product',
       'off_search_products',
       'off_compare_products',
       'off_browse_taxonomy',
+      'off_get_prices',
     ]);
   });
 

@@ -48,7 +48,7 @@ const ServerConfigSchema = z.object({
     .min(1)
     .default(10)
     .describe(
-      'Text search rate limit (requests/min), for search.openfoodfacts.org: searches carrying a query, nutrient filters, an ingredient filter, or facets, tag searches after HTTP 503, and the text index date probe',
+      'Text search requests per minute on search.openfoodfacts.org, covering queries, nutrient and ingredient filters, facets, exact facet filters, fallback after HTTP 503 and the index date probe.',
     ),
   rateLimitTaxonomy: z.coerce
     .number()
@@ -60,7 +60,7 @@ const ServerConfigSchema = z.object({
     .stringbool()
     .default(true)
     .describe(
-      'Serves an off_browse_taxonomy limit or off_search_products page_size above the cap at the cap, with a notice saying so, instead of rejecting it. False advertises and enforces the caps.',
+      'Serves an off_browse_taxonomy limit or off_search_products or off_get_prices page_size above the cap at the cap, with a notice saying so, instead of rejecting it. False advertises and enforces the caps.',
     ),
   /**
    * Unset means no mirror: no store opens and no refresh is scheduled. The `mirror:*` scripts build
@@ -102,4 +102,15 @@ export function getServerConfig(): ServerConfig {
  */
 export function activeServerConfig(): ServerConfig {
   return _config ?? SERVER_DEFAULTS;
+}
+
+/** Open Prices runs independently. Its default budget allows one full batch per minute. */
+export function getPricesConfig() {
+  return parseEnvConfig(
+    z.object({
+      baseUrl: z.url({ protocol: /^https?$/ }).default('https://prices.openfoodfacts.org'),
+      requestsPerMinute: z.coerce.number().int().positive().default(10),
+    }),
+    { baseUrl: 'OFF_PRICES_BASE_URL', requestsPerMinute: 'OFF_RATE_LIMIT_PRICES' },
+  );
 }

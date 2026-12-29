@@ -27,6 +27,7 @@
               "ingredients_analysis_tags",
               "nutriscore_grade",
               "nutriscore_score",
+              "nutriscore_components",
               "nova_group",
               "nova_markers",
               "ecoscore_grade",
@@ -40,12 +41,18 @@
               "labels_tags",
               "packaging_tags",
               "origins_tags",
+              "stores_tags",
+              "emb_codes_tags",
               "countries_tags",
               "image_url",
               "image_ingredients_url",
               "image_nutrition_url",
               "completeness",
               "data_quality_tags",
+              "data_quality_errors_tags",
+              "data_quality_warnings_tags",
+              "taken_off_market",
+              "taken_off_market_since",
               "last_modified",
               "created"
             ]
@@ -213,6 +220,93 @@
             },
             "nutriscore_score": {
               "type": "number"
+            },
+            "nutriscore_components": {
+              "type": "object",
+              "properties": {
+                "graded_as": {
+                  "type": "string",
+                  "enum": [
+                    "water",
+                    "beverage",
+                    "cheese",
+                    "fat_oil_nuts_seeds",
+                    "red_meat",
+                    "general"
+                  ]
+                },
+                "negative": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "id": {
+                        "type": "string"
+                      },
+                      "value": {
+                        "type": "number"
+                      },
+                      "unit": {
+                        "type": "string"
+                      },
+                      "points": {
+                        "type": "number"
+                      },
+                      "points_max": {
+                        "type": "number"
+                      }
+                    },
+                    "required": [
+                      "id",
+                      "unit",
+                      "points",
+                      "points_max"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "positive": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "id": {
+                        "type": "string"
+                      },
+                      "value": {
+                        "type": "number"
+                      },
+                      "unit": {
+                        "type": "string"
+                      },
+                      "points": {
+                        "type": "number"
+                      },
+                      "points_max": {
+                        "type": "number"
+                      }
+                    },
+                    "required": [
+                      "id",
+                      "unit",
+                      "points",
+                      "points_max"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "proteins_counted": {
+                  "type": "boolean"
+                },
+                "proteins_reason": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "negative",
+                "positive"
+              ],
+              "additionalProperties": false
             },
             "nova_group": {
               "type": "number"
@@ -459,6 +553,18 @@
                 "type": "string"
               }
             },
+            "stores_tags": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "emb_codes_tags": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
             "countries_tags": {
               "type": "array",
               "items": {
@@ -482,6 +588,25 @@
               "items": {
                 "type": "string"
               }
+            },
+            "data_quality_errors_tags": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "data_quality_warnings_tags": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "taken_off_market": {
+              "type": "boolean",
+              "const": true
+            },
+            "taken_off_market_since": {
+              "type": "string"
             },
             "last_modified": {
               "type": "string"
@@ -572,6 +697,12 @@
               }
             }
           ]
+        },
+        "store": {
+          "type": "string"
+        },
+        "packager_code": {
+          "type": "string"
         },
         "origins_tag": {
           "anyOf": [
@@ -774,15 +905,44 @@
             ]
           }
         },
+        "facet_filter": {
+          "type": "object",
+          "properties": {
+            "facet": {
+              "type": "string",
+              "enum": [
+                "additives",
+                "labels",
+                "allergens",
+                "categories",
+                "countries"
+              ]
+            },
+            "value": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "required": [
+            "facet",
+            "value"
+          ],
+          "additionalProperties": false
+        },
         "facets": {
-          "maxItems": 3,
+          "maxItems": 8,
           "type": "array",
           "items": {
             "type": "string",
             "enum": [
               "nova_group",
               "nutrition_grade",
-              "ecoscore_grade"
+              "ecoscore_grade",
+              "additives",
+              "labels",
+              "allergens",
+              "categories",
+              "countries"
             ]
           }
         },
@@ -943,9 +1103,182 @@
                 "counts"
               ],
               "additionalProperties": false
+            },
+            "additives": {
+              "type": "object",
+              "properties": {
+                "counts": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "value": {
+                        "type": "string"
+                      },
+                      "name": {
+                        "type": "string"
+                      },
+                      "count": {
+                        "type": "number"
+                      }
+                    },
+                    "required": [
+                      "value",
+                      "count"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "margin": {
+                  "type": "number"
+                }
+              },
+              "required": [
+                "counts"
+              ],
+              "additionalProperties": false
+            },
+            "labels": {
+              "type": "object",
+              "properties": {
+                "counts": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "value": {
+                        "type": "string"
+                      },
+                      "name": {
+                        "type": "string"
+                      },
+                      "count": {
+                        "type": "number"
+                      }
+                    },
+                    "required": [
+                      "value",
+                      "count"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "margin": {
+                  "type": "number"
+                }
+              },
+              "required": [
+                "counts"
+              ],
+              "additionalProperties": false
+            },
+            "allergens": {
+              "type": "object",
+              "properties": {
+                "counts": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "value": {
+                        "type": "string"
+                      },
+                      "name": {
+                        "type": "string"
+                      },
+                      "count": {
+                        "type": "number"
+                      }
+                    },
+                    "required": [
+                      "value",
+                      "count"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "margin": {
+                  "type": "number"
+                }
+              },
+              "required": [
+                "counts"
+              ],
+              "additionalProperties": false
+            },
+            "categories": {
+              "type": "object",
+              "properties": {
+                "counts": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "value": {
+                        "type": "string"
+                      },
+                      "name": {
+                        "type": "string"
+                      },
+                      "count": {
+                        "type": "number"
+                      }
+                    },
+                    "required": [
+                      "value",
+                      "count"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "margin": {
+                  "type": "number"
+                }
+              },
+              "required": [
+                "counts"
+              ],
+              "additionalProperties": false
+            },
+            "countries": {
+              "type": "object",
+              "properties": {
+                "counts": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "value": {
+                        "type": "string"
+                      },
+                      "name": {
+                        "type": "string"
+                      },
+                      "count": {
+                        "type": "number"
+                      }
+                    },
+                    "required": [
+                      "value",
+                      "count"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "margin": {
+                  "type": "number"
+                }
+              },
+              "required": [
+                "counts"
+              ],
+              "additionalProperties": false
             }
           },
           "additionalProperties": false
+        },
+        "allergy_note": {
+          "type": "string"
         },
         "products": {
           "type": "array",
@@ -973,6 +1306,18 @@
               "ecoscore_grade": {
                 "type": "string"
               },
+              "allergens_tags": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "traces_tags": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
               "categories_tags": {
                 "type": "array",
                 "items": {
@@ -981,6 +1326,13 @@
               },
               "completeness": {
                 "type": "number"
+              },
+              "taken_off_market": {
+                "type": "boolean",
+                "const": true
+              },
+              "taken_off_market_since": {
+                "type": "string"
               },
               "last_modified": {
                 "type": "string"
@@ -1145,8 +1497,23 @@
               "brands": {
                 "type": "string"
               },
+              "taken_off_market": {
+                "type": "boolean",
+                "const": true
+              },
+              "taken_off_market_since": {
+                "type": "string"
+              },
               "found": {
                 "type": "boolean"
+              },
+              "product_type": {
+                "type": "string",
+                "enum": [
+                  "beauty",
+                  "petfood",
+                  "product"
+                ]
               },
               "nutriscore_grade": {
                 "type": "string"
@@ -1571,5 +1938,270 @@
       "additionalProperties": false
     },
     "errors": []
+  },
+  "off_get_prices": {
+    "input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "barcodes": {
+          "minItems": 1,
+          "maxItems": 100,
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^0*[1-9]\\d{3,39}$"
+          }
+        },
+        "country_code": {
+          "type": "string",
+          "pattern": "^[a-zA-Z]{2}$"
+        },
+        "date_from": {
+          "type": "string",
+          "format": "date",
+          "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))$"
+        },
+        "page": {
+          "default": 1,
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 500
+        },
+        "page_size": {
+          "default": 20,
+          "type": "number",
+          "minimum": 1,
+          "multipleOf": 1
+        }
+      },
+      "required": [
+        "barcodes"
+      ],
+      "additionalProperties": false
+    },
+    "output": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "country_code": {
+          "type": "string"
+        },
+        "date_from": {
+          "type": "string"
+        },
+        "results": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "barcode": {
+                "type": "string"
+              },
+              "product_code": {
+                "type": "string"
+              },
+              "page": {
+                "type": "integer",
+                "minimum": -9007199254740991,
+                "maximum": 9007199254740991
+              },
+              "page_size": {
+                "type": "integer",
+                "minimum": -9007199254740991,
+                "maximum": 9007199254740991
+              },
+              "outcome": {
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "status": {
+                        "type": "string",
+                        "const": "ok"
+                      },
+                      "total": {
+                        "type": "integer",
+                        "minimum": -9007199254740991,
+                        "maximum": 9007199254740991
+                      },
+                      "pages": {
+                        "type": "integer",
+                        "minimum": -9007199254740991,
+                        "maximum": 9007199254740991
+                      },
+                      "observations": {
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "properties": {
+                            "amount": {
+                              "type": "number"
+                            },
+                            "currency": {
+                              "type": "string"
+                            },
+                            "date": {
+                              "type": "string"
+                            },
+                            "discounted": {
+                              "type": "boolean"
+                            },
+                            "amount_before_discount": {
+                              "type": "number"
+                            },
+                            "price_per": {
+                              "type": "string"
+                            },
+                            "store": {
+                              "type": "string"
+                            },
+                            "city": {
+                              "type": "string"
+                            },
+                            "country_code": {
+                              "type": "string"
+                            },
+                            "quantity": {
+                              "type": "string"
+                            },
+                            "duplicate": {
+                              "type": "boolean"
+                            }
+                          },
+                          "required": [
+                            "amount"
+                          ],
+                          "additionalProperties": false
+                        }
+                      },
+                      "skipped": {
+                        "type": "integer",
+                        "minimum": -9007199254740991,
+                        "maximum": 9007199254740991
+                      }
+                    },
+                    "required": [
+                      "status",
+                      "observations"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "status": {
+                        "type": "string",
+                        "const": "past_end"
+                      }
+                    },
+                    "required": [
+                      "status"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "status": {
+                        "type": "string",
+                        "const": "failed"
+                      },
+                      "reason": {
+                        "type": "string",
+                        "enum": [
+                          "upstream_error",
+                          "upstream_timeout",
+                          "upstream_rejected",
+                          "rate_limited"
+                        ]
+                      },
+                      "recovery": {
+                        "type": "string"
+                      },
+                      "retryAfter": {
+                        "type": "integer",
+                        "minimum": -9007199254740991,
+                        "maximum": 9007199254740991
+                      }
+                    },
+                    "required": [
+                      "status",
+                      "reason",
+                      "recovery"
+                    ],
+                    "additionalProperties": false
+                  }
+                ]
+              }
+            },
+            "required": [
+              "barcode",
+              "product_code",
+              "page",
+              "page_size",
+              "outcome"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "aliases": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "barcode": {
+                "type": "string"
+              },
+              "spellings": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            },
+            "required": [
+              "barcode",
+              "spellings"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "has_more": {
+          "type": "boolean"
+        },
+        "unprocessed": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "notice": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "results"
+      ],
+      "additionalProperties": false
+    },
+    "errors": [
+      {
+        "reason": "upstream_error",
+        "code": -32000
+      },
+      {
+        "reason": "upstream_timeout",
+        "code": -32004
+      },
+      {
+        "reason": "upstream_rejected",
+        "code": -32603
+      },
+      {
+        "reason": "rate_limited",
+        "code": -32003
+      }
+    ]
   }
 }

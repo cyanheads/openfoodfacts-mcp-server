@@ -1,6 +1,6 @@
 /**
  * @fileoverview The caller-sized counts: `limit` of off_browse_taxonomy and `page_size` of
- * off_search_products. With OFF_CLAMP_LIMITS on (the default), a count above what one call returns
+ * off_search_products and off_get_prices. With OFF_CLAMP_LIMITS on, a count above what one call returns
  * is served at that cap, logged, and counted on `openfoodfacts.limit.clamped`, and the tool's notice
  * says so; off, the schema advertises its largest cap as `maximum` and rejects anything above it.
  * @module mcp-server/tools/count-limit
