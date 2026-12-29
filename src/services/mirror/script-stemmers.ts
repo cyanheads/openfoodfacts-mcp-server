@@ -1,6 +1,6 @@
 /**
  * @fileoverview Name filters adapted from Apache Lucene 9.12.2 (Apache-2.0),
- * analysis/common/{ar,fa,hi,bn,bg,lv}. Each language has its own normalization
+ * analysis/common/{ar,fa,hi,bn,bg,lv,el}. Each language has its own normalization
  * and suffix rules. Shared characters do not imply a shared stemmer.
  * @module services/mirror/script-stemmers
  */
@@ -28,6 +28,11 @@ export function persian(word: string): string {
     .replace(/ٔ/gu, '');
 }
 
+/** GreekLowerCaseFilter beyond lowercasing: accents off, the final sigma folded. */
+export function greekLetters(word: string): string {
+  return word.replace(/ς/gu, 'σ').replace(/[άέήίόύώϊϋΐΰ]/gu, (ch) => ch.normalize('NFD').charAt(0));
+}
+
 /** Stemmers try the longest suffixes first, leaving at least two characters. */
 const HINDI =
   'ाएंगी ाएंगे ाऊंगी ाऊंगा ाइयाँ ाइयों ाइयां ाएगी ाएगा ाओगी ाओगे एंगी ेंगी एंगे ेंगे ूंगी ूंगा ातीं नाओं नाएं ताओं ताएं ियाँ ियों ियां ाकर ाइए ाईं ाया ेगी ेगा ोगी ोगे ाने ाना ाते ाती ाता तीं ाओं ाएं ुओं ुएं ुआं कर ाओ िए ाई ाए ने नी ना ते ीं ती ता ाँ ां ों ें ो े ू ु ी ि ा'.split(
@@ -46,9 +51,9 @@ function stripSuffix(word: string, endings: string[]): string {
   return word;
 }
 
-/** HindiNormalizer maps long to short vowels before inflectional suffix removal. */
-export function hindi(word: string): string {
-  const s = word
+/** HindiNormalizer, which maps long to short vowels. */
+export function hindiLetters(word: string): string {
+  return word
     .normalize('NFD')
     .replace(/न्|ँ/gu, 'ं')
     .replace(/[़्]/gu, '')
@@ -65,12 +70,16 @@ export function hindi(word: string): string {
     .replace(/ू/gu, 'ु')
     .replace(/ॄ/gu, 'ृ')
     .replace(/ॣ/gu, 'ॢ');
-  return stripSuffix(s, HINDI);
+}
+
+/** HindiNormalizer before inflectional suffix removal. */
+export function hindi(word: string): string {
+  return stripSuffix(hindiLetters(word), HINDI);
 }
 
 /** BengaliNormalizer folds spelling variants including the conjunct consonants. */
-export function bengali(word: string): string {
-  let s = word
+export function bengaliLetters(word: string): string {
+  const s = word
     .replace(/ঁ/gu, '')
     .replace(/ী/gu, 'ি')
     .replace(/ূ/gu, 'ু')
@@ -87,8 +96,12 @@ export function bengali(word: string): string {
     .replace(/ণ/gu, 'ন')
     .replace(/[ড়ঢ়]/gu, 'র')
     .replace(/ৎ/gu, 'ত');
-  s = s.replace(/ঃ$/u, s.length <= 3 ? 'হ' : '');
-  return stripSuffix(s, BENGALI);
+  return s.replace(/ঃ$/u, s.length <= 3 ? 'হ' : '');
+}
+
+/** BengaliNormalizer before inflectional suffix removal. */
+export function bengali(word: string): string {
+  return stripSuffix(bengaliLetters(word), BENGALI);
 }
 
 function bulgarianPlural(s: string): string {

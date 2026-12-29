@@ -6,6 +6,7 @@
  */
 
 import { ANALYZER_STOP_WORDS } from './analyzer-stop-words.js';
+import { bengaliLetters, greekLetters, hindiLetters, persian } from './script-stemmers.js';
 
 /**
  * Only mirrorTextMatch constructs these non-empty word lists. Joined words stay intact
@@ -85,18 +86,29 @@ function optionalWord(word: string): boolean {
   );
 }
 
-const turkishStops: ReadonlySet<string> = new Set(
-  ANALYZER_STOP_WORDS.tr.split(/\s+/).filter(Boolean),
-);
+/** The analyzers that respell a word before their stop filter, beyond lowercasing it. */
+const respelledStops = (
+  [
+    ['tr', (word: string) => word.replace(/['’].*/u, '')],
+    ['el', greekLetters],
+    ['fa', persian],
+    ['hi', hindiLetters],
+    ['bn', bengaliLetters],
+  ] as const
+).map(([lang, respell]) => ({
+  respell,
+  stops: new Set(ANALYZER_STOP_WORDS[lang].split(/\s+/).filter(Boolean)),
+}));
 
 /**
- * Whether the text index can leave a word out beside another clause: an optional word, or one its
- * Turkish analyzer cuts at the apostrophe to a stop word (`o'brien`, `de'longhi`, `ben's`). The
- * mirror requires those names, so only a query sent to the index asks this.
+ * Whether the text index can leave a word out beside another clause: an optional word, or one an
+ * analyzer respells to a stop word, as Turkish cuts `o'brien` and `de'longhi` at the apostrophe and
+ * Greek takes the accent off `από`. The mirror requires such words, so only a query sent to the
+ * index asks this.
  */
 export function optionalOnTextIndex(word: string): boolean {
   return (
-    optionalWord(word) || (/['’]/u.test(word) && turkishStops.has(word.replace(/['’].*/u, '')))
+    optionalWord(word) || respelledStops.some(({ respell, stops }) => stops.has(respell(word)))
   );
 }
 

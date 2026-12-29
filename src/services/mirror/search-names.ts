@@ -11,7 +11,15 @@ import { TEXT_SEARCH_LANGS } from '@/services/openfoodfacts/text-search-langs.js
 import { galician } from './galician.js';
 import { french, german, italian, portuguese, spanish } from './light-stemmers.js';
 import { ANALYZER_WORD, APOSTROPHE_FILTERS, type MirrorTextMatch } from './mirror-text-query.js';
-import { arabic, bengali, bulgarian, hindi, latvian, persian } from './script-stemmers.js';
+import {
+  arabic,
+  bengali,
+  bulgarian,
+  greekLetters,
+  hindi,
+  latvian,
+  persian,
+} from './script-stemmers.js';
 
 type Language = (typeof TEXT_SEARCH_LANGS)[number];
 type Stemmer = (word: string) => string;
@@ -52,10 +60,7 @@ const STEM = {
   et: snowball('et'),
   fi: snowball('fi'),
   gl: galician,
-  el: (word) =>
-    greek(
-      word.replace(/ς/gu, 'σ').replace(/[άέήίόύώϊϋΐΰ]/gu, (ch) => ch.normalize('NFD').charAt(0)),
-    ),
+  el: (word) => greek(greekLetters(word)),
   hi: hindi,
   hu: snowball('hu'),
   id: snowball('id'),
@@ -139,11 +144,17 @@ export function searchNames(p: Record<string, unknown>): string | null {
   return names.size ? [...names].join(' z ') : null;
 }
 
-/** Quote every analysis as an FTS literal. No word can contain a double quote. */
+/**
+ * Quote every analysis as an FTS literal. No word can contain a double quote. U+02BC is a letter to
+ * every analyzer, so a name typed with it is indexed under it, and an apostrophe also matches there.
+ */
 export function compileNameMatch(match: MirrorTextMatch): string {
   return match
     .map((term) => {
-      const alternatives = ANALYZERS.map((lang) => tokens([term], lang)).filter(Boolean);
+      const spellings = [...new Set([term, term.replace(/['’]/gu, 'ʼ')])];
+      const alternatives = spellings
+        .flatMap((spelling) => ANALYZERS.map((lang) => tokens([spelling], lang)))
+        .filter(Boolean);
       return `(${alternatives.map((phrase) => `"${phrase}"`).join(' OR ')})`;
     })
     .join(' AND ');

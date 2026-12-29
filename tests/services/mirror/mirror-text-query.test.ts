@@ -32,6 +32,15 @@ describe('language-specific name terms', () => {
     }
   });
 
+  it.each(['Мʼясо Мідій', "М'ясо Криля", 'М’ясо'])(
+    'finds %s from a query typed with U+02BC',
+    (name) => {
+      const terms = searchNames({ product_name: name })?.split(' ') ?? [];
+      const compiled = compileNameMatch(mirrorTextMatch('мʼясо')!);
+      expect(terms.some((term) => compiled.includes(`"${term}"`))).toBe(true);
+    },
+  );
+
   it.each([
     ['en', 'Farmer’s', 'farmer'],
     ['de', 'Häuser', 'haus'],

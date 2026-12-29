@@ -1088,6 +1088,8 @@ export function buildTextSearchQuery(params: SearchParams): string {
     // mandatory, even beside a filter. Each branch must also carry every exclusion.
     const terms = textQueryTerms(params.query, words);
     const variants = apostropheSpellings(terms);
+    // U+02BC is a letter to the index, so a name typed with it is found only under it.
+    if (words.length && params.query.includes('ʼ')) variants.push(terms.replaceAll("'", 'ʼ'));
     if (variants.length > 1) {
       const searches = variants.map((words) => `(${[...clauses, words].join(' ')})`);
       return `(${searches.join(' OR ')})`;

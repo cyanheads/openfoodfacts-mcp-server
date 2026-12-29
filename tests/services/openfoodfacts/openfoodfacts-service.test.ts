@@ -528,6 +528,23 @@ describe('OpenFoodFactsService', () => {
       },
     );
 
+    // These analyzers respell a word before their stop filter: Greek drops accents and the final ς,
+    // Persian and Hindi fold letters. Live 2026-12-29 `από` matched 50 products alone and the whole
+    // index beside `-obsolete:true`.
+    it.each(['από', 'της', 'είναι', 'یک', 'یا', 'मेँ', 'কী'])(
+      'preserves unfiltered %s, a stop word once its analyzer respells it',
+      (query) => {
+        expect(buildTextSearchQuery({ query })).toBe(query);
+      },
+    );
+
+    it.each(['thé', 'maïs', 'μέλι', 'کره', 'दूध'])(
+      'excludes withdrawals beside %s, which no analyzer drops',
+      (query) => {
+        expect(buildTextSearchQuery({ query })).toBe(`-obsolete:true ${query}`);
+      },
+    );
+
     it.each(["potatoes o'brien", "d'or", "pim's", "reese's"])(
       'excludes withdrawals beside the required words of %s',
       (query) => {
@@ -4813,7 +4830,7 @@ describe('OpenFoodFactsService', () => {
       },
     );
 
-    it.each(["'", '’', '‘', 'ʼ'])('searches both apostrophes for %s', async (mark) => {
+    it.each(["'", '’', '‘'])('searches both apostrophes for %s', async (mark) => {
       const word = `milk${mark}xyzzyqq`;
       await expect(qFor({ query: word })).resolves.toBe(
         "((-obsolete:true milk'xyzzyqq) OR (-obsolete:true milk’xyzzyqq))",
@@ -4823,6 +4840,14 @@ describe('OpenFoodFactsService', () => {
       );
     });
 
+    it('also searches U+02BC as typed, since names typed with it are indexed under it', async () => {
+      // Live 2026-12-29: `мʼясо` matched 4 products and `м'ясо` 11, none of them the same.
+      await expect(qFor({ query: 'Мʼясо' })).resolves.toBe(
+        "((-obsolete:true м'ясо) OR (-obsolete:true м’ясо) OR (-obsolete:true мʼясо))",
+      );
+      await expect(qFor({ query: 'dʼune' })).resolves.toBe("((d'une) OR (d’une) OR (dʼune))");
+    });
+
     it('joins across only a single apostrophe or period between word characters', async () => {
       // A doubled joiner, or one at a word's edge, separates.
       await expect(qFor({ query: "milk..cocoa 'oat' rice' u.s." })).resolves.toBe(
@@ -4830,11 +4855,11 @@ describe('OpenFoodFactsService', () => {
       );
     });
 
-    it('keeps filters in both complete apostrophe alternatives (#137)', async () => {
+    it('keeps filters in every complete apostrophe alternative (#137)', async () => {
       await expect(
         qFor({ query: 'rocky dʼune', brands_tag: 'xx:nutella', exclude_allergens: ['en:milk'] }),
       ).resolves.toBe(
-        `((brands:"xx:nutella" -allergens:"en:milk" -obsolete:true rocky d'une) OR (brands:"xx:nutella" -allergens:"en:milk" -obsolete:true rocky d’une))`,
+        `((brands:"xx:nutella" -allergens:"en:milk" -obsolete:true rocky d'une) OR (brands:"xx:nutella" -allergens:"en:milk" -obsolete:true rocky d’une) OR (brands:"xx:nutella" -allergens:"en:milk" -obsolete:true rocky dʼune))`,
       );
     });
 
