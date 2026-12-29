@@ -3,7 +3,7 @@
   "shape": "unaggregated",
   "code": "0039047145764",
   "capturedAt": "2026-11-24T07:47:08.000Z",
-  "request": "/api/v2/product/0039047145764.json?fields=product_name,generic_name,brands,quantity,lang,ingredients_text,ingredients_text_languages,ingredients,allergens_tags,traces_tags,additives_tags,ingredients_analysis_tags,nutriscore_grade,nutriscore_score,nova_group,nova_groups_markers,ecoscore_grade,ecoscore_score,nutrient_levels,nutriments,serving_size,serving_quantity,serving_quantity_unit,categories_tags,labels_tags,packaging_tags,origins_tags,countries_tags,image_url,image_ingredients_url,image_nutrition_url,completeness,data_quality_tags,code,last_modified_t,created_t",
+  "request": "/api/v2/product/0039047145764.json?fields=product_name,generic_name,brands,quantity,lang,ingredients_text,ingredients_text_languages,ingredients,allergens_tags,traces_tags,additives_tags,ingredients_analysis_tags,nutriscore_grade,nutriscore_score,nutriscore_data,nova_group,nova_groups_markers,ecoscore_grade,ecoscore_score,nutrient_levels,nutriments,serving_size,serving_quantity,serving_quantity_unit,categories_tags,labels_tags,packaging_tags,origins_tags,stores_tags,emb_codes_tags,countries_tags,image_url,image_ingredients_url,image_nutrition_url,completeness,data_quality_tags,data_quality_errors_tags,data_quality_warnings_tags,obsolete,obsolete_since_date,code,last_modified_t,created_t",
   "lineSource": "openfoodfacts-products.jsonl.gz (ETag ad2fd53245eaf2e7428201ea1b72132a-797, Last-Modified 2026-11-01T05:24:25Z)",
   "line": {
     "_id": "0039047145764",
@@ -876,6 +876,7 @@
       "completeness": 0.6625,
       "countries_tags": ["en:belgium"],
       "created_t": 1460299905,
+      "data_quality_errors_tags": [],
       "data_quality_tags": [
         "en:photo-and-data-to-be-checked-by-an-experienced-contributor",
         "en:ingredients-fr-photo-to-be-selected",
@@ -901,8 +902,17 @@
         "en:environmental-score-production-system-no-label",
         "en:environmental-score-threatened-species-ingredients-missing"
       ],
+      "data_quality_warnings_tags": [
+        "en:quantity-not-recognized",
+        "en:nutrition-data-per-serving-serving-quantity-is-not-recognized",
+        "en:environmental-score-origins-of-ingredients-origins-are-100-percent-unknown",
+        "en:environmental-score-packaging-packaging-data-missing",
+        "en:environmental-score-production-system-no-label",
+        "en:environmental-score-threatened-species-ingredients-missing"
+      ],
       "ecoscore_grade": "b",
       "ecoscore_score": 64,
+      "emb_codes_tags": [],
       "generic_name": " barre chocolate au caramel",
       "image_nutrition_url": "https://images.openfoodfacts.org/images/products/003/904/714/5764/nutrition_fr.6.400.jpg",
       "ingredients_text": "",
@@ -917,6 +927,7 @@
       "product_name": "gaufrette au caramel",
       "quantity": "18,4",
       "serving_size": "18,4",
+      "stores_tags": [],
       "traces_tags": []
     },
     "status": 1,

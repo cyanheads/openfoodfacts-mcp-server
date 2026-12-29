@@ -3,7 +3,7 @@
   "shape": "no_nutrition",
   "code": "0025000054167",
   "capturedAt": "2026-11-24T07:49:11.000Z",
-  "request": "/api/v2/product/0025000054167.json?fields=product_name,generic_name,brands,quantity,lang,ingredients_text,ingredients_text_languages,ingredients,allergens_tags,traces_tags,additives_tags,ingredients_analysis_tags,nutriscore_grade,nutriscore_score,nova_group,nova_groups_markers,ecoscore_grade,ecoscore_score,nutrient_levels,nutriments,serving_size,serving_quantity,serving_quantity_unit,categories_tags,labels_tags,packaging_tags,origins_tags,countries_tags,image_url,image_ingredients_url,image_nutrition_url,completeness,data_quality_tags,code,last_modified_t,created_t",
+  "request": "/api/v2/product/0025000054167.json?fields=product_name,generic_name,brands,quantity,lang,ingredients_text,ingredients_text_languages,ingredients,allergens_tags,traces_tags,additives_tags,ingredients_analysis_tags,nutriscore_grade,nutriscore_score,nutriscore_data,nova_group,nova_groups_markers,ecoscore_grade,ecoscore_score,nutrient_levels,nutriments,serving_size,serving_quantity,serving_quantity_unit,categories_tags,labels_tags,packaging_tags,origins_tags,stores_tags,emb_codes_tags,countries_tags,image_url,image_ingredients_url,image_nutrition_url,completeness,data_quality_tags,data_quality_errors_tags,data_quality_warnings_tags,obsolete,obsolete_since_date,code,last_modified_t,created_t",
   "lineSource": "openfoodfacts-products.jsonl.gz (ETag ad2fd53245eaf2e7428201ea1b72132a-797, Last-Modified 2026-11-01T05:24:25Z)",
   "line": {
     "_id": "0025000054167",
@@ -1078,6 +1078,7 @@
       "completeness": 0.7625,
       "countries_tags": ["en:united-states"],
       "created_t": 1375237543,
+      "data_quality_errors_tags": [],
       "data_quality_tags": [
         "en:packaging-data-incomplete",
         "en:ingredients-percent-analysis-ok",
@@ -1088,9 +1089,14 @@
         "en:ecoscore-origins-of-ingredients-origins-are-100-percent-unknown",
         "en:ecoscore-production-system-no-label"
       ],
+      "data_quality_warnings_tags": [
+        "en:ecoscore-origins-of-ingredients-origins-are-100-percent-unknown",
+        "en:ecoscore-production-system-no-label"
+      ],
       "ecoscore_grade": "c",
       "ecoscore_score": 48,
       "ecoscore_tags": ["c"],
+      "emb_codes_tags": [],
       "generic_name": "orange juice",
       "image_url": "https://images.openfoodfacts.org/images/products/002/500/005/4167/front_en.20.400.jpg",
       "ingredients": [
@@ -1173,6 +1179,8 @@
       "nutrition_data": "on",
       "nutrition_data_per": "100ml",
       "nutrition_data_prepared_per": "100g",
+      "obsolete": "",
+      "obsolete_since_date": "",
       "origins_tags": [],
       "packaging_tags": ["en:plastic", "en:bottle"],
       "product_name": "Simply orange, 100% juice, orange",
@@ -1182,6 +1190,7 @@
       "serving_quantity": 240,
       "serving_quantity_unit": "ml",
       "serving_size": "240 ml",
+      "stores_tags": [],
       "traces_tags": []
     },
     "status": 1,

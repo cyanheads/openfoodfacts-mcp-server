@@ -33,6 +33,7 @@ import {
   indexesBrandKeys,
   indexesGreenScore,
   indexesNamesAndOrigins,
+  indexesStoresAndPackagers,
   indexesTextSearch,
   isMirrorReady,
   mirrorAsOf,
@@ -40,9 +41,11 @@ import {
 import {
   type MirrorTextMatch,
   mirrorTextMatch,
+  optionalOnTextIndex,
   queryWords,
 } from '@/services/mirror/mirror-text-query.js';
 import { fieldsNewerThan, INGREDIENTS_COMPLETED_STATE } from '@/services/mirror/record-builder.js';
+import { apostropheSpellings, storeSpellings } from '@/services/taxonomy/name-spellings.js';
 import { untilCancelled } from '@/utils/until-cancelled.js';
 import {
   type AsSoldSelection,
@@ -53,11 +56,13 @@ import {
 import { TEXT_SEARCH_LANGS } from './text-search-langs.js';
 import {
   BARCODE_PATTERN,
+  type FacetCount,
   type FacetCounts,
   type FacetField,
   GREEN_SCORE_GRADES,
   type IndexedNutriments,
   indexedNutrientKey,
+  isTagFacet,
   NOVA_GROUPS,
   NUTRITION_GRADES,
   type NutrientField,
@@ -76,6 +81,7 @@ import {
   type SearchParams,
   type SearchResult,
   type SearchRow,
+  type TAG_FACETS,
   type TagValue,
 } from './types.js';
 import { USER_AGENT } from './user-agent.js';
@@ -308,40 +314,13 @@ function searchErrorsDetail(errors: unknown): string | undefined {
  */
 const PUBLISHED_ERROR_FIELDS = ['status', 'retryAfter', 'retryAttempts', 'operation'] as const;
 
-/**
- * The published subset of a fetch error's data. `retryAfter` is published in whole seconds, the
- * unit this server's own budget refusals carry, so a caller reads one type on every failure: the
- * framework captures the raw header, and one it cannot read is dropped rather than passed on.
- */
+/** The framework converts Retry-After to whole seconds, the unit our own budget refusals use. */
 function publishedErrorData(data: Record<string, unknown> | undefined): Record<string, unknown> {
   const published: Record<string, unknown> = {};
   for (const field of PUBLISHED_ERROR_FIELDS) {
     if (data?.[field] !== undefined) published[field] = data[field];
   }
-  if (published.retryAfter !== undefined) {
-    const seconds = retryAfterSeconds(published.retryAfter);
-    if (seconds === undefined) delete published.retryAfter;
-    else published.retryAfter = seconds;
-  }
   return published;
-}
-
-/** An HTTP-date opens with its day name in each of RFC 9110's three formats. */
-const HTTP_DATE_DAY = /^(?:mon|tue|wed|thu|fri|sat|sun)/i;
-
-/**
- * A `Retry-After` value as whole seconds from now: delta-seconds as given, an HTTP-date as the
- * seconds left (rounded up, never below 0). Anything else is unreadable. The day-name check keeps a
- * numeric value that is not delta-seconds (`1.5`) from being read as a calendar date.
- */
-function retryAfterSeconds(raw: unknown): number | undefined {
-  if (typeof raw === 'number') return Number.isFinite(raw) && raw >= 0 ? Math.ceil(raw) : undefined;
-  if (typeof raw !== 'string') return;
-  const value = raw.trim();
-  if (/^\d+$/.test(value)) return Number(value);
-  if (!HTTP_DATE_DAY.test(value)) return;
-  const at = Date.parse(value);
-  return Number.isNaN(at) ? undefined : Math.max(0, Math.ceil((at - Date.now()) / 1000));
 }
 
 /**
@@ -446,6 +425,53 @@ function timedOutAnswer(read: string, data: Record<string, unknown>): McpError {
   );
 }
 
+/** The database that holds each product type the food database does not. */
+export const SISTER_DATABASES = {
+  beauty: 'Open Beauty Facts',
+  petfood: 'Open Pet Food Facts',
+  product: 'Open Products Facts',
+} as const;
+
+/** A confirmed miss in the food database, carrying only Product Opener's named product type. */
+export class SisterProductError extends McpError {
+  readonly productType: keyof typeof SISTER_DATABASES;
+
+  constructor(barcode: string, productType: keyof typeof SISTER_DATABASES) {
+    const database = SISTER_DATABASES[productType];
+    super(
+      JsonRpcErrorCode.NotFound,
+      `Barcode ${barcode} is recorded as type ${productType} in ${database}, outside the food database.`,
+      {
+        reason: 'not_found',
+        barcode,
+        product_type: productType,
+        recovery: { hint: `Look up the barcode in ${database}.` },
+      },
+    );
+    this.productType = productType;
+  }
+}
+
+/** The 404 body may be absent, HTML or incomplete. Only an explicit v2 response refines a miss. */
+function productMiss(barcode: string, body: unknown): null {
+  let data: unknown = body;
+  if (typeof body === 'string') {
+    try {
+      data = JSON.parse(body);
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
+    }
+  }
+  if (isRecord(data) && data.status === 0) {
+    for (const kind of ['beauty', 'petfood', 'product'] as const) {
+      if (data.status_verbose === `product found with a different product type: ${kind}`) {
+        throw new SisterProductError(barcode, kind);
+      }
+    }
+  }
+  return null;
+}
+
 /**
  * A product lookup's answer: not found (`status: 0`), or found (`status: 1`) with a product
  * object — `{}` included, which is a found product with nothing entered for the requested fields.
@@ -496,7 +522,7 @@ export type ReadSource = { source: 'off_api' } | { source: 'off_mirror'; mirrorA
  */
 export type UnreadFields = { fields: readonly string[] } & (
   | { outcome: 'failed'; error: McpError }
-  | { outcome: 'not_found' }
+  | { outcome: 'not_found'; productType?: SisterProductError['productType'] }
   | { outcome: 'skipped' }
 );
 
@@ -620,14 +646,22 @@ function isTextSearchEnvelope(body: RawTextSearchResponse): body is RawTextSearc
 const NON_GRADES = ['unknown', 'not-applicable'] as const;
 
 /** Each grade a search counts by: the index's name for it, and its values in the order listed. */
-const TEXT_FACETS = {
+const GRADE_FACETS = {
   nova_group: { field: 'nova_group', values: [...NOVA_GROUPS, ...NON_GRADES] },
   nutrition_grade: { field: 'nutriscore_grade', values: [...NUTRITION_GRADES, ...NON_GRADES] },
   ecoscore_grade: {
     field: 'environmental_score_grade',
     values: [...GREEN_SCORE_GRADES, ...NON_GRADES],
   },
-} as const satisfies Record<FacetField, { field: string; values: readonly string[] }>;
+} as const satisfies Record<
+  Exclude<FacetField, (typeof TAG_FACETS)[number]>,
+  { field: string; values: readonly string[] }
+>;
+
+/** Tag facets already have their index names. */
+function facetField(name: FacetField): string {
+  return isTagFacet(name) ? name : GRADE_FACETS[name].field;
+}
 
 /**
  * One facet of a text search as counts, or `undefined` when any part of it is not in the form
@@ -639,7 +673,7 @@ const TEXT_FACETS = {
  * holding a filtered value: when the selected buckets do not account for `total`, the matches sit
  * somewhere the keys do not show, and the whole facet is unreadable.
  */
-function readFacet(
+function readGradeFacet(
   raw: unknown,
   values: readonly string[],
   total: { count: number; exact: boolean },
@@ -671,7 +705,37 @@ function readFacet(
   };
 }
 
-/** The counts of each grade a text search asked for, less any the index did not answer readably. */
+/** Tags overlap. Selected buckets need not partition the total or fit within the leading buckets. */
+function readTagFacet(raw: unknown, empty: boolean): FacetCounts | undefined {
+  if (!isRecord(raw) || !Array.isArray(raw.items)) return;
+  const counts: FacetCount[] = [];
+  const seen = new Set<string>();
+  for (const item of raw.items as unknown[]) {
+    if (!isRecord(item) || typeof item.key !== 'string' || !item.key.trim() || seen.has(item.key))
+      return;
+    seen.add(item.key);
+    if (item.key === '--other--') continue;
+    const count = empty && item.selected === true && item.count === null ? 0 : item.count;
+    if (typeof count !== 'number' || !Number.isSafeInteger(count) || count < 0) return;
+    counts.push({
+      value: item.key,
+      count,
+      ...(typeof item.name === 'string' && { name: item.name }),
+    });
+  }
+  const margin = raw.count_error_margin;
+  return {
+    counts,
+    unrecognized: [],
+    omittedTags: seen.has('--other--'),
+    errorMargin:
+      typeof margin === 'number' && Number.isSafeInteger(margin) && margin >= 0
+        ? margin
+        : undefined,
+  };
+}
+
+/** Omit only the facets the index did not answer readably. */
 function readFacets(
   raw: unknown,
   fields: readonly FacetField[],
@@ -679,8 +743,10 @@ function readFacets(
 ): Partial<Record<FacetField, FacetCounts>> {
   const facets: Partial<Record<FacetField, FacetCounts>> = {};
   for (const name of fields) {
-    const { field, values } = TEXT_FACETS[name];
-    const read = readFacet(isRecord(raw) ? raw[field] : undefined, values, total);
+    const facet = isRecord(raw) ? raw[facetField(name)] : undefined;
+    const read = isTagFacet(name)
+      ? readTagFacet(facet, total.exact && total.count === 0)
+      : readGradeFacet(facet, GRADE_FACETS[name].values, total);
     if (read) facets[name] = read;
   }
   return facets;
@@ -761,12 +827,28 @@ const SEARCH_FIELDS = [
   'ecoscore_grade',
   'categories_tags',
   'completeness',
+  'obsolete',
+  'obsolete_since_date',
   'last_modified_t',
   'created_t',
 ];
 
-/** `SEARCH_FIELDS`, as the mirror projects a stored doc, dated from its row, to a search row. */
-const SEARCH_FIELD_SET: ReadonlySet<string> = new Set(SEARCH_FIELDS);
+/** Both declarations come from the revision searched, including when the caller filters only one. */
+export function searchesAllergies(params: SearchParams): boolean {
+  return Boolean(
+    params.allergens_tag ||
+      params.traces_tag ||
+      params.exclude_allergens?.length ||
+      params.exclude_traces?.length ||
+      params.facet_filter?.facet === 'allergens',
+  );
+}
+
+function searchFields(params: SearchParams) {
+  return searchesAllergies(params)
+    ? [...SEARCH_FIELDS, 'allergens_tags', 'traces_tags']
+    : SEARCH_FIELDS;
+}
 
 /**
  * `SEARCH_FIELDS` as the text index names them, in the same order: `categories` for
@@ -784,6 +866,8 @@ const TEXT_SEARCH_RESULT_FIELDS = [
   'environmental_score_grade',
   'categories',
   'completeness',
+  'obsolete',
+  'obsolete_since_date',
   'last_modified_t',
   'created_t',
 ];
@@ -869,8 +953,7 @@ export function countQueryWords(query: string): number {
  * against no product (`%%%` 0), where sending nothing would match every one. Escaping keeps
  * whatever reaches `q` from parsing as query syntax (see `LUCENE_RESERVED_CHARS`).
  */
-function textQueryTerms(query: string): string {
-  const words = queryWords(query);
+function textQueryTerms(query: string, words: string[]): string {
   return escapeLuceneQueryText(words.length > 0 ? words.join(' ') : query.toLowerCase());
 }
 
@@ -974,6 +1057,8 @@ export function buildTextSearchQuery(params: SearchParams): string {
     [value ?? []].flat().map((grade) => (/^[a-z0-9]+$/.test(grade) ? grade : quotedTerm(grade)));
   addClause('categories', tagTerms(params.categories_tag));
   addClause('brands', tagTerms(params.brands_tag));
+  if (params.store) addClause('stores', tagTerms(storeSpellings(params.store)));
+  addClause('emb_codes', tagTerms(params.packager_code));
   for (const label of [params.labels_tag ?? []].flat()) addClause('labels', tagTerms(label));
   for (const origin of [params.origins_tag ?? []].flat()) addClause('origins', tagTerms(origin));
   addClause('allergens', tagTerms(params.allergens_tag));
@@ -987,13 +1072,28 @@ export function buildTextSearchQuery(params: SearchParams): string {
   addClause('nova_group', gradeTerms(params.nova_group));
   addClause('environmental_score_grade', gradeTerms(params.ecoscore_grade));
   addClause('countries', tagTerms(params.countries_tag));
+  if (params.facet_filter)
+    addClause(params.facet_filter.facet, [quotedTerm(params.facet_filter.value)]);
   if (params.ingredients_entered) addClause('states', [quotedTerm(INGREDIENTS_COMPLETED_STATE)]);
   for (const allergen of params.exclude_allergens ?? []) {
     clauses.push(`-allergens:${quotedTerm(allergen)}`);
   }
   for (const trace of params.exclude_traces ?? []) clauses.push(`-traces:${quotedTerm(trace)}`);
   clauses.push(...(params.nutrient_filters ?? []).map(nutrientClause));
-  if (params.query) clauses.push(textQueryTerms(params.query));
+  // A second clause makes a lone symbol or a query of optional words match the whole index.
+  const words = params.query ? queryWords(params.query) : [];
+  if (clauses.length || !words.every(optionalOnTextIndex)) clauses.push('-obsolete:true');
+  if (params.query) {
+    // Group complete searches. Grouping just d'une OR d’une makes an optional elision
+    // mandatory, even beside a filter. Each branch must also carry every exclusion.
+    const terms = textQueryTerms(params.query, words);
+    const variants = apostropheSpellings(terms);
+    if (variants.length > 1) {
+      const searches = variants.map((words) => `(${[...clauses, words].join(' ')})`);
+      return `(${searches.join(' OR ')})`;
+    }
+    clauses.push(terms);
+  }
   return clauses.join(' ');
 }
 
@@ -1051,6 +1151,8 @@ function mirrorTagSearch(params: ProductSearch, text?: MirrorTextMatch): MirrorT
   };
   add('categories', params.categories_tag);
   add('brands', params.mirror_brands_tag ?? params.brands_tag);
+  add('stores', params.store);
+  add('emb_codes', params.packager_code);
   for (const label of [params.labels_tag ?? []].flat()) add('labels', label);
   for (const origin of [params.origins_tag ?? []].flat()) add('origins', origin);
   add('allergens', params.allergens_tag);
@@ -1383,6 +1485,11 @@ export class OpenFoodFactsService {
     return this.mirrorHolds('ingredients-state check', indexesTextSearch, ctx);
   }
 
+  /** Both filters require postings for every product. */
+  mirrorIndexesStoresAndPackagers(ctx: Context): Promise<boolean> {
+    return this.mirrorHolds('store and packager check', indexesStoresAndPackagers, ctx);
+  }
+
   /** Origins and language-specific names must cover the entire loaded export. */
   mirrorIndexesNamesAndOrigins(ctx: Context): Promise<boolean> {
     return this.mirrorHolds('names and origins check', indexesNamesAndOrigins, ctx);
@@ -1503,6 +1610,12 @@ export class OpenFoodFactsService {
       product = await live();
     } catch (error) {
       if (ctx.signal.aborted || !(error instanceof McpError)) throw error;
+      if (error instanceof SisterProductError) {
+        return {
+          ...mirrored.read,
+          unread: { fields, outcome: 'not_found', productType: error.productType },
+        };
+      }
       ctx.log.warning('Live read for fields the mirror row predates failed — serving the row', {
         fields,
         reason: error.data?.reason,
@@ -1694,7 +1807,7 @@ export class OpenFoodFactsService {
     } catch (error) {
       if (error instanceof McpError && error.code === JsonRpcErrorCode.NotFound) {
         ctx.log.debug('Product not found (HTTP 404)', { barcode });
-        return null;
+        return productMiss(barcode, error.data?.body);
       }
       throw toContractError(error, { barcode });
     }
@@ -1706,8 +1819,7 @@ export class OpenFoodFactsService {
     });
 
     if (isProductEnvelope(data)) {
-      // status:0 = barcode not found in any contributor record, the HTTP 200 form of the 404.
-      return data.status === 0 ? null : data.product;
+      return data.status === 0 ? productMiss(barcode, data) : data.product;
     }
     throw malformedEnvelope('product lookup', 'status 1 with a product object, or status 0', {
       barcode,
@@ -1795,6 +1907,7 @@ export class OpenFoodFactsService {
    *   /api/v2/search, which filters on them, serves a tag-only search through `TAG_SEARCH_MAX_PAGE`
    *   only.
    * - `facets` present: 2.x the same way, so one answer holds the rows, the total, and the counts.
+   * - `facet_filter` present: only the text index can match its own stored keys verbatim.
    *   Neither /api/v2/search nor the mirror counts matches by grade.
    * - `query`, `nutrient_filters`, or both, every tag value confirmed (`tags_confirmed`): the local
    *   mirror, when its last full load indexed all requested fields and it reads the query as 2.x
@@ -1840,7 +1953,9 @@ export class OpenFoodFactsService {
   ): Promise<SearchOutcome> {
     // Only the text index answers these. `ingredients_tag` is a string or an array; either one empty
     // is no filter.
-    const indexOnly = Boolean(params.ingredients_tag?.length || params.facets?.length);
+    const indexOnly = Boolean(
+      params.ingredients_tag?.length || params.facets?.length || params.facet_filter,
+    );
     if (params.query || params.nutrient_filters?.length || indexOnly) {
       if (params.tags_confirmed) {
         const mirrored = indexOnly ? undefined : await this.searchProductsOnMirror(params, ctx);
@@ -1897,6 +2012,7 @@ export class OpenFoodFactsService {
     const indexes = async (store: MirrorStore) =>
       (!greenScore || (await indexesGreenScore(store))) &&
       (!brand || (await indexesBrandKeys(store))) &&
+      (!(params.store || params.packager_code) || (await indexesStoresAndPackagers(store))) &&
       (!(search.text || params.origins_tag?.length) || (await indexesNamesAndOrigins(store))) &&
       (!(search.nutrients || ingredientsState) || (await indexesTextSearch(store)));
     if (search.page * search.pageSize > MIRROR_SEARCH_RESULT_WINDOW) {
@@ -1913,9 +2029,10 @@ export class OpenFoodFactsService {
     const constrained = constrainedNutrients(search.nutrients);
     // A builder projection of the live v2 fields, as a live search row is, plus the stored values
     // each constrained nutrient was compared against.
+    const fields = new Set(searchFields(params));
     const rows = served.value.docs.map(
       (doc): RawSearchProduct & Pick<SearchRow, 'indexed_nutriments'> => ({
-        ...(projectDoc(doc, SEARCH_FIELD_SET) as RawSearchProduct),
+        ...(projectDoc(doc, fields) as RawSearchProduct),
         ...(constrained.length > 0 && {
           indexed_nutriments: pickIndexedNutriments(
             doc.nutriments as RawNutriments | undefined,
@@ -1984,7 +2101,7 @@ export class OpenFoodFactsService {
 
   /**
    * Text search via search.openfoodfacts.org (search-a-licious 2.x). Serves every search carrying a
-   * query, nutrient constraints, an ingredient filter, or facets that the mirror does not (see
+   * query, nutrient constraints, an ingredient filter, facet_filter or facets that the mirror does not (see
    * `searchProducts`), and a tag-only search after a live HTTP 503, with or without tag filters: the
    * filters are ANDed into the Lucene `q` as hard clauses. Words can affect the default ranking
    * without narrowing matches (see `buildTextSearchQuery`). Every row the index returns is a match, so the
@@ -2019,6 +2136,7 @@ export class OpenFoodFactsService {
     const pageData = { page, page_size: pageSize };
     const sortBy = params.sort_by ?? (params.query ? undefined : 'popularity_key');
     const facets = params.facets ?? [];
+    const allergies = searchesAllergies(params);
     let asked = false;
     let indexDate: Promise<string | undefined> | undefined;
     const result = await retryRead(
@@ -2029,17 +2147,18 @@ export class OpenFoodFactsService {
           langs: TEXT_SEARCH_LANGS,
           // A constrained search also asks for the index's nutrient map, so each row can show the
           // values the constraint matched; the constrained keys are picked from it below.
-          fields:
-            constrained.length > 0
-              ? [...TEXT_SEARCH_RESULT_FIELDS, 'nutriments']
-              : TEXT_SEARCH_RESULT_FIELDS,
+          fields: [
+            ...TEXT_SEARCH_RESULT_FIELDS,
+            ...(allergies ? ['allergens', 'traces'] : []),
+            ...(constrained.length > 0 ? ['nutriments'] : []),
+          ],
           page,
           page_size: pageSize,
           // search-a-licious sorts on a bare field name ascending and on a `-` prefix descending,
           // and rejects an unknown field with HTTP 422. /api/v2/search reads the same bare value
           // as descending, so the prefix keeps one enum value meaning one thing on both paths.
           ...(sortBy && { sort_by: `-${sortBy}` }),
-          ...(facets.length > 0 && { facets: facets.map((name) => TEXT_FACETS[name].field) }),
+          ...(facets.length > 0 && { facets: facets.map(facetField) }),
         };
 
         ctx.log.debug('Text-searching products', { query: params.query, q: body.q });
@@ -2096,6 +2215,10 @@ export class OpenFoodFactsService {
           const brands = brandsText(hit.brands);
           return {
             code: hit.code,
+            ...(hit.obsolete !== undefined && { obsolete: hit.obsolete }),
+            ...(hit.obsolete_since_date !== undefined && {
+              obsolete_since_date: hit.obsolete_since_date,
+            }),
             ...(hit.product_name !== undefined && { product_name: hit.product_name }),
             ...(brands !== undefined && { brands }),
             ...(hit.quantity !== undefined && { quantity: hit.quantity }),
@@ -2105,6 +2228,8 @@ export class OpenFoodFactsService {
               ecoscore_grade: hit.environmental_score_grade,
             }),
             ...(hit.categories !== undefined && { categories_tags: hit.categories }),
+            ...(allergies && hit.allergens && { allergens_tags: hit.allergens }),
+            ...(allergies && hit.traces && { traces_tags: hit.traces }),
             ...(hit.completeness !== undefined && { completeness: hit.completeness }),
             ...(hit.last_modified_t !== undefined && { last_modified_t: hit.last_modified_t }),
             ...(hit.created_t !== undefined && { created_t: hit.created_t }),
@@ -2229,7 +2354,7 @@ export class OpenFoodFactsService {
 
   /**
    * Tag-only search via /api/v2/search — structured tag filtering for requests carrying no text
-   * query, nutrient constraints, ingredient filter, or facets. Those route through
+   * query, nutrient constraints, ingredient filter, facet_filter or facets. Those route through
    * searchProductsByText instead, which folds the tag filters into the Lucene `q`.
    */
   private async searchProductsByTags(
@@ -2389,9 +2514,11 @@ export class OpenFoodFactsService {
       if (value) url.searchParams.set(param, value);
     };
 
-    url.searchParams.set('fields', SEARCH_FIELDS.join(','));
+    url.searchParams.set('fields', searchFields(params).join(','));
     setTags('categories_tags', anyOf(params.categories_tag));
     setTags('brands_tags', anyOf(params.brands_tag));
+    if (params.store) setTags('stores_tags', anyOf(storeSpellings(params.store)));
+    setTags('emb_codes_tags', anyOf(params.packager_code));
     setTags('labels_tags', tagList([params.labels_tag ?? []].flat().map(anyOf)));
     setTags('origins_tags', tagList([params.origins_tag ?? []].flat().map(anyOf)));
     setTags('allergens_tags', tagList([anyOf(params.allergens_tag)], params.exclude_allergens));

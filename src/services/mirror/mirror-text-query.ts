@@ -33,7 +33,9 @@ export function holdsQueryWord(text: string): boolean {
 
 /** The words sent to the text index, in order and with repetitions. A lone symbol travels separately. */
 export function queryWords(query: string): string[] {
-  return (query.toLowerCase().match(ANALYZER_WORD) ?? []).filter(holdsQueryWord);
+  // Normalize pasted marks before splitting. U+02BC is itself a Unicode letter.
+  const text = query.toLowerCase().replace(/[‘ʼ]/gu, "'");
+  return (text.match(ANALYZER_WORD) ?? []).filter(holdsQueryWord);
 }
 
 /** Split a joined word only to detect uncertain matches, never to construct a query. */
@@ -51,12 +53,14 @@ const APOSTROPHE_RULES = [
   ['ca', /^[dlmnst]['’]/u],
   ['ga', /^[dmb]['’]/u],
   ['en', /['’]s$/u],
-  ['tr', /['’].*/u],
 ] as const;
 
 /** Shared with the name index. The extra main-only stream has no upstream stop list. */
 export const APOSTROPHE_FILTERS: ReadonlyMap<string, RegExp> = new Map<string, RegExp>([
   ...APOSTROPHE_RULES,
+  // Turkish suffix removal belongs to name analysis only. Dropping O'Brien as Turkish
+  // "o" would let unrelated potatoes outrank every Potatoes O'Brien on the mirror.
+  ['tr', /['’].*/u],
   ['pl', /^[dl]['’]/u],
 ]);
 
@@ -78,6 +82,21 @@ function optionalWord(word: string): boolean {
       apostropheStops.some(
         ({ pattern, stops }) => pattern.test(word) && stops.has(word.replace(pattern, '')),
       ))
+  );
+}
+
+const turkishStops: ReadonlySet<string> = new Set(
+  ANALYZER_STOP_WORDS.tr.split(/\s+/).filter(Boolean),
+);
+
+/**
+ * Whether the text index can leave a word out beside another clause: an optional word, or one its
+ * Turkish analyzer cuts at the apostrophe to a stop word (`o'brien`, `de'longhi`, `ben's`). The
+ * mirror requires those names, so only a query sent to the index asks this.
+ */
+export function optionalOnTextIndex(word: string): boolean {
+  return (
+    optionalWord(word) || (/['’]/u.test(word) && turkishStops.has(word.replace(/['’].*/u, '')))
   );
 }
 

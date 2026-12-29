@@ -55,6 +55,7 @@ import {
   BRAND_KEY_RECORD_VERSION,
   GREEN_SCORE_RECORD_VERSION,
   NAMES_AND_ORIGINS_RECORD_VERSION,
+  STORE_AND_PACKAGER_RECORD_VERSION,
   TEXT_SEARCH_RECORD_VERSION,
 } from './record-builder.js';
 
@@ -488,6 +489,12 @@ export async function indexesTextSearch(store: MirrorStore): Promise<boolean> {
 export async function indexesNamesAndOrigins(store: MirrorStore): Promise<boolean> {
   const load = readMirrorLoad(await store.raw());
   return load !== undefined && load.recordVersion >= NAMES_AND_ORIGINS_RECORD_VERSION;
+}
+
+/** A mixed reload still lacks store and packager postings for some products. */
+export async function indexesStoresAndPackagers(store: MirrorStore): Promise<boolean> {
+  const load = readMirrorLoad(await store.raw());
+  return load !== undefined && load.recordVersion >= STORE_AND_PACKAGER_RECORD_VERSION;
 }
 
 /** What `mirror:status` and `mirror:verify` print. */

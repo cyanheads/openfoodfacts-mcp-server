@@ -185,6 +185,209 @@ describe('off_get_product', () => {
     ctx = createToolContext();
   });
 
+  it('keeps a grade-only read narrow even on a product with a score', async () => {
+    mockGetProductFields.mockResolvedValue(liveRead({ nutriscore_grade: 'b' }));
+    const result = await runToolContract(offGetProductTool, {
+      barcode: '3560070910366',
+      fields: ['nutriscore_grade'],
+    });
+    expect(mockGetProductFields.mock.calls[0]?.[1]).toBe(
+      'nutriscore_grade,obsolete,obsolete_since_date',
+    );
+    expect(result.structuredContent).toEqual({
+      barcode: '3560070910366',
+      requested_fields: ['nutriscore_grade', 'taken_off_market', 'taken_off_market_since'],
+      source: 'off_api',
+      product: { nutriscore_grade: 'b' },
+    });
+    expect(contractText(result)).toContain('**Scores:** Nutri-Score: b');
+  });
+
+  describe('Nutri-Score components and data quality', () => {
+    const barcode = '5449000000996';
+    const components = {
+      negative: [
+        { id: 'non_nutritive_sweeteners', points: 0, points_max: 4, value: 0, unit: 'number' },
+        { id: '*sugars*', points: 9, points_max: 10, value: 10.9, unit: 'g' },
+      ],
+      positive: [{ id: 'fiber', points: 0, points_max: 5, value: null, unit: 'g' }],
+    };
+
+    it('combines subsets, deduplicates dependencies and preserves zero and unavailable values', async () => {
+      mockGetProductFields.mockResolvedValue(
+        liveRead({
+          nutriscore_grade: 'e',
+          nutriscore_score: 12,
+          nutriscore_data: {
+            components,
+            is_beverage: 1,
+            count_proteins: 0,
+            count_proteins_reason: '*reason*',
+          },
+          data_quality_errors_tags: ['en:*error*'],
+          data_quality_warnings_tags: ['en:warning', 'en:*error*'],
+          data_quality_tags: ['en:other', 'en:warning'],
+        }),
+      );
+      const result = await runToolContract(offGetProductTool, {
+        barcode,
+        fields: [
+          'nutriscore_components',
+          'data_quality_tags',
+          'nutriscore_components',
+          'nova_markers',
+        ],
+      });
+      expect(mockGetProductFields.mock.calls[0]?.[1]).toBe(
+        'nutriscore_data,data_quality_tags,nova_groups_markers,nutriscore_score,nutriscore_grade,data_quality_errors_tags,data_quality_warnings_tags,nova_group,obsolete,obsolete_since_date',
+      );
+      expect(result.structuredContent).toEqual({
+        barcode,
+        source: 'off_api',
+        requested_fields: [
+          'nutriscore_components',
+          'data_quality_tags',
+          'nova_markers',
+          'nutriscore_score',
+          'nutriscore_grade',
+          'data_quality_errors_tags',
+          'data_quality_warnings_tags',
+          'nova_group',
+          'taken_off_market',
+          'taken_off_market_since',
+        ],
+        product: {
+          nutriscore_grade: 'e',
+          nutriscore_score: 12,
+          nutriscore_components: {
+            graded_as: 'beverage',
+            proteins_counted: false,
+            proteins_reason: '*reason*',
+            negative: components.negative,
+            positive: [{ id: 'fiber', points: 0, points_max: 5, unit: 'g' }],
+          },
+          data_quality_errors_tags: ['en:*error*'],
+          data_quality_warnings_tags: ['en:warning', 'en:*error*'],
+          data_quality_tags: ['en:other', 'en:warning'],
+        },
+      });
+      const text = contractText(result);
+      expect(text).toContain('graded as beverage');
+      expect(text).toContain('non_nutritive_sweeteners: 0 number (0/4 points)');
+      expect(text).toContain('\\*sugars\\*: 10.9 g (9/10 points)');
+      expect(text).toContain('fiber: unavailable g (0/5 points)');
+      expect(text).toContain('Proteins counted: no');
+      expect(text).toContain('\\*reason\\*');
+      expect(text).toContain(
+        '**Data quality errors:** en:\\*error\\*\n**Data quality warnings:** en:warning\n**Data quality tags:** en:other',
+      );
+      expect(text.match(/en:/g)).toHaveLength(3);
+    });
+
+    it.each([
+      [{ is_cheese: '1' }, 'cheese'],
+      [{ is_beverage: 1, is_water: true }, 'water'],
+      [{ is_fat_oil_nuts_seeds: true }, 'fat_oil_nuts_seeds'],
+      [{ is_red_meat_product: 1 }, 'red_meat'],
+      [
+        {
+          is_red_meat_product: 0,
+          is_cheese: '0',
+          is_beverage: false,
+          is_water: 0,
+          is_fat_oil_nuts_seeds: 0,
+        },
+        'general',
+      ],
+      // Product Opener serves a flag that Perl evaluated to false as an empty string.
+      [
+        {
+          is_red_meat_product: 0,
+          is_cheese: '',
+          is_beverage: 0,
+          is_water: 0,
+          is_fat_oil_nuts_seeds: 0,
+        },
+        'general',
+      ],
+      [{ is_water: 0 }, undefined],
+    ] as const)('interprets flags %o on a full read', async (flags, kind) => {
+      mockGetProduct.mockResolvedValue(
+        liveRead({
+          nutriscore_score: 0,
+          nutriscore_data: { components, ...flags, count_proteins: '1' },
+        }),
+      );
+      const result = await runToolContract(offGetProductTool, { barcode });
+      expect(result.structuredContent).toMatchObject({
+        product: { nutriscore_components: { proteins_counted: true } },
+      });
+      expect(result.structuredContent).not.toHaveProperty(
+        'product.nutriscore_components.proteins_reason',
+      );
+      if (kind) {
+        expect(result.structuredContent).toHaveProperty(
+          'product.nutriscore_components.graded_as',
+          kind,
+        );
+        expect(contractText(result)).toContain(`graded as ${kind}`);
+      } else {
+        expect(result.structuredContent).not.toHaveProperty(
+          'product.nutriscore_components.graded_as',
+        );
+        expect(contractText(result)).not.toContain('graded as');
+      }
+    });
+
+    it.each([
+      { nutriscore_data: { components } },
+      {
+        nutriscore_grade: 'not-applicable',
+        nutriscore_data: { nutriscore_not_applicable_for_category: 1 },
+      },
+      { nutriscore_score: 0, nutriscore_data: {} },
+    ])('omits an uncomputed or missing breakdown %o', async (product) => {
+      mockGetProduct.mockResolvedValue(liveRead(product));
+      const result = await runToolContract(offGetProductTool, { barcode });
+      expect(result.structuredContent).not.toHaveProperty('product.nutriscore_components');
+      expect(contractText(result)).not.toContain('Nutri-Score components');
+    });
+
+    it.each(['data_quality_errors_tags', 'data_quality_warnings_tags'] as const)(
+      'requests %s alone',
+      async (field) => {
+        mockGetProductFields.mockResolvedValue(liveRead({ [field]: [] }));
+        const result = await runToolContract(offGetProductTool, { barcode, fields: [field] });
+        expect(mockGetProductFields.mock.calls[0]?.[1]).toBe(
+          `${field},obsolete,obsolete_since_date`,
+        );
+        expect(result.structuredContent).toEqual({
+          barcode,
+          source: 'off_api',
+          requested_fields: [field, 'taken_off_market', 'taken_off_market_since'],
+          product: { [field]: [] },
+        });
+        expect(contractText(result)).toContain('None reported');
+      },
+    );
+
+    it('keeps empty aggregate and errors apart from missing warnings', async () => {
+      mockGetProduct.mockResolvedValue(
+        liveRead({ data_quality_tags: [], data_quality_errors_tags: [] }),
+      );
+      const result = await runToolContract(offGetProductTool, { barcode });
+      expect(result.structuredContent).toEqual({
+        barcode,
+        source: 'off_api',
+        product: { data_quality_tags: [], data_quality_errors_tags: [] },
+      });
+      expect(contractText(result)).toContain(
+        '**Data quality errors:** None reported\n**Data quality tags:** None reported',
+      );
+      expect(contractText(result)).not.toContain('Data quality warnings');
+    });
+  });
+
   // ── error contract assertions ──────────────────────────────────────────────
 
   it('throws ctx.fail("not_found") with the declared reason for status:0 barcodes', async () => {
@@ -324,7 +527,9 @@ describe('off_get_product', () => {
     // getProductFields must have been called, not getProduct
     expect(mockGetProductFields).toHaveBeenCalledOnce();
     expect(mockGetProduct).not.toHaveBeenCalled();
-    expect(mockGetProductFields.mock.calls[0]?.[1]).toBe('product_name,nutriscore_grade');
+    expect(mockGetProductFields.mock.calls[0]?.[1]).toBe(
+      'product_name,nutriscore_grade,obsolete,obsolete_since_date',
+    );
   });
 
   it('handles sparse upstream payload without fabricating values', async () => {
@@ -437,7 +642,9 @@ describe('off_get_product', () => {
 
     expect(mockGetProductFields).toHaveBeenCalledOnce();
     expect(mockGetProductFields.mock.calls[0]?.[0]).toBe('1234567890123');
-    expect(mockGetProductFields.mock.calls[0]?.[1]).toBe('nutriscore_grade,nova_group');
+    expect(mockGetProductFields.mock.calls[0]?.[1]).toBe(
+      'nutriscore_grade,nova_group,obsolete,obsolete_since_date',
+    );
     expect(mockGetProduct).not.toHaveBeenCalled();
   });
 
@@ -479,7 +686,13 @@ describe('off_get_product', () => {
       ctx,
     );
 
-    expect(result.requested_fields).toEqual(['product_name', 'brands', 'nutriscore_grade']);
+    expect(result.requested_fields).toEqual([
+      'product_name',
+      'brands',
+      'nutriscore_grade',
+      'taken_off_market',
+      'taken_off_market_since',
+    ]);
   });
 
   it('omits requested_fields for a full request (no fields subset)', async () => {
@@ -702,7 +915,7 @@ describe('off_get_product', () => {
     );
 
     expect(mockGetProductFields.mock.calls[0]?.[1]).toBe(
-      'serving_size,serving_quantity,serving_quantity_unit',
+      'serving_size,serving_quantity,serving_quantity_unit,obsolete,obsolete_since_date',
     );
   });
 
@@ -727,7 +940,7 @@ describe('off_get_product', () => {
     );
 
     expect(mockGetProductFields.mock.calls[0]?.[1]).toBe(
-      'nutriments,serving_size,serving_quantity,serving_quantity_unit',
+      'nutriments,serving_size,serving_quantity,serving_quantity_unit,obsolete,obsolete_since_date',
     );
     expect(result.product?.serving_size).toBe('28 g');
     expect(result.product?.serving_quantity).toBe(28);
@@ -790,8 +1003,16 @@ describe('off_get_product', () => {
       ctx,
     );
 
-    expect(mockGetProductFields.mock.calls[0]?.[1]).toBe('product_name,brands,allergens_tags');
-    expect(result.requested_fields).toEqual(['product_name', 'brands', 'allergens_tags']);
+    expect(mockGetProductFields.mock.calls[0]?.[1]).toBe(
+      'product_name,brands,allergens_tags,obsolete,obsolete_since_date',
+    );
+    expect(result.requested_fields).toEqual([
+      'product_name',
+      'brands',
+      'allergens_tags',
+      'taken_off_market',
+      'taken_off_market_since',
+    ]);
   });
 
   it('leaves serving_size alone, since it claims nothing about a quantity', async () => {
@@ -802,7 +1023,9 @@ describe('off_get_product', () => {
       ctx,
     );
 
-    expect(mockGetProductFields.mock.calls[0]?.[1]).toBe('serving_size');
+    expect(mockGetProductFields.mock.calls[0]?.[1]).toBe(
+      'serving_size,obsolete,obsolete_since_date',
+    );
     expect(firstText(offGetProductTool.format!(result))).toContain('**Serving size:** 28 g\n');
   });
 
@@ -817,7 +1040,7 @@ describe('off_get_product', () => {
     );
 
     expect(mockGetProductFields.mock.calls[0]?.[1]).toBe(
-      'serving_quantity_unit,serving_quantity,serving_size',
+      'serving_quantity_unit,serving_quantity,serving_size,obsolete,obsolete_since_date',
     );
   });
 
@@ -838,7 +1061,7 @@ describe('off_get_product', () => {
     });
 
     expect(mockGetProductFields.mock.calls[0]?.[1]).toBe(
-      'serving_quantity,serving_size,serving_quantity_unit',
+      'serving_quantity,serving_size,serving_quantity_unit,obsolete,obsolete_since_date',
     );
     expect(result.structuredContent).toEqual({
       barcode: '0049000042566',
@@ -847,7 +1070,13 @@ describe('off_get_product', () => {
         serving_quantity: 354.882,
         serving_quantity_unit: 'ml',
       },
-      requested_fields: ['serving_quantity', 'serving_size', 'serving_quantity_unit'],
+      requested_fields: [
+        'serving_quantity',
+        'serving_size',
+        'serving_quantity_unit',
+        'taken_off_market',
+        'taken_off_market_since',
+      ],
       source: 'off_api',
     });
     const text = contractText(result);
@@ -1087,8 +1316,14 @@ describe('off_get_product', () => {
       ctx,
     );
 
-    expect(mockGetProductFields.mock.calls[0]?.[1]).toBe('traces_tags');
-    expect(result.requested_fields).toEqual(['traces_tags']);
+    expect(mockGetProductFields.mock.calls[0]?.[1]).toBe(
+      'traces_tags,obsolete,obsolete_since_date',
+    );
+    expect(result.requested_fields).toEqual([
+      'traces_tags',
+      'taken_off_market',
+      'taken_off_market_since',
+    ]);
     expect(Object.keys(result.product)).toEqual(['traces_tags']);
   });
 
@@ -1108,6 +1343,24 @@ describe('off_get_product', () => {
     expect(text).not.toContain('undefined');
     expect(text).not.toContain('Ingredients analysis:');
     expect(text).not.toContain('Countries sold in:');
+  });
+
+  it('returns every packager and store tag on selected and full reads', async () => {
+    const tags = {
+      stores_tags: ['Lidl', 'Magasins U'],
+      emb_codes_tags: ['fr-38-409-001-ec', 'emb-38409b'],
+    };
+    mockGetProduct.mockResolvedValue(liveRead(tags));
+    mockGetProductFields.mockResolvedValue(liveRead(tags));
+    for (const input of [
+      { barcode: '3350030149550' },
+      { barcode: '3350030149550', fields: ['stores_tags', 'emb_codes_tags'] },
+    ] satisfies z.input<typeof offGetProductTool.input>[]) {
+      const result = await runToolContract(offGetProductTool, input);
+      expect(result.structuredContent).toMatchObject({ product: tags });
+      for (const tag of Object.values(tags).flat())
+        expect(JSON.stringify(result.content)).toContain(tag);
+    }
   });
 
   it('leaves allergens_tags and origins_tags unchanged in shape and rendering', async () => {
@@ -1536,11 +1789,13 @@ describe('off_get_product', () => {
         barcode: '5449000000996',
         fields: ['nova_group'],
       });
-      expect(mockGetProductFields.mock.calls[0]?.[1]).toBe('nova_group');
+      expect(mockGetProductFields.mock.calls[0]?.[1]).toBe(
+        'nova_group,obsolete,obsolete_since_date',
+      );
       expect(result.structuredContent).toEqual({
         barcode: '5449000000996',
         source: 'off_api',
-        requested_fields: ['nova_group'],
+        requested_fields: ['nova_group', 'taken_off_market', 'taken_off_market_since'],
         product: { nova_group: 4 },
       });
       expect(contractText(result)).toContain('**Scores:** NOVA: 4');
@@ -1592,9 +1847,16 @@ describe('off_get_product', () => {
         barcode,
         fields: ['nova_markers', 'nova_markers'],
       });
-      expect(mockGetProductFields.mock.calls[0]?.[1]).toBe('nova_groups_markers,nova_group');
+      expect(mockGetProductFields.mock.calls[0]?.[1]).toBe(
+        'nova_groups_markers,nova_group,obsolete,obsolete_since_date',
+      );
       expect(result.structuredContent).toMatchObject({
-        requested_fields: ['nova_markers', 'nova_group'],
+        requested_fields: [
+          'nova_markers',
+          'nova_group',
+          'taken_off_market',
+          'taken_off_market_since',
+        ],
         product: { nova_group: group, nova_markers: [{ group, source, tag }] },
       });
       expect(contractText(result)).toContain(`- Group ${group}: ${source} — ${tag}`);
@@ -1681,7 +1943,9 @@ describe('off_get_product', () => {
         expect(result.structuredContent).toEqual({
           ...input,
           source: 'off_api',
-          ...(mode === 'subset' && { requested_fields: ['ingredients'] }),
+          ...(mode === 'subset' && {
+            requested_fields: ['ingredients', 'taken_off_market', 'taken_off_market_since'],
+          }),
           product: {
             ingredients: [
               {
@@ -1787,7 +2051,9 @@ describe('off_get_product', () => {
       const top = result.product.ingredients ?? [];
 
       // The request is unchanged — fields=ingredients already returns the whole tree upstream.
-      expect(mockGetProductFields.mock.calls[0]?.[1]).toBe('ingredients');
+      expect(mockGetProductFields.mock.calls[0]?.[1]).toBe(
+        'ingredients,obsolete,obsolete_since_date',
+      );
       // The top-level list keeps its length and order.
       expect(top).toHaveLength(13);
       expect(top[0]?.id).toBe('en:cereal');
@@ -2074,11 +2340,18 @@ describe('off_get_product', () => {
         fields: ['ingredients_text_languages'],
       });
 
-      expect(mockGetProductFields.mock.calls[0]?.[1]).toBe('ingredients_text_languages,lang');
+      expect(mockGetProductFields.mock.calls[0]?.[1]).toBe(
+        'ingredients_text_languages,lang,obsolete,obsolete_since_date',
+      );
       expect(result.structuredContent).toEqual({
         barcode: NUTELLA,
         product: { lang: 'en', ingredients_text_languages: languages },
-        requested_fields: ['ingredients_text_languages', 'lang'],
+        requested_fields: [
+          'ingredients_text_languages',
+          'lang',
+          'taken_off_market',
+          'taken_off_market_since',
+        ],
         source: 'off_api',
       });
       const text = contractText(result);
@@ -2179,11 +2452,18 @@ describe('off_get_product', () => {
         fields: ['ingredients_text'],
       });
 
-      expect(mockGetProductFields.mock.calls[0]?.[1]).toBe('ingredients_text,lang');
+      expect(mockGetProductFields.mock.calls[0]?.[1]).toBe(
+        'ingredients_text,lang,obsolete,obsolete_since_date',
+      );
       expect(result.structuredContent).toEqual({
         barcode: NUTELLA,
         product: { lang: 'en', ingredients_text: 'sugar, palm oil' },
-        requested_fields: ['ingredients_text', 'lang'],
+        requested_fields: [
+          'ingredients_text',
+          'lang',
+          'taken_off_market',
+          'taken_off_market_since',
+        ],
         source: 'off_api',
       });
       expect(contractText(result).split('\n')).toContain('**Main language:** en');
@@ -2749,12 +3029,16 @@ describe('off_get_product', () => {
           fields: [field],
         });
 
-        expect(mockGetProductFields.mock.calls[0]?.[1]).toBe(`${field},${grade}`);
+        expect(mockGetProductFields.mock.calls[0]?.[1]).toBe(
+          `${field},${grade},obsolete,obsolete_since_date`,
+        );
         expect(result.structuredContent).toMatchObject({
           product: record,
-          requested_fields: [field, grade],
+          requested_fields: [field, grade, 'taken_off_market', 'taken_off_market_since'],
         });
-        expect(contractText(result)).toContain(`**Requested fields:** ${field}, ${grade} —`);
+        expect(contractText(result)).toContain(
+          `**Requested fields:** ${field}, ${grade}, taken_off_market, taken_off_market_since —`,
+        );
         expect(scoresLine(result)).toBe(`**Scores:** ${shown}`);
       },
     );
@@ -3922,7 +4206,7 @@ describe('off_get_product', () => {
       '*Data: Open Food Facts (ODbL 1.0) — crowd-sourced. Missing fields = not yet entered.*';
     const LIVE_SOURCE = '**Source:** off_api (Open Food Facts)';
     const MIRROR_SOURCE = `**Source:** off_mirror (this server's local copy of the Open Food Facts export, as of ${MIRROR_AS_OF})`;
-    const MIRROR_NOTE = `This product comes from this server's local copy of the Open Food Facts export, not the live database: the copy reflects contributor edits through ${MIRROR_AS_OF}, so a later one is not; computed values (Nutri-Score, NOVA group, Green-Score, nutrient levels, estimated nutrients, parsed ingredients and their analysis, additives, allergens and traces, completeness, data-quality tags) are as of the record's last edit or the copy's last full reload (about every 30 days), whichever is later; and a product removed since that reload can still be shown.`;
+    const MIRROR_NOTE = `This product comes from this server's local copy of the Open Food Facts export, not the live database: the copy reflects contributor edits through ${MIRROR_AS_OF}, so a later one is not; computed values (Nutri-Score, NOVA group, Green-Score, nutrient levels, estimated nutrients, parsed ingredients and their analysis, additives, allergens and traces, completeness, data-quality tags) are as of the record's last edit or the copy's last full reload (about every 30 days), whichever is later; and a product removed, taken off the market or moved to a sister database since that reload can still be shown.`;
 
     it('marks a live read off_api on both surfaces, with no as-of time or freshness note', async () => {
       mockGetProduct.mockResolvedValue(liveRead(NUTELLA));
@@ -3988,7 +4272,7 @@ describe('off_get_product', () => {
       expect(result.structuredContent).toEqual({
         barcode: BARCODE,
         product: { product_name: 'Nutella' },
-        requested_fields: ['product_name'],
+        requested_fields: ['product_name', 'taken_off_market', 'taken_off_market_since'],
         source: 'off_mirror',
         mirror_as_of: MIRROR_AS_OF,
         mirror_snapshot: MIRROR_NOTE,
@@ -4242,8 +4526,14 @@ describe('off_get_product', () => {
         'serving_quantity',
         'serving_quantity_unit',
       ];
-      expect(mockGetProductFields.mock.calls[0]?.[1]).toBe(fetched.join(','));
-      expect(result.requested_fields).toEqual(fetched);
+      expect(mockGetProductFields.mock.calls[0]?.[1]).toBe(
+        [...fetched, 'obsolete', 'obsolete_since_date'].join(','),
+      );
+      expect(result.requested_fields).toEqual([
+        ...fetched,
+        'taken_off_market',
+        'taken_off_market_since',
+      ]);
       expect(result.product.nutrient_levels).toEqual({ basis: 'as_sold', fat: 'low' });
     });
 
@@ -4255,11 +4545,13 @@ describe('off_get_product', () => {
         fields: ['generic_name'],
       });
 
-      expect(mockGetProductFields.mock.calls[0]?.[1]).toBe('generic_name');
+      expect(mockGetProductFields.mock.calls[0]?.[1]).toBe(
+        'generic_name,obsolete,obsolete_since_date',
+      );
       expect(result.structuredContent).toEqual({
         barcode: '0030000010402',
         product: { generic_name: 'Rolled oats' },
-        requested_fields: ['generic_name'],
+        requested_fields: ['generic_name', 'taken_off_market', 'taken_off_market_since'],
         source: 'off_api',
       });
       expect(contractText(result).split('\n')).toContain('**Generic name:** Rolled oats');
@@ -4275,7 +4567,7 @@ describe('off_get_product', () => {
 
       const text = contractText(result);
       expect(text).toContain(
-        '**Requested fields:** product_name — sections outside this subset were not requested (not missing from Open Food Facts).',
+        '**Requested fields:** product_name, taken_off_market, taken_off_market_since — sections outside this subset were not requested (not missing from Open Food Facts).',
       );
       expect(text).not.toContain('Generic name');
       expect(text).not.toContain('Nutrient levels');
@@ -4297,6 +4589,7 @@ describe('off_get_product', () => {
         'ingredients_analysis_tags',
         'nutriscore_grade',
         'nutriscore_score',
+        'nutriscore_components',
         'nova_group',
         'nova_markers',
         'ecoscore_grade',
@@ -4310,12 +4603,18 @@ describe('off_get_product', () => {
         'labels_tags',
         'packaging_tags',
         'origins_tags',
+        'stores_tags',
+        'emb_codes_tags',
         'countries_tags',
         'image_url',
         'image_ingredients_url',
         'image_nutrition_url',
         'completeness',
         'data_quality_tags',
+        'data_quality_errors_tags',
+        'data_quality_warnings_tags',
+        'taken_off_market',
+        'taken_off_market_since',
         'last_modified',
         'created',
       ]);
@@ -4365,8 +4664,14 @@ describe('off_get_product', () => {
         ctx,
       );
 
-      expect(mockGetProductFields.mock.calls[0]?.[1]).toBe('last_modified_t');
-      expect(result.requested_fields).toEqual(['last_modified']);
+      expect(mockGetProductFields.mock.calls[0]?.[1]).toBe(
+        'last_modified_t,obsolete,obsolete_since_date',
+      );
+      expect(result.requested_fields).toEqual([
+        'last_modified',
+        'taken_off_market',
+        'taken_off_market_since',
+      ]);
       expect(result.product).toStrictEqual({ last_modified: LAST_MODIFIED });
     });
 
@@ -4382,9 +4687,15 @@ describe('off_get_product', () => {
       );
 
       expect(mockGetProductFields.mock.calls[0]?.[1]).toBe(
-        'created_t,product_name,last_modified_t',
+        'created_t,product_name,last_modified_t,obsolete,obsolete_since_date',
       );
-      expect(result.requested_fields).toEqual(['created', 'product_name', 'last_modified']);
+      expect(result.requested_fields).toEqual([
+        'created',
+        'product_name',
+        'last_modified',
+        'taken_off_market',
+        'taken_off_market_since',
+      ]);
     });
 
     it('refuses the upstream names as field values', () => {

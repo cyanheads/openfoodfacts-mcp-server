@@ -3,7 +3,7 @@
   "shape": "per_100ml",
   "code": "0008017310112",
   "capturedAt": "2026-11-24T07:48:05.000Z",
-  "request": "/api/v2/product/0008017310112.json?fields=product_name,generic_name,brands,quantity,lang,ingredients_text,ingredients_text_languages,ingredients,allergens_tags,traces_tags,additives_tags,ingredients_analysis_tags,nutriscore_grade,nutriscore_score,nova_group,nova_groups_markers,ecoscore_grade,ecoscore_score,nutrient_levels,nutriments,serving_size,serving_quantity,serving_quantity_unit,categories_tags,labels_tags,packaging_tags,origins_tags,countries_tags,image_url,image_ingredients_url,image_nutrition_url,completeness,data_quality_tags,code,last_modified_t,created_t",
+  "request": "/api/v2/product/0008017310112.json?fields=product_name,generic_name,brands,quantity,lang,ingredients_text,ingredients_text_languages,ingredients,allergens_tags,traces_tags,additives_tags,ingredients_analysis_tags,nutriscore_grade,nutriscore_score,nutriscore_data,nova_group,nova_groups_markers,ecoscore_grade,ecoscore_score,nutrient_levels,nutriments,serving_size,serving_quantity,serving_quantity_unit,categories_tags,labels_tags,packaging_tags,origins_tags,stores_tags,emb_codes_tags,countries_tags,image_url,image_ingredients_url,image_nutrition_url,completeness,data_quality_tags,data_quality_errors_tags,data_quality_warnings_tags,obsolete,obsolete_since_date,code,last_modified_t,created_t",
   "lineSource": "openfoodfacts-products.jsonl.gz (ETag ad2fd53245eaf2e7428201ea1b72132a-797, Last-Modified 2026-11-01T05:24:25Z)",
   "line": {
     "_id": "0008017310112",
@@ -1249,6 +1249,9 @@
       "completeness": 0.7875,
       "countries_tags": ["en:france"],
       "created_t": 1516042889,
+      "data_quality_errors_tags": [
+        "en:nutrition-packaging-as-sold-serving-energy-value-in-kcal-does-not-match-value-computed-from-other-nutrients"
+      ],
       "data_quality_tags": [
         "en:photo-and-data-to-be-checked-by-an-experienced-contributor",
         "en:ingredients-fr-photo-selected",
@@ -1284,8 +1287,24 @@
         "en:environmental-score-production-system-no-label",
         "en:nutrition-packaging-as-sold-serving-energy-value-in-kcal-does-not-match-value-computed-from-other-nutrients"
       ],
+      "data_quality_warnings_tags": [
+        "en:nutrition-packaging-as-sold-serving-energy-value-in-kcal-may-not-match-value-computed-from-other-nutrients",
+        "en:nutrition-energy-value-in-kcal-does-not-match-value-in-kj",
+        "en:nutrition-value-over-3911-energy",
+        "en:nutrition-value-over-105-alcohol",
+        "en:nutrition-energy-value-in-kcal-does-not-match-value-computed-from-other-nutrients",
+        "en:nutrition-energy-value-in-kcal-may-not-match-value-computed-from-other-nutrients",
+        "en:nutrition-value-very-high-for-category-energy",
+        "en:nutrition-value-very-high-for-category-carbohydrates",
+        "en:nutrition-value-very-high-for-category-sugars",
+        "en:nutrition-value-very-high-for-category-salt",
+        "en:alcohol-value-without-alcoholic-beverages-category",
+        "en:environmental-score-origins-of-ingredients-origins-are-100-percent-unknown",
+        "en:environmental-score-production-system-no-label"
+      ],
       "ecoscore_grade": "a",
       "ecoscore_score": 81,
+      "emb_codes_tags": [],
       "generic_name": "assaisonnement",
       "image_ingredients_url": "https://images.openfoodfacts.org/images/products/000/801/731/0112/ingredients_fr.11.400.jpg",
       "image_nutrition_url": "https://images.openfoodfacts.org/images/products/000/801/731/0112/nutrition_fr.7.400.jpg",
@@ -1459,6 +1478,9 @@
         "sugars_unit": "g",
         "sugars_value": 40
       },
+      "nutriscore_data": {
+        "nutriscore_not_applicable_for_category": "en:vinegars"
+      },
       "nutriscore_grade": "not-applicable",
       "nutrition_data": "on",
       "nutrition_data_per": "100ml",
@@ -1472,6 +1494,7 @@
       "serving_quantity": 5,
       "serving_quantity_unit": "ml",
       "serving_size": "5 ml",
+      "stores_tags": [],
       "traces_tags": []
     },
     "status": 1,

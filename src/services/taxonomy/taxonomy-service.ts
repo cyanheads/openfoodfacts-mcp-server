@@ -18,6 +18,7 @@ import {
 } from '@/services/openfoodfacts/openfoodfacts-service.js';
 import { untilCancelled } from '@/utils/until-cancelled.js';
 import { brandKeys } from './brand-keys.js';
+import { nameSpellings } from './name-spellings.js';
 import { streamSafeNfc } from './stream-safe.js';
 import { LANGUAGE_PREFIX, tagIdOf } from './tag-id.js';
 import { breaksLiveSearch, holdsLiveSyntax } from './tag-operators.js';
@@ -649,10 +650,7 @@ export function namesBrand(value: string): boolean {
  * The IDs `/api/v2/search` matches a brand under, any of which matches: the brand as given, which
  * Product Opener canonicalizes (a brand outside its taxonomy to that spelling under `xx:`, as newer
  * records store it), then, as `xx:<key>!`, each of the brand's keys (`brandKeys`) that spells it
- * differently, which it matches as that exact stored tag: the slug older records store a brand
- * under, and the keys of the other names its `taxonomies/brands.txt` entry lists. Live 2026-11-24
- * `Красный Октябрь` matched 16 products as given and 23 with `|xx:красный-октябрь!`. A brand that
- * keys to itself goes as given alone, the request a brand search always sent.
+ * differently, then the exact alternative spellings contributors may have typed.
  *
  * A brand that endpoint would read as syntax (`holdsLiveSyntax`) never goes as given. One led by a
  * hyphen, and one that keys to nothing, goes as its exact stored tag (`-196` → `xx:-196!`, `-` →
@@ -665,8 +663,17 @@ export function brandLiveIds(value: string): [string, ...string[]] {
   const typed = `xx:${given.replace(LANGUAGE_PREFIX, '')}!`;
   if (key === undefined) return [typed];
   if (breaksLiveSearch(given)) return [`xx:${key}!`, ...synonyms.map((other) => `xx:${other}!`)];
-  const first = holdsLiveSyntax(given) ? typed : given;
-  return [first, ...[key, ...synonyms].flatMap((id) => (id === given ? [] : [`xx:${id}!`]))];
+  if (holdsLiveSyntax(given)) return [typed, ...[key, ...synonyms].map((id) => `xx:${id}!`)];
+  const name = given.replace(LANGUAGE_PREFIX, '');
+  const ids = new Set([key, ...synonyms, ...typedBrandNames(name, [key, ...synonyms])]);
+  ids.delete(given);
+  return [given, ...Array.from(ids, (id) => `xx:${id}!`)];
+}
+
+/** A key can also occur as typed text, with spaces where the slug has hyphens. */
+function typedBrandNames(name: string, keys: readonly string[]): string[] {
+  const names = new Set([name, ...keys, ...keys.map((key) => key.replaceAll('-', ' '))]);
+  return [...names].flatMap(nameSpellings);
 }
 
 /**
@@ -693,14 +700,21 @@ function withFinalSigma(text: string, toId: (text: string) => string): [string] 
  * alone, which matches nothing rather than dropping the filter.
  */
 export function brandTextIds(value: string): [string, ...string[]] {
-  const typed = `xx:${value.trim().replace(LANGUAGE_PREFIX, '')}`;
-  const keyed = brandKeys(value).flatMap((key) =>
+  const name = value.trim().replace(LANGUAGE_PREFIX, '');
+  const typed = `xx:${name}`;
+  // Unlike a curly quote, U+02BC survives tag slugging. Keep both stored keys.
+  const keys = [...brandKeys(value)];
+  if (name.includes('ʼ')) keys.push(...brandKeys(value.replaceAll('ʼ', "'")));
+  const keyed = keys.flatMap((key) =>
     [...new Set([key, key.replace(/σ/g, 'Σ').toLowerCase()])].flatMap((spelling) => [
       spelling,
       `xx:${spelling}`,
     ]),
   );
-  return [typed, ...new Set(keyed.filter((id) => id !== typed))];
+  const ids = new Set(keyed);
+  for (const spelling of typedBrandNames(name, keys)) ids.add(`xx:${spelling}`);
+  ids.delete(typed);
+  return [typed, ...ids];
 }
 
 /**

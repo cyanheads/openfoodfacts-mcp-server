@@ -3,7 +3,7 @@
   "shape": "prepared_only",
   "code": "01723380",
   "capturedAt": "2026-11-24T07:48:24.000Z",
-  "request": "/api/v2/product/01723380.json?fields=product_name,generic_name,brands,quantity,lang,ingredients_text,ingredients_text_languages,ingredients,allergens_tags,traces_tags,additives_tags,ingredients_analysis_tags,nutriscore_grade,nutriscore_score,nova_group,nova_groups_markers,ecoscore_grade,ecoscore_score,nutrient_levels,nutriments,serving_size,serving_quantity,serving_quantity_unit,categories_tags,labels_tags,packaging_tags,origins_tags,countries_tags,image_url,image_ingredients_url,image_nutrition_url,completeness,data_quality_tags,code,last_modified_t,created_t",
+  "request": "/api/v2/product/01723380.json?fields=product_name,generic_name,brands,quantity,lang,ingredients_text,ingredients_text_languages,ingredients,allergens_tags,traces_tags,additives_tags,ingredients_analysis_tags,nutriscore_grade,nutriscore_score,nutriscore_data,nova_group,nova_groups_markers,ecoscore_grade,ecoscore_score,nutrient_levels,nutriments,serving_size,serving_quantity,serving_quantity_unit,categories_tags,labels_tags,packaging_tags,origins_tags,stores_tags,emb_codes_tags,countries_tags,image_url,image_ingredients_url,image_nutrition_url,completeness,data_quality_tags,data_quality_errors_tags,data_quality_warnings_tags,obsolete,obsolete_since_date,code,last_modified_t,created_t",
   "lineSource": "openfoodfacts-products.jsonl.gz (ETag ad2fd53245eaf2e7428201ea1b72132a-797, Last-Modified 2026-11-01T05:24:25Z)",
   "line": {
     "_id": "01723380",
@@ -1134,6 +1134,7 @@
       "completeness": 1.0875,
       "countries_tags": ["en:united-kingdom"],
       "created_t": 1460889418,
+      "data_quality_errors_tags": [],
       "data_quality_tags": [
         "en:photo-and-data-to-be-checked-by-an-experienced-contributor",
         "en:ingredients-en-photo-selected",
@@ -1161,8 +1162,15 @@
         "en:nutrition-data-prepared-without-category-dried-products-to-be-rehydrated",
         "en:environmental-score-production-system-no-label"
       ],
+      "data_quality_warnings_tags": [
+        "en:ingredients-unknown-score-above-0",
+        "en:ingredients-100-percent-unknown",
+        "en:nutrition-data-prepared-without-category-dried-products-to-be-rehydrated",
+        "en:environmental-score-production-system-no-label"
+      ],
       "ecoscore_grade": "d",
       "ecoscore_score": 35,
+      "emb_codes_tags": ["uk-5049-ec"],
       "generic_name": "",
       "image_ingredients_url": "https://images.openfoodfacts.org/images/products/000/000/172/3380/ingredients_en.11.400.jpg",
       "image_nutrition_url": "https://images.openfoodfacts.org/images/products/000/000/172/3380/nutrition_en.27.400.jpg",
@@ -1227,12 +1235,15 @@
       "nutrition_data_per": "100g",
       "nutrition_data_prepared": "on",
       "nutrition_data_prepared_per": "100g",
+      "obsolete": "",
+      "obsolete_since_date": "",
       "origins_tags": ["en:united-kingdom", "en:great-britain"],
       "packaging_tags": ["en:plastic", "en:ldpe-film", "en:pet-tray"],
       "product_name": "Turkey breast fillet portions",
       "product_quantity": 260,
       "product_quantity_unit": "g",
       "quantity": "260 g",
+      "stores_tags": ["Sainsbury's"],
       "traces_tags": []
     },
     "status": 1,

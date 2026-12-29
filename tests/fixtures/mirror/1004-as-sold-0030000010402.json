@@ -3,7 +3,7 @@
   "shape": "as_sold",
   "code": "0030000010402",
   "capturedAt": "2026-11-24T07:47:27.000Z",
-  "request": "/api/v2/product/0030000010402.json?fields=product_name,generic_name,brands,quantity,lang,ingredients_text,ingredients_text_languages,ingredients,allergens_tags,traces_tags,additives_tags,ingredients_analysis_tags,nutriscore_grade,nutriscore_score,nova_group,nova_groups_markers,ecoscore_grade,ecoscore_score,nutrient_levels,nutriments,serving_size,serving_quantity,serving_quantity_unit,categories_tags,labels_tags,packaging_tags,origins_tags,countries_tags,image_url,image_ingredients_url,image_nutrition_url,completeness,data_quality_tags,code,last_modified_t,created_t",
+  "request": "/api/v2/product/0030000010402.json?fields=product_name,generic_name,brands,quantity,lang,ingredients_text,ingredients_text_languages,ingredients,allergens_tags,traces_tags,additives_tags,ingredients_analysis_tags,nutriscore_grade,nutriscore_score,nutriscore_data,nova_group,nova_groups_markers,ecoscore_grade,ecoscore_score,nutrient_levels,nutriments,serving_size,serving_quantity,serving_quantity_unit,categories_tags,labels_tags,packaging_tags,origins_tags,stores_tags,emb_codes_tags,countries_tags,image_url,image_ingredients_url,image_nutrition_url,completeness,data_quality_tags,data_quality_errors_tags,data_quality_warnings_tags,obsolete,obsolete_since_date,code,last_modified_t,created_t",
   "lineSource": "openfoodfacts-products.jsonl.gz (ETag ad2fd53245eaf2e7428201ea1b72132a-797, Last-Modified 2026-11-01T05:24:25Z)",
   "line": {
     "_id": "0030000010402",
@@ -3001,6 +3001,7 @@
       "completeness": 0.7875,
       "countries_tags": ["en:united-states", "en:world"],
       "created_t": 1469062987,
+      "data_quality_errors_tags": [],
       "data_quality_tags": [
         "en:photo-and-data-to-be-checked-by-an-experienced-contributor",
         "en:ingredients-en-photo-selected",
@@ -3027,8 +3028,16 @@
         "en:environmental-score-packaging-unscored-shape",
         "en:environmental-score-production-system-no-label"
       ],
+      "data_quality_warnings_tags": [
+        "en:nutrition-energy-value-in-kcal-does-not-match-value-computed-from-other-nutrients",
+        "en:nutrition-energy-value-in-kcal-may-not-match-value-computed-from-other-nutrients",
+        "en:environmental-score-origins-of-ingredients-origins-are-100-percent-unknown",
+        "en:environmental-score-packaging-unscored-shape",
+        "en:environmental-score-production-system-no-label"
+      ],
       "ecoscore_grade": "b",
       "ecoscore_score": 65,
+      "emb_codes_tags": [],
       "generic_name": "Rolled oats",
       "image_ingredients_url": "https://images.openfoodfacts.org/images/products/003/000/001/0402/ingredients_en.274.400.jpg",
       "image_nutrition_url": "https://images.openfoodfacts.org/images/products/003/000/001/0402/nutrition_en.273.400.jpg",
@@ -3235,10 +3244,83 @@
         "water_100g": 10.97466,
         "zinc_100g": 0.003618378
       },
+      "nutriscore_data": {
+        "components": {
+          "negative": [
+            {
+              "id": "energy_from_saturated_fat",
+              "points": 0,
+              "points_max": 10,
+              "unit": "kJ",
+              "value": 46.25
+            },
+            {
+              "id": "sugars",
+              "points": 0,
+              "points_max": 15,
+              "unit": "g",
+              "value": 2.5
+            },
+            {
+              "id": "saturated_fat_ratio",
+              "points": 2,
+              "points_max": 10,
+              "unit": "%",
+              "value": 16.7
+            },
+            {
+              "id": "salt",
+              "points": 0,
+              "points_max": 20,
+              "unit": "g",
+              "value": 0
+            }
+          ],
+          "positive": [
+            {
+              "id": "proteins",
+              "points": 5,
+              "points_max": 7,
+              "unit": "g",
+              "value": 12.5
+            },
+            {
+              "id": "fiber",
+              "points": 5,
+              "points_max": 5,
+              "unit": "g",
+              "value": 10
+            },
+            {
+              "id": "fruits_vegetables_legumes",
+              "points": 0,
+              "points_max": 5,
+              "unit": "%",
+              "value": 0
+            }
+          ]
+        },
+        "count_proteins": 1,
+        "count_proteins_reason": "negative_points_less_than_7",
+        "grade": "a",
+        "is_beverage": 0,
+        "is_cheese": 0,
+        "is_fat_oil_nuts_seeds": 1,
+        "is_red_meat_product": 0,
+        "is_water": 0,
+        "negative_points": 2,
+        "negative_points_max": 55,
+        "positive_nutrients": ["proteins", "fiber", "fruits_vegetables_legumes"],
+        "positive_points": 10,
+        "positive_points_max": 17,
+        "score": -8
+      },
       "nutriscore_grade": "a",
       "nutriscore_score": -8,
       "nutrition_data": "on",
       "nutrition_data_prepared_per": "100g",
+      "obsolete": "",
+      "obsolete_since_date": "",
       "origins_tags": [],
       "packaging_tags": ["en:paper", "en:box"],
       "product_name": "Old Fashioned Oats",
@@ -3248,6 +3330,7 @@
       "serving_quantity": 40,
       "serving_quantity_unit": "g",
       "serving_size": "1/2 cup dry (40 g)",
+      "stores_tags": ["big-y", "fred-meyer", "walmart"],
       "traces_tags": []
     },
     "status": 1,

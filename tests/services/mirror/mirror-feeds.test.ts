@@ -5,7 +5,7 @@
  * @module tests/services/mirror/mirror-feeds.test
  */
 
-import { describe, expect, it, vi } from 'vitest';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
 import {
   type DeltaFile,
   parseDeltaIndex,
@@ -172,10 +172,10 @@ describe('planDeltas', () => {
 });
 
 /**
- * Per-call thread CPU in ms: the least of three samples, each repeated until it has spent 20 ms,
- * so Linux's coarse CPU ticks never read as zero.
+ * Each sample runs for at least 20 ms of thread CPU to cover coarse Linux ticks. Keep the fastest
+ * of three for the baseline. For larger inputs, the minimum can only decrease after passing.
  */
-async function cpuMs(run: () => Promise<void>): Promise<number> {
+async function cpuMs(run: () => Promise<void>, boundMs?: number): Promise<number> {
   let best = Number.POSITIVE_INFINITY;
   for (let sample = 0; sample < 3; sample += 1) {
     const start = process.threadCpuUsage();
@@ -188,25 +188,32 @@ async function cpuMs(run: () => Promise<void>): Promise<number> {
       spentMs = (used.user + used.system) / 1000;
     } while (spentMs < 20);
     best = Math.min(best, spentMs / runs);
+    if (boundMs !== undefined && best < boundMs) break;
   }
   return best;
 }
 
-/** Doubles the input from 5k to 320k units, bounding CPU at each size before the next. */
-async function expectLinear(
+/** Measure each size independently so a busy worker doesn't charge seven samples to one deadline. */
+function checkLinear(
+  name: string,
   build: (units: number) => string,
   run: (input: string) => Promise<void>,
-): Promise<void> {
-  const sizes = [5_000, 10_000, 20_000, 40_000, 80_000, 160_000, 320_000];
-  const times: number[] = [];
-  for (const units of sizes) {
-    const input = build(units);
-    const ms = await cpuMs(() => run(input));
-    // 2 µs per unit plus a fixed floor: generous for linear work, far under a quadratic's.
-    expect(ms).toBeLessThan(5 + units * 0.002);
-    times.push(ms);
-  }
-  expect((times.at(-1) as number) / (times[0] as number)).toBeLessThan(256);
+): void {
+  describe(name, () => {
+    const baseUnits = 5_000;
+    let baselineMs: number;
+    beforeAll(async () => {
+      const base = build(baseUnits);
+      baselineMs = await cpuMs(() => run(base));
+      expect(baselineMs).toBeLessThan(5 + baseUnits * 0.002);
+    });
+
+    it.each([10_000, 20_000, 40_000, 80_000, 160_000, 320_000])('at %i units', async (units) => {
+      const input = build(units);
+      const boundMs = Math.min(5 + units * 0.002, 4 * (units / baseUnits) * baselineMs);
+      expect(await cpuMs(() => run(input), boundMs)).toBeLessThan(boundMs);
+    });
+  });
 }
 
 describe('feed parser timing', () => {
@@ -216,35 +223,29 @@ describe('feed parser timing', () => {
   ];
 
   for (const [shape, build] of shapes) {
-    it(`readLines stays linear: ${shape}`, async () => {
-      await expectLinear(build, async (input) => {
-        let count = 0;
-        for await (const _ of readLines(chunked(input, 1024))) count += 1;
-        expect(count).toBeGreaterThan(0);
-      });
+    checkLinear(`readLines stays linear: ${shape}`, build, async (input) => {
+      let count = 0;
+      for await (const _ of readLines(chunked(input, 1024))) count += 1;
+      expect(count).toBe(input.startsWith('§') ? 2 : input.length / 4);
     });
 
-    it(`parseDeltaIndex stays linear: ${shape}`, async () => {
-      await expectLinear(build, async (input) => {
-        if (input.startsWith('§')) {
-          expect(() => parseDeltaIndex(input)).toThrowError(
-            expect.objectContaining({ data: { reason: 'delta_index_malformed', line: 1 } }),
-          );
-        } else {
-          expect(parseDeltaIndex(input)).toEqual([]);
-        }
-      });
+    checkLinear(`parseDeltaIndex stays linear: ${shape}`, build, async (input) => {
+      if (input.startsWith('§')) {
+        expect(() => parseDeltaIndex(input)).toThrowError(
+          expect.objectContaining({ data: { reason: 'delta_index_malformed', line: 1 } }),
+        );
+      } else {
+        expect(parseDeltaIndex(input)).toEqual([]);
+      }
     });
   }
 
-  it('readLines stays linear: one long line that passes 16 MiB at the largest size', async () => {
-    // 5 bytes a repeat: 25.6 MB at 320k units, over the ceiling; 12.8 MB at 160k, under it.
-    await expectLinear(
-      (units) => `${'§1 x'.repeat(16 * units)}\ny`,
-      async (input) => {
-        const lines = await lineLengths(chunked(input, 1024));
-        expect(lines.at(-1)).toBe(1);
-      },
-    );
-  });
+  checkLinear(
+    'readLines stays linear: one long line that passes 16 MiB at the largest size',
+    (units) => `${'§1 x'.repeat(16 * units)}\ny`,
+    async (input) => {
+      const lines = await lineLengths(chunked(input, 1024));
+      expect(lines.at(-1)).toBe(1);
+    },
+  );
 });

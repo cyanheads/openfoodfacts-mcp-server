@@ -207,11 +207,91 @@ describe('off_search_products', () => {
     ctx = createToolContext();
   });
 
+  describe('optional form selectors and page size (#119, #134)', () => {
+    const blanks: Record<string, string> = {
+      nutrition_grade: '',
+      nova_group: '',
+      ecoscore_grade: '',
+      ingredients_analysis_tag: '',
+      sort_by: '',
+    };
+
+    it.each(Object.keys(blanks))('ignores an empty %s but rejects a bad option', async (field) => {
+      mockSearch({ count: 0, products: [], page: 1, page_size: 20, page_count: 0 });
+      const omitted = await runToolContract(offSearchProductsTool, { query: 'oats' });
+      const blank = await runToolContract(offSearchProductsTool, { query: 'oats', [field]: '' });
+      expect(blank.isError).toBeFalsy();
+      expect(blank.structuredContent).toEqual(omitted.structuredContent);
+      expect(contractText(blank)).toBe(contractText(omitted));
+      const invalid = await runToolContract(offSearchProductsTool, {
+        query: 'oats',
+        [field]: 'bogus',
+      });
+      expect(invalid.isError).toBe(true);
+      expect(contractText(invalid)).toContain(field);
+      expect(mockSearchProducts).toHaveBeenCalledTimes(2);
+    });
+
+    it('still requires a filter and refuses blank grade members', async () => {
+      expect(
+        (await runToolContract(offSearchProductsTool, blanks)).structuredContent,
+      ).toMatchObject({
+        error: { data: { reason: 'no_filters' } },
+      });
+      for (const field of ['nutrition_grade', 'nova_group', 'ecoscore_grade']) {
+        const invalid = await runToolContract(offSearchProductsTool, {
+          query: 'oats',
+          [field]: [''],
+        });
+        expect(invalid.isError).toBe(true);
+        expect(contractText(invalid)).toContain(field);
+      }
+      expect(mockSearchProducts).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      [{ query: 'oats' }, 3, 3],
+      [{ categories_tag: 'en:breakfast-cereals' }, 101, 100],
+      [{ query: 'oats' }, 1001, 1000],
+    ] as const)('applies the same paging to %j with limit %i', async (filter, limit, served) => {
+      mockSearch({ count: 0, products: [], page: 2, page_size: served, page_count: 0 });
+      const bySize = await runToolContract(offSearchProductsTool, {
+        ...filter,
+        page: 2,
+        page_size: limit,
+      });
+      const form = { ...filter, page: 2, limit, ...blanks };
+      const byLimit = await runToolContract(offSearchProductsTool, form);
+      expect(byLimit.isError).toBeFalsy();
+      expect(mockSearchProducts).toHaveBeenNthCalledWith(
+        2,
+        expect.objectContaining({ page: 2, page_size: served }),
+        expect.anything(),
+      );
+      expect(byLimit.structuredContent).toEqual(bySize.structuredContent);
+      expect(contractText(byLimit)).toBe(contractText(bySize));
+    });
+
+    it.each([{ limit: 0 }, { limit: 1.5 }, { limit: 3, page_size: 2 }, { limit: 3, page_size: 3 }])(
+      'refuses invalid or conflicting counts %j before search',
+      async (counts) => {
+        const result = await runToolContract(offSearchProductsTool, { query: 'oats', ...counts });
+        expect(result.structuredContent).toMatchObject({ error: { code: -32602 } });
+        expect(mockSearchProducts).not.toHaveBeenCalled();
+      },
+    );
+  });
+
   describe('live tag results (#111, #113)', () => {
     const original = global.fetch;
     const calls: URL[] = [];
     const posts: Record<string, unknown>[] = [];
-    function install(status: number, text: unknown = TEXT_SEARCH_HITS, budget = 10) {
+    function install(
+      status: number,
+      text: unknown = TEXT_SEARCH_HITS,
+      budget = 10,
+      live: unknown = TAG_SEARCH_HITS,
+    ) {
       vi.mocked(getOpenFoodFactsService).mockReturnValue(
         new OpenFoodFactsService({
           baseUrl: 'https://world.openfoodfacts.org',
@@ -228,7 +308,7 @@ describe('off_search_products', () => {
         calls.push(url);
         if (url.pathname === '/api/v2/search')
           return status === 200
-            ? Response.json(TAG_SEARCH_HITS)
+            ? Response.json(live)
             : new Response('<html>Unavailable</html>', { status });
         if (url.pathname === '/autocomplete') {
           const q = url.searchParams.get('q');
@@ -295,6 +375,111 @@ describe('off_search_products', () => {
       expect(contractText(result)).toContain('2023-11-14T22:13:20.000Z');
     });
 
+    it.each([200, 503])('keeps packager and store spelling matches on HTTP %i', async (status) => {
+      const rows = [
+        { code: '4056489030317', stores: ['Lidl'] },
+        { code: '3421557501524', stores: ['Carefour', 'lidl'] },
+        { code: '20290443', stores: ['LIDL'] },
+      ];
+      install(status, { ...TEXT_SEARCH_HITS, hits: rows, count: 3 }, 10, {
+        ...TAG_SEARCH_HITS,
+        products: rows.map(({ code, stores }) => ({ code, stores_tags: stores })),
+        count: 3,
+      });
+      const result = await runToolContract(offSearchProductsTool, {
+        categories_tag: 'en:breakfast-cereals',
+        labels_tag: 'en:no-gluten',
+        store: 'Lidl',
+        page_size: 101,
+      });
+      expect(result.structuredContent).toMatchObject({
+        total: 3,
+        page_size: 100,
+        products: [
+          { barcode: '4056489030317' },
+          { barcode: '3421557501524' },
+          { barcode: '20290443' },
+        ],
+      });
+      expect(
+        calls.find((call) => call.pathname === '/api/v2/search')?.searchParams.get('stores_tags'),
+      ).toBe('Lidl|lidl|LIDL');
+      if (status === 503) expect(posts[0]?.q).toContain('stores:("Lidl" OR "lidl" OR "LIDL")');
+      for (const row of rows) expect(contractText(result)).toContain(row.code);
+    });
+
+    // Records saved before schema 1004 hold a store as its slug (00001977 `trader-joe-s`,
+    // 3760049794298 `magasins-u`), which no change of case or apostrophe reaches.
+    it.each([
+      ["Trader Joe's", 'trader-joe-s'],
+      ['Magasins U', 'magasins-u'],
+      ['Intermarché', 'intermarche'],
+      ['E.Leclerc', 'e-leclerc'],
+    ])('sends a store name with its slug on both routes: %s', async (store, slug) => {
+      install(503, TEXT_SEARCH_EMPTY);
+      await runToolContract(offSearchProductsTool, { store });
+      const sent = calls
+        .find((call) => call.pathname === '/api/v2/search')
+        ?.searchParams.get('stores_tags')
+        ?.split('|');
+      expect(sent?.[0]).toBe(store);
+      expect(sent).toContain(slug);
+      expect(posts[0]?.q).toContain(`"${slug}"`);
+      expect(new Set(sent).size).toBe(sent?.length);
+    });
+
+    it.each([{ store: 'unknown' }, { packager_code: '...' }])(
+      'refuses empty or reserved packager and store keys %j',
+      async (input) => {
+        install(200);
+        const result = await runToolContract(offSearchProductsTool, input);
+        expect(result.structuredContent).toMatchObject({
+          error: { data: { reason: 'no_searchable_term' } },
+        });
+        expect(contractText(result)).toContain('store' in input ? 'store' : 'packager_code');
+        expect(calls).toHaveLength(0);
+      },
+    );
+
+    it('preserves packager and store filters on fallback', async () => {
+      install(503, TEXT_SEARCH_EMPTY);
+      const result = await runToolContract(offSearchProductsTool, {
+        packager_code: 'FR 38.409.1 CE',
+        store: 'Lidl',
+      });
+      const url = calls.find((call) => call.pathname === '/api/v2/search');
+      expect(url?.searchParams.get('emb_codes_tags')).toBe('fr-38-409-001-ec');
+      expect(url?.searchParams.get('stores_tags')).toBe('Lidl|lidl|LIDL');
+      expect(posts[0]?.q).toContain('emb_codes:"fr-38-409-001-ec"');
+      for (const spelling of ['Lidl', 'lidl', 'LIDL'])
+        expect(posts[0]?.q).toContain(`"${spelling}"`);
+      expect(contractText(result)).toContain('FR 38.409.1 CE');
+      expect(result.structuredContent).toMatchObject({ notice: expect.stringContaining('Lidl') });
+    });
+
+    it('sends both packager keys of a mark with a national suffix on both routes', async () => {
+      install(503, TEXT_SEARCH_EMPTY);
+      const result = await runToolContract(offSearchProductsTool, { packager_code: 'DK M198 EF' });
+      const url = calls.find((call) => call.pathname === '/api/v2/search');
+      expect(url?.searchParams.get('emb_codes_tags')).toBe('dk-m198-ef|dk-m198-ec');
+      expect(posts[0]?.q).toContain('emb_codes:("dk-m198-ef" OR "dk-m198-ec")');
+      expect(contractText(result)).toContain('DK M198 EF');
+    });
+
+    it.each([
+      { store: '-Lidl' },
+      { store: 'Lidl|aldi' },
+      { packager_code: '<bad>' },
+      { packager_code: 'EMB 12, EMB 34' },
+    ])('rejects packager and store syntax %j', async (input) => {
+      install(200);
+      const result = await runToolContract(offSearchProductsTool, input);
+      expect(result.structuredContent).toMatchObject({
+        error: { data: { reason: 'tag_operator' } },
+      });
+      expect(calls).toHaveLength(0);
+    });
+
     it('requires every origin even without other filters', async () => {
       install(200);
       const result = await runToolContract(offSearchProductsTool, {
@@ -310,7 +495,7 @@ describe('off_search_products', () => {
         origins_tag: ['unknown', 'en:spain'],
       });
       expect(posts).toHaveLength(1);
-      expect(posts[0]?.q).toBe('origins:"en:unknown" origins:"en:spain"');
+      expect(posts[0]?.q).toBe('origins:"en:unknown" origins:"en:spain" -obsolete:true');
       expect(result.structuredContent).toMatchObject({
         total: 0,
         notice: expect.stringContaining('origin="unknown" was sent as "en:unknown"'),
@@ -386,7 +571,7 @@ describe('off_search_products', () => {
       expect(posts).toHaveLength(3);
       expect(posts[0]?.q).toContain('fat_100g');
       expect(posts[1]).not.toHaveProperty('q');
-      expect(posts[2]?.q).toBe('origins:"en:italy" -allergens:"en:milk"');
+      expect(posts[2]?.q).toBe('origins:"en:italy" -allergens:"en:milk" -obsolete:true');
       expect(rerun.structuredContent).toMatchObject({
         text_index_snapshot: expect.stringContaining('503'),
         exclusion_coverage: expect.stringContaining('allergen'),
@@ -894,7 +1079,7 @@ describe('off_search_products', () => {
         });
         expect(live).toHaveLength(1);
         expect(queries).toEqual([
-          'brands:"xx:-" labels:"en:organic-fair-trade" additives:"en:e621"',
+          'brands:"xx:-" labels:"en:organic-fair-trade" additives:"en:e621" -obsolete:true',
         ]);
       });
 
@@ -2375,7 +2560,7 @@ describe('off_search_products', () => {
       expect(description).toContain('Example: "nutella", "kellogg-s".');
       expect(description).toContain('"Nestlé" → "nestle"');
       expect(description).toContain(
-        'and under the slugs of its other Open Food Facts names. "7-Up", "7up", and "Seven Up" share those slugs, but the text index also matches the exact spelling supplied, so totals can differ.',
+        'and under the slugs of its other Open Food Facts names. "7-Up", "7up", and "Seven Up" share those slugs. The live search and text index also try common capitalization and apostrophe variants. Keep internal capitals such as "McCain" as printed to reach that spelling.',
       );
       // Synonyms no longer resolve on one path only.
       expect(description).not.toContain('reads the live database also resolves brand synonyms');
@@ -2787,6 +2972,47 @@ describe('off_search_products', () => {
 
   // ── #38 / #47: what a text query matches ──────────────────────────────────
 
+  it.each(['soy', '🍫', "d'une", "o'brien"])(
+    'marks withdrawn text results without widening %s (#135)',
+    async (query) => {
+      mockSearch({
+        count: 3,
+        page: 1,
+        page_count: 3,
+        page_size: 20,
+        products: [
+          { code: '3387390330014', obsolete: true, obsolete_since_date: '2022-04-01' },
+          { code: '2345', obsolete: false, obsolete_since_date: '2012/01/01' },
+          { code: '2346', obsolete: '', obsolete_since_date: '2011/01/01' },
+        ],
+      });
+      const result = await runToolContract(offSearchProductsTool, { query, sort_by: 'created_t' });
+      expect(result.structuredContent).toMatchObject({
+        total: 3,
+        notice: expect.stringContaining('may include withdrawn products'),
+        products: [
+          { taken_off_market: true, taken_off_market_since: '2022-04-01' },
+          { barcode: '2345' },
+          { barcode: '2346' },
+        ],
+      });
+      expect(result.structuredContent).not.toHaveProperty('products.1.taken_off_market');
+      expect(result.structuredContent).not.toHaveProperty('products.2.taken_off_market_since');
+      const text = contractText(result);
+      expect(text).toContain('may include withdrawn products');
+      expect(text).toContain('**Taken off market** since 2022-04-01');
+      expect(text).not.toMatch(/201[12]\/01\/01/);
+    },
+  );
+
+  it('says nothing of withdrawn products on an empty result (#135)', async () => {
+    mockSearch({ count: 0, page: 1, page_count: 0, page_size: 20, products: [] });
+    const result = await runToolContract(offSearchProductsTool, { query: '%' });
+    expect(result.structuredContent).toMatchObject({ total: 0 });
+    expect(contractText(result)).toContain('No products found');
+    expect(contractText(result)).not.toContain('may include withdrawn products');
+  });
+
   describe('stop words (#129)', () => {
     const one = {
       count: 1,
@@ -3010,7 +3236,7 @@ describe('off_search_products', () => {
 
   describe('upstream refusals (#101)', () => {
     const HINT =
-      'Do not resend the same request. Read data.status and the upstream explanation in the message, and change an input only when that explanation names a value this call supplied; otherwise Open Food Facts refused the request as this server built it, and when the call carried query, nutrient_filters, ingredients_tag, or facets, the same tag filters without them can reach a different backend unless HTTP 503 sends them back to the text index.';
+      'Do not resend the same request. Read data.status and the upstream explanation in the message, and change an input only when that explanation names a value this call supplied; otherwise Open Food Facts refused the request as this server built it, and when the call carried query, nutrient_filters, ingredients_tag, facets, or facet_filter, the same tag filters without them can reach a different backend unless HTTP 503 sends them back to the text index.';
 
     it('answers a refused text search with a hint that names no filter correction, on both surfaces', async () => {
       // The service's own throw: a 4xx carries the reason and no hint, so the declared one fills.
@@ -3069,7 +3295,19 @@ describe('off_search_products', () => {
       expect(mockSearchProducts.mock.calls[0]?.[0]).toMatchObject({
         query: 'oat milk',
         countries_tag: 'en:united-states',
-        brands_tag: ['xx:Oatly', 'oatly', 'xx:oatly', 'oat-ly', 'xx:oat-ly'],
+        brands_tag: [
+          'xx:Oatly',
+          'oatly',
+          'xx:oatly',
+          'oat-ly',
+          'xx:oat-ly',
+          'xx:OATLY',
+          'xx:Oat-Ly',
+          'xx:OAT-LY',
+          'xx:oat ly',
+          'xx:Oat Ly',
+          'xx:OAT LY',
+        ],
         nutrition_grade: 'a',
       });
       expect(mockSuggestTaxonomy.mock.calls.map(([taxonomy]) => taxonomy)).toEqual(['countries']);
@@ -3120,7 +3358,7 @@ describe('off_search_products', () => {
       );
 
       expect(mockSearchProducts.mock.calls[0]?.[0]).toMatchObject({
-        brands_tag: ['Nutella', 'xx:nutella!'],
+        brands_tag: ['Nutella', 'xx:nutella!', 'xx:NUTELLA!'],
         countries_tag: 'US',
       });
       expect(mockSuggestTaxonomy).not.toHaveBeenCalled();
@@ -3152,7 +3390,7 @@ describe('off_search_products', () => {
       expect(notice).toMatch(/a required word missing/i);
       expect(notice).toMatch(/matched exactly/i);
       expect(notice).toContain(
-        'brand="Nutell" was sent as "xx:Nutell" or "nutell" or "xx:nutell" (as given, under its slug, and under every other name of its Open Food Facts brand entry, any of which matches, never as part of a name)',
+        'brand="Nutell" was sent as "xx:Nutell" or "nutell" or "xx:nutell" or "xx:NUTELL" (as given, under its slug, and under every other name of its Open Food Facts brand entry, any of which matches, never as part of a name)',
       );
       expect(notice).not.toContain('brand synonyms are not resolved');
       // off_browse_taxonomy holds no brands, so a brand-only zero is never pointed there (#94).
@@ -3172,10 +3410,18 @@ describe('off_search_products', () => {
       // Newer records store a brand outside the taxonomy as typed under xx:, older ones its slug,
       // bare or under xx:.
       expect(mockSearchProducts.mock.calls[0]?.[0]).toMatchObject({
-        brands_tag: ['xx:Nestlé', 'nestle', 'xx:nestle'],
+        brands_tag: [
+          'xx:Nestlé',
+          'nestle',
+          'xx:nestle',
+          'xx:nestlé',
+          'xx:NESTLÉ',
+          'xx:Nestle',
+          'xx:NESTLE',
+        ],
       });
       expect(String(getEnrichment(ctx).notice ?? '')).toContain(
-        'Tag values are matched exactly on this path: brand="Nestlé" was sent as "xx:Nestlé" or "nestle" or "xx:nestle" (as given, under its slug, and under every other name of its Open Food Facts brand entry, any of which matches, never as part of a name).',
+        'Tag values are matched exactly on this path: brand="Nestlé" was sent as "xx:Nestlé" or "nestle" or "xx:nestle" or "xx:nestlé" or "xx:NESTLÉ" or "xx:Nestle" or "xx:NESTLE" (as given, under its slug, and under every other name of its Open Food Facts brand entry, any of which matches, never as part of a name).',
       );
     });
 
@@ -3188,14 +3434,32 @@ describe('off_search_products', () => {
       });
 
       // `7up 7-up seven-up` is one taxonomies/brands.txt entry; the given value's key goes first.
-      const ids = ['xx:7-Up', '7-up', 'xx:7-up', '7up', 'xx:7up', 'seven-up', 'xx:seven-up'];
+      const ids = [
+        'xx:7-Up',
+        '7-up',
+        'xx:7-up',
+        '7up',
+        'xx:7up',
+        'seven-up',
+        'xx:seven-up',
+        'xx:7-UP',
+        'xx:7UP',
+        'xx:Seven-Up',
+        'xx:SEVEN-UP',
+        'xx:7 up',
+        'xx:7 Up',
+        'xx:7 UP',
+        'xx:seven up',
+        'xx:Seven Up',
+        'xx:SEVEN UP',
+      ];
       expect(mockSearchProducts.mock.calls[0]?.[0]).toMatchObject({ brands_tag: ids });
       const sent = `brand="7-Up" was sent as ${ids.map((id) => `"${id}"`).join(' or ')}`;
       expect(String((result.structuredContent as { notice?: string }).notice)).toContain(sent);
       expect(contractText(result)).toContain(sent);
     });
 
-    it('names both IDs a brand given as its xx: ID was sent under on a zero, the first being the value as given (#98)', async () => {
+    it('names the IDs a brand given as its xx: ID was sent under on a zero, the first being the value as given (#98)', async () => {
       mockSearch(empty);
 
       const result = await runToolContract(offSearchProductsTool, {
@@ -3204,10 +3468,10 @@ describe('off_search_products', () => {
       });
 
       expect(mockSearchProducts.mock.calls[0]?.[0]).toMatchObject({
-        brands_tag: ['xx:nutella', 'nutella'],
+        brands_tag: ['xx:nutella', 'nutella', 'xx:Nutella', 'xx:NUTELLA'],
       });
       const sent =
-        'brand="xx:nutella" was sent as "xx:nutella" or "nutella" (as given, under its slug, and under every other name of its Open Food Facts brand entry, any of which matches, never as part of a name)';
+        'brand="xx:nutella" was sent as "xx:nutella" or "nutella" or "xx:Nutella" or "xx:NUTELLA" (as given, under its slug, and under every other name of its Open Food Facts brand entry, any of which matches, never as part of a name)';
       expect(String((result.structuredContent as { notice?: string }).notice)).toContain(sent);
       expect(contractText(result)).toContain(sent);
     });
@@ -3220,7 +3484,15 @@ describe('off_search_products', () => {
         brands_tag: 'ΌΛΥΜΠΟΣ',
       });
 
-      const ids = ['xx:ΌΛΥΜΠΟΣ', 'όλυμποσ', 'xx:όλυμποσ', 'όλυμπος', 'xx:όλυμπος'];
+      const ids = [
+        'xx:ΌΛΥΜΠΟΣ',
+        'όλυμποσ',
+        'xx:όλυμποσ',
+        'όλυμπος',
+        'xx:όλυμπος',
+        'xx:Όλυμπος',
+        'xx:Όλυμποσ',
+      ];
       expect(mockSearchProducts.mock.calls[0]?.[0]).toMatchObject({ brands_tag: ids });
       const sent = `brand="ΌΛΥΜΠΟΣ" was sent as ${ids.map((id) => `"${id}"`).join(' or ')} (as given, under its slug, and under every other name of its Open Food Facts brand entry, any of which matches, never as part of a name)`;
       expect(String((result.structuredContent as { notice?: string }).notice)).toContain(sent);
@@ -3386,7 +3658,7 @@ describe('off_search_products', () => {
 
       const notice = String(getEnrichment(ctx).notice ?? '');
       expect(notice).toContain(
-        'category="en:dark-chocolate-bars" (no matching Open Food Facts tag was found); brand="Nestlé" was sent as "xx:Nestlé" or "nestle" or "xx:nestle" (as given, under its slug, and under every other name of its Open Food Facts brand entry, any of which matches, never as part of a name). Check the other tag IDs via off_browse_taxonomy.',
+        'category="en:dark-chocolate-bars" (no matching Open Food Facts tag was found); brand="Nestlé" was sent as "xx:Nestlé" or "nestle" or "xx:nestle" or "xx:nestlé" or "xx:NESTLÉ" or "xx:Nestle" or "xx:NESTLE" (as given, under its slug, and under every other name of its Open Food Facts brand entry, any of which matches, never as part of a name). Check the other tag IDs via off_browse_taxonomy.',
       );
     });
 
@@ -3402,7 +3674,7 @@ describe('off_search_products', () => {
       // en:chocolates is in the offline sample, so the vocabulary confirmed it.
       const notice = String((result.structuredContent as { notice?: string }).notice);
       expect(notice).toContain(
-        'Tag values are matched exactly on this path: brand="Nestlé" was sent as "xx:Nestlé" or "nestle" or "xx:nestle" (as given, under its slug, and under every other name of its Open Food Facts brand entry, any of which matches, never as part of a name). The text index may not hold recently contributed products',
+        'Tag values are matched exactly on this path: brand="Nestlé" was sent as "xx:Nestlé" or "nestle" or "xx:nestle" or "xx:nestlé" or "xx:NESTLÉ" or "xx:Nestle" or "xx:NESTLE" (as given, under its slug, and under every other name of its Open Food Facts brand entry, any of which matches, never as part of a name). The text index may not hold recently contributed products',
       );
       expect(notice).not.toContain('off_browse_taxonomy');
       expect(contractText(result)).not.toContain('off\\_browse\\_taxonomy');
@@ -3653,7 +3925,8 @@ describe('off_search_products', () => {
       });
 
       const structured = result.structuredContent as Record<string, unknown>;
-      const sent = 'brand="Nutell" was sent as "xx:Nutell" or "nutell" or "xx:nutell"';
+      const sent =
+        'brand="Nutell" was sent as "xx:Nutell" or "nutell" or "xx:nutell" or "xx:NUTELL"';
       expect(structured.total).toBe(0);
       expect(String(structured.notice ?? '')).toContain(sent);
       const text = contractText(result);
@@ -4302,7 +4575,7 @@ describe('off_search_products', () => {
       // A zero the text index answered for the value as given, not a failed search.
       expect(result.isError).toBeFalsy();
       expect(result.structuredContent).toMatchObject({ total: 0, source: 'off_api' });
-      expect(textQueries()).toEqual(['categories:"en:kombuchas" tea']);
+      expect(textQueries()).toEqual(['categories:"en:kombuchas" -obsolete:true tea']);
       const notice = String((result.structuredContent as { notice?: string }).notice);
       expect(notice).toContain(
         'category="en:kombuchas" (this server\'s own per-minute taxonomy budget was spent, so it went unchecked; a lookup slot frees in about 60 s)',
@@ -4340,7 +4613,7 @@ describe('off_search_products', () => {
         // A zero the text index answered for the value as given, not a failed search.
         expect(result.isError).toBeFalsy();
         expect(result.structuredContent).toMatchObject({ total: 0, source: 'off_api' });
-        expect(textQueries().at(-1)).toBe('categories:"en:kombuchas" tea');
+        expect(textQueries().at(-1)).toBe('categories:"en:kombuchas" -obsolete:true tea');
         const notice = String((result.structuredContent as { notice?: string }).notice);
         // The closing parenthesis pins the end of the reason, so a wait added where none was sent fails.
         expect(notice, String(headers)).toContain(`category="en:kombuchas" (${reason})`);
@@ -4523,7 +4796,7 @@ describe('off_search_products', () => {
         retryable: false,
       },
     };
-    const MIRROR_NOTE = `These results come from this server's local copy of the Open Food Facts export, not the live database: the copy reflects contributor edits through ${AS_OF}, so a product contributed or edited since then is missing or shown as it was; computed values (Nutri-Score, NOVA group, Green-Score, nutrient levels, estimated nutrients, parsed ingredients and their analysis, additives, allergens and traces, completeness, data-quality tags) are as of the record's last edit or the copy's last full reload (about every 30 days), whichever is later; and a product removed since that reload can still be shown. The filters matched the values stored with each record, computed ones included.`;
+    const MIRROR_NOTE = `These results come from this server's local copy of the Open Food Facts export, not the live database: the copy reflects contributor edits through ${AS_OF}, so a product contributed or edited since then is missing or shown as it was; computed values (Nutri-Score, NOVA group, Green-Score, nutrient levels, estimated nutrients, parsed ingredients and their analysis, additives, allergens and traces, completeness, data-quality tags) are as of the record's last edit or the copy's last full reload (about every 30 days), whichever is later; and a product removed, taken off the market or moved to a sister database since that reload can still be shown. The filters matched the values stored with each record, computed ones included.`;
 
     /** Stubs one page the mirror served. */
     function mockMirrorPage(
@@ -4575,7 +4848,7 @@ describe('off_search_products', () => {
       expect(mockSearchProducts.mock.calls[0]?.[0]).toEqual({
         page: 1,
         page_size: 20,
-        brands_tag: ['Nutella', 'xx:nutella!'],
+        brands_tag: ['Nutella', 'xx:nutella!', 'xx:NUTELLA!'],
         countries_tag: 'US',
         additives_tag: 'E322',
       });
@@ -4823,7 +5096,7 @@ describe('off_search_products', () => {
           expect(mockSearchProducts.mock.calls[0]?.[0]).toEqual({
             page: 1,
             page_size: 20,
-            brands_tag: ['Nutella', 'xx:nutella!'],
+            brands_tag: ['Nutella', 'xx:nutella!', 'xx:NUTELLA!'],
             ...input,
           });
           expect(result.source).toBe('off_api');
@@ -4935,9 +5208,29 @@ describe('off_search_products', () => {
         brands_tag: brand,
       });
       /** `kelloggs` as the live tag path sends it: as given, then each other key of its entry. */
-      const KELLOGGS_LIVE = ['kelloggs', 'xx:kellogg-s!', 'xx:kellogg!'];
+      const KELLOGGS_LIVE = [
+        'kelloggs',
+        'xx:kellogg-s!',
+        'xx:kellogg!',
+        'xx:Kelloggs!',
+        'xx:KELLOGGS!',
+        'xx:Kellogg-S!',
+        'xx:KELLOGG-S!',
+        'xx:Kellogg!',
+        'xx:KELLOGG!',
+        'xx:kellogg s!',
+        'xx:Kellogg S!',
+        'xx:KELLOGG S!',
+      ];
       /** `Vĩnh Hảo` as the live tag path sends it: as given, then its key, marks kept. */
-      const VINH_HAO_LIVE = ['Vĩnh Hảo', 'xx:vĩnh-hảo!'];
+      const VINH_HAO_LIVE = [
+        'Vĩnh Hảo',
+        'xx:vĩnh-hảo!',
+        'xx:vĩnh hảo!',
+        'xx:VĨNH HẢO!',
+        'xx:Vĩnh-Hảo!',
+        'xx:VĨNH-HẢO!',
+      ];
       /** How a tag-path zero says a brand was matched, after its advice. */
       const BRAND_MATCHED =
         'A brand is matched as given, under its slug, and under every other name of its Open Food Facts brand entry, any of which matches, never as part of a name.';
@@ -5051,8 +5344,8 @@ describe('off_search_products', () => {
         // Text: as typed under xx:, then its key bare and under xx:, the form 2.x matches if the
         // mirror does not serve it. The mirror matches the keys it holds.
         expect(mockSearchProducts.mock.calls.map(([params]) => params.brands_tag)).toEqual([
-          ['xx:Nestlé', 'nestle', 'xx:nestle'],
-          ['xx:Nestlé', 'nestle', 'xx:nestle'],
+          ['xx:Nestlé', 'nestle', 'xx:nestle', 'xx:nestlé', 'xx:NESTLÉ', 'xx:Nestle', 'xx:NESTLE'],
+          ['xx:Nestlé', 'nestle', 'xx:nestle', 'xx:nestlé', 'xx:NESTLÉ', 'xx:Nestle', 'xx:NESTLE'],
         ]);
         expect(mockSearchProducts.mock.calls.map(([params]) => params.mirror_brands_tag)).toEqual([
           undefined,
@@ -5378,7 +5671,14 @@ describe('off_search_products', () => {
           expect(mockSearchProducts.mock.calls[0]?.[0]).toEqual({
             page: 1,
             page_size: 20,
-            brands_tag: ['Nestlé', 'xx:nestle!'],
+            brands_tag: [
+              'Nestlé',
+              'xx:nestle!',
+              'xx:nestlé!',
+              'xx:NESTLÉ!',
+              'xx:Nestle!',
+              'xx:NESTLE!',
+            ],
           });
           expect(result.structuredContent).toMatchObject({ source: 'off_api' });
           expect(result.structuredContent).not.toHaveProperty('mirror_as_of');
@@ -5426,7 +5726,14 @@ describe('off_search_products', () => {
 
           expect(mockSearchProducts).toHaveBeenCalledOnce();
           expect(mockSearchProducts.mock.calls[0]?.[0]).toEqual(
-            countRead(['Nestlé', 'xx:nestle!']),
+            countRead([
+              'Nestlé',
+              'xx:nestle!',
+              'xx:nestlé!',
+              'xx:NESTLÉ!',
+              'xx:Nestle!',
+              'xx:NESTLE!',
+            ]),
           );
           expect(result.isError).toBeFalsy();
           expect(result.structuredContent).toEqual({
@@ -5470,7 +5777,14 @@ describe('off_search_products', () => {
 
           expect(mockSearchProducts).toHaveBeenCalledOnce();
           expect(mockSearchProducts.mock.calls[0]?.[0]).toEqual(
-            countRead(['Nestlé', 'xx:nestle!']),
+            countRead([
+              'Nestlé',
+              'xx:nestle!',
+              'xx:nestlé!',
+              'xx:NESTLÉ!',
+              'xx:Nestle!',
+              'xx:NESTLE!',
+            ]),
           );
           expect(result.isError).toBe(true);
           expect(result.structuredContent).toMatchObject({
@@ -7056,7 +7370,7 @@ describe('off_search_products', () => {
 
       expect(page_size).not.toHaveProperty('maximum');
       expect(page_size?.description).toContain(
-        'at most 1000 on a search carrying query, nutrient_filters, ingredients_tag, or facets, and at most 100 on a search by tag filters alone',
+        'at most 1000 on a search carrying query, nutrient_filters, ingredients_tag, facets, or facet_filter, and at most 100 on a search by tag filters alone',
       );
       expect(page_size?.description).toContain('A larger value is served at that maximum');
       expect(page?.description).toContain(
@@ -7069,7 +7383,7 @@ describe('off_search_products', () => {
 
     describe('with OFF_CLAMP_LIMITS=false', () => {
       const BOTH_CAPS =
-        'page_size is at most 1000 on a search carrying query, nutrient_filters, ingredients_tag, or facets, and at most 100 on a search by tag filters alone.';
+        'page_size is at most 1000 on a search carrying query, nutrient_filters, ingredients_tag, facets, or facet_filter, and at most 100 on a search by tag filters alone.';
 
       /** The tool loaded over a config parsed with the switch off, which the rest of this file never sees. */
       let tool: typeof offSearchProductsTool;
@@ -8722,7 +9036,7 @@ describe('off_search_products', () => {
     const HUMMUS = { categories_tag: 'en:hummus', exclude_allergens: ['en:sesame-seeds'] };
     /** The exclusion note a search carrying an allergen exclusion has always had. */
     const ALLERGEN_NOTE =
-      "An exclusion also passes every product with no allergen data entered, which Open Food Facts cannot tell apart from a product free of the excluded allergens, so a result here is not confirmed free of them. Check each product's allergens_tags with off_get_product before relying on it.";
+      "An exclusion also passes every product with no allergen data entered, which Open Food Facts cannot tell apart from a product free of the excluded allergens, so a result here is not confirmed free of them. Check each product's ingredients_text and allergens_tags with off_get_product before relying on it.";
 
     /** One run through the contract runner: what the service was handed and both surfaces. */
     async function run(input: Record<string, unknown>) {
@@ -8848,7 +9162,7 @@ describe('off_search_products', () => {
         });
 
         expect(both.structured.exclusion_coverage).toBe(
-          `An exclusion also passes every product with no allergen or trace data entered, which Open Food Facts cannot tell apart from a product free of the excluded allergens and traces, so a result here is not confirmed free of them. Check each product's allergens_tags and traces_tags with off_get_product before relying on it. ${NAMES_FILTER}`,
+          `An exclusion also passes every product with no allergen or trace data entered, which Open Food Facts cannot tell apart from a product free of the excluded allergens and traces, so a result here is not confirmed free of them. Check each product's ingredients_text, allergens_tags, and traces_tags with off_get_product before relying on it. ${NAMES_FILTER}`,
         );
       });
 
@@ -9706,11 +10020,44 @@ describe('off_search_products on a local mirror, end to end (#79)', () => {
       expect(paths()).toEqual(['/autocomplete', '/search']);
       const [, init] = vi.mocked(global.fetch).mock.calls[1] ?? [];
       expect(JSON.parse(String(init?.body))).toMatchObject({
-        q: 'ingredients_tags:"en:inulin"',
+        q: 'ingredients_tags:"en:inulin" -obsolete:true',
         page: 11,
         page_size: 2,
       });
     });
+  });
+
+  it.each([7, 8])('gates packager and store filters on full load v%d', async (loadVersion) => {
+    const path = join(dir, 'stores.sqlite');
+    const rows = ['Lidl', 'lidl', 'LIDL', 'Other'].map((name, i) =>
+      jar(i + 1, {
+        stores_tags: [name],
+        emb_codes_tags:
+          i === 2
+            ? []
+            : ['fr-38-409-001-ec', 'emb-38409b', ...(i === 1 ? [] : [`dk-m198-e${i ? 'f' : 'c'}`])],
+      }),
+    );
+    await writeStore(path, rows, true, { loadVersion, rowVersion: 8 });
+    await serve(path);
+    if (loadVersion === 7) {
+      const refused = await call({ store: 'Lidl', packager_code: 'EMB 38409B', page: 11 });
+      expect(refused.text).toContain('packager_code');
+      expect(refused.structured).toMatchObject({
+        error: { data: { reason: 'page_out_of_range' } },
+      });
+      return;
+    }
+    expect((await call({ store: 'Lidl' })).structured).toMatchObject({
+      source: 'off_mirror',
+      total: 3,
+    });
+    expect((await call({ packager_code: 'EMB 38409B' })).structured.total).toBe(3);
+    // One Danish plant, held under both the folded suffix and the one the pack prints.
+    expect((await call({ packager_code: 'DK M198 EF' })).structured.total).toBe(2);
+    expect(
+      (await call({ store: 'Lidl', packager_code: 'FR 38.409.001 CE' })).structured.total,
+    ).toBe(2);
   });
 
   describe('origin filters (#113)', () => {
@@ -9803,6 +10150,8 @@ describe('off_search_products on a local mirror, end to end (#79)', () => {
       item(13, 'Granola A', { popularity_key: 200, ...sugars(3.5) }),
       item(14, 'Granola B', { popularity_key: 190, ...sugars(3.6) }),
       item(15, 'Granola C', { popularity_key: 180 }),
+      item(16, 'Potatoes', { popularity_key: 170 }),
+      item(17, "Potatoes O'Brien", { popularity_key: 160 }),
     ];
     const at = (...ns: number[]) => ns.map((n) => `60000000000${String(n).padStart(2, '0')}`);
     const SUGARS_GT = (value: number) => [{ nutrient: 'sugars', operator: 'gt', value }];
@@ -9855,6 +10204,17 @@ describe('off_search_products on a local mirror, end to end (#79)', () => {
         expect(structured.total).toBe(ns.length);
       });
 
+      it.each(["'", '’', '‘', 'ʼ'])(
+        'requires the name in Potatoes O%sBrien (#133)',
+        async (mark) => {
+          const { structured, text, barcodes } = await call({ query: `potatoes o${mark}brien` });
+          expect(structured).toMatchObject({ source: 'off_mirror', total: 1 });
+          expect(barcodes).toEqual(at(17));
+          expect(text).toContain("Potatoes O'Brien");
+          expect(global.fetch).not.toHaveBeenCalled();
+        },
+      );
+
       it('serves elided stop words locally past the default text budget', async () => {
         for (const word of ["l'a", 'l’a', "d'une", 'dell’un', 'the’s', 'it’s']) {
           for (const query of [`sauce ${word}`, `${word} ½ sauce soy`]) {
@@ -9870,10 +10230,10 @@ describe('off_search_products on a local mirror, end to end (#79)', () => {
       it.each([
         ['½ soy', 'soy'],
         ['½', '½'],
-        ["sauce l'and", "sauce l'and"],
-        ['sauce with_the', 'sauce with_the'],
-        ['sauce so.y', 'sauce so.y'],
-        ['sauce s_o_y', 'sauce s_o_y'],
+        ["sauce l'and", "((-obsolete:true sauce l'and) OR (-obsolete:true sauce l’and))"],
+        ['sauce with_the', '-obsolete:true sauce with_the'],
+        ['sauce so.y', '-obsolete:true sauce so.y'],
+        ['sauce s_o_y', '-obsolete:true sauce s_o_y'],
       ])('leaves %j to the text index intact after tokenization', async (query, q) => {
         const { structured, text } = await call({ query });
         expect(structured.source).toBe('off_api');
@@ -10060,14 +10420,16 @@ describe('off_search_products on a local mirror, end to end (#79)', () => {
         'environmental_score_grade',
         'categories',
         'completeness',
+        'obsolete',
+        'obsolete_since_date',
         'last_modified_t',
         'created_t',
       ];
       const langs = TEXT_SEARCH_LANGS;
       expect(bodies).toEqual([
-        { q: 'soy sauce', langs, fields: FIELDS, page: 1, page_size: 20 },
+        { q: '-obsolete:true soy sauce', langs, fields: FIELDS, page: 1, page_size: 20 },
         {
-          q: 'nutriments.sugars_100g:{3.5 TO *}',
+          q: 'nutriments.sugars_100g:{3.5 TO *} -obsolete:true',
           langs,
           fields: [...FIELDS, 'nutriments'],
           page: 1,
@@ -10075,7 +10437,7 @@ describe('off_search_products on a local mirror, end to end (#79)', () => {
           sort_by: '-popularity_key',
         },
         {
-          q: 'ingredients_tags:"en:inulin"',
+          q: 'ingredients_tags:"en:inulin" -obsolete:true',
           langs,
           fields: FIELDS,
           page: 1,
@@ -10114,7 +10476,13 @@ describe('off_search_products on a local mirror, end to end (#79)', () => {
      * no states (4), and one whose list declares sesame (3); 6 and 7 are named "Classic hummus".
      */
     const HUMMUS_LINES = [
-      hummus(1, { popularity_key: 90, ...COMPLETED, ...fat(8) }),
+      hummus(1, {
+        popularity_key: 90,
+        ...COMPLETED,
+        ...fat(8),
+        allergens_tags: [],
+        traces_tags: ['en:sesame-seeds'],
+      }),
       hummus(2, { popularity_key: 80, ...TO_BE_COMPLETED, ...fat(9) }),
       hummus(3, {
         popularity_key: 70,
@@ -10161,6 +10529,30 @@ describe('off_search_products on a local mirror, end to end (#79)', () => {
         const path = join(dir, 'v6-hummus.sqlite');
         await writeStore(path, HUMMUS_LINES, true, { loadVersion: 6, rowVersion: 6 });
         await serve(path);
+      });
+
+      it('uses the stored lists on a trace search with nutrient constraints, bypassing the store for exact keys (#141, #142)', async () => {
+        const matched = await call({
+          traces_tag: 'en:sesame-seeds',
+          nutrient_filters: FAT_BELOW_10,
+        });
+        expect(matched.structured).toMatchObject({
+          source: 'off_mirror',
+          products: [
+            {
+              allergens_tags: [],
+              traces_tags: ['en:sesame-seeds'],
+              indexed_nutriments: { fat_100g: 8 },
+            },
+          ],
+        });
+        expect(matched.structured).not.toHaveProperty('exclusion_coverage');
+        expect(matched.text).toContain('**Allergens:** []');
+        expect(matched.text).toContain('**Traces:** en:sesame-seeds');
+        expect(searchRequests()).toEqual([]);
+        const exact = await call({ facet_filter: { facet: 'allergens', value: 'fr:Avoine' } });
+        expect(exact.structured.source).toBe('off_api');
+        expect(searchRequests()).toEqual(['search.openfoodfacts.org/search']);
       });
 
       it('serves the hummus search from the store, keeping only records with a list entered, on both surfaces', async () => {
@@ -10299,7 +10691,7 @@ describe('off_search_products on a local mirror, end to end (#79)', () => {
         return [];
       });
       const FIELDS =
-        'code%2Cproduct_name%2Cbrands%2Cquantity%2Cnutriscore_grade%2Cnova_group%2Cecoscore_grade%2Ccategories_tags%2Ccompleteness%2Clast_modified_t%2Ccreated_t';
+        'code%2Cproduct_name%2Cbrands%2Cquantity%2Cnutriscore_grade%2Cnova_group%2Cecoscore_grade%2Ccategories_tags%2Ccompleteness%2Cobsolete%2Cobsolete_since_date%2Clast_modified_t%2Ccreated_t%2Callergens_tags%2Ctraces_tags';
       const TAGS = 'categories_tags=en%3Ahummus&allergens_tags=-en%3Asesame-seeds';
       const CLAUSES = 'categories:"en:hummus" -allergens:"en:sesame-seeds"';
       const STATES_CLAUSES =
@@ -10314,10 +10706,13 @@ describe('off_search_products on a local mirror, end to end (#79)', () => {
       expect(sent[2]).toBe(
         `https://world.openfoodfacts.org/api/v2/search?fields=${FIELDS}&${TAGS}&states_tags=en%3Aingredients-completed&page=1&page_size=20`,
       );
-      expect([q(sent[3]), q(sent[5])]).toEqual([`${CLAUSES} classic`, `${STATES_CLAUSES} classic`]);
+      expect([q(sent[3]), q(sent[5])]).toEqual([
+        `${CLAUSES} -obsolete:true classic`,
+        `${STATES_CLAUSES} -obsolete:true classic`,
+      ]);
       expect([q(sent[6]), q(sent[8])]).toEqual([
-        `${CLAUSES} nutriments.fat_100g:{* TO 10}`,
-        `${STATES_CLAUSES} nutriments.fat_100g:{* TO 10}`,
+        `${CLAUSES} nutriments.fat_100g:{* TO 10} -obsolete:true`,
+        `${STATES_CLAUSES} nutriments.fat_100g:{* TO 10} -obsolete:true`,
       ]);
     });
   });
@@ -10353,7 +10748,8 @@ describe('off_search_products on a local mirror, end to end (#79)', () => {
     /** A full load built at record version 4, which keys every brand. */
     const KEYED = { loadVersion: 4, rowVersion: 4 };
     /** `7-Up` as the live tag path sends it: as given, then each key of its entry. */
-    const SEVEN_UP_LIVE = '7-Up|xx:7-up!|xx:7up!|xx:seven-up!';
+    const SEVEN_UP_LIVE =
+      '7-Up|xx:7-up!|xx:7up!|xx:seven-up!|xx:7-UP!|xx:7UP!|xx:Seven-Up!|xx:SEVEN-UP!|xx:7 up!|xx:7 Up!|xx:7 UP!|xx:seven up!|xx:Seven Up!|xx:SEVEN UP!';
     let path: string;
 
     beforeEach(async () => {
@@ -10508,7 +10904,9 @@ describe('off_search_products on a local mirror, end to end (#79)', () => {
       );
 
       expect(result.source).toBe('off_api');
-      expect(liveSearch()).toMatchObject({ brands_tags: 'Nestlé|xx:nestle!' });
+      expect(liveSearch()).toMatchObject({
+        brands_tags: 'Nestlé|xx:nestle!|xx:nestlé!|xx:NESTLÉ!|xx:Nestle!|xx:NESTLE!',
+      });
       expect(
         (ctx.log as MockContextLogger).calls.filter(({ level }) => level === 'warning'),
       ).toEqual([
@@ -10538,12 +10936,12 @@ describe('off_search_products on a local mirror, end to end (#79)', () => {
           expect(structured).toMatchObject({ total: 4581, source: 'off_api' });
           expect(liveSearches()).toEqual([
             expect.objectContaining({
-              brands_tags: 'Nestlé|xx:nestle!',
+              brands_tags: 'Nestlé|xx:nestle!|xx:nestlé!|xx:NESTLÉ!|xx:Nestle!|xx:NESTLE!',
               page: '1',
               page_size: '2',
             }),
             expect.objectContaining({
-              brands_tags: 'Nestlé|xx:nestle!',
+              brands_tags: 'Nestlé|xx:nestle!|xx:nestlé!|xx:NESTLÉ!|xx:Nestle!|xx:NESTLE!',
               page: '1',
               page_size: '1',
             }),
@@ -10689,11 +11087,11 @@ describe('off_search_products on a local mirror, end to end (#79)', () => {
       expect(structured.source).toBe('off_api');
       expect(paths()).toEqual(['/api/v2/search']);
       const searchUrl = new URL(String(vi.mocked(global.fetch).mock.calls[0]?.[0]));
-      expect(searchUrl.searchParams.get('brands_tags')).toBe('Nutella|xx:nutella!');
+      expect(searchUrl.searchParams.get('brands_tags')).toBe('Nutella|xx:nutella!|xx:NUTELLA!');
     });
 
-    it('sends a brand that is its own key exactly the live request it always sent, with OFF_MIRROR_PATH unset', async () => {
-      // Characterization: `nutella` keys to itself and is in no synonym entry, so nothing is added.
+    it('sends a brand that is its own key with typed spellings, with OFF_MIRROR_PATH unset', async () => {
+      // A brand without synonyms can still occur under typed names.
       await serve(undefined);
 
       const { structured } = await call({ brands_tag: 'nutella', page: 1, page_size: 2 });
@@ -10710,7 +11108,7 @@ describe('off_search_products on a local mirror, end to end (#79)', () => {
         'page',
         'page_size',
       ]);
-      expect(searchUrl.searchParams.get('brands_tags')).toBe('nutella');
+      expect(searchUrl.searchParams.get('brands_tags')).toBe('nutella|xx:Nutella!|xx:NUTELLA!');
       expect(searchUrl.searchParams.get('page')).toBe('1');
       expect(searchUrl.searchParams.get('page_size')).toBe('2');
     });

@@ -2261,6 +2261,16 @@ const STORED_BRAND_TAGS: [string, string][] = [
 ];
 
 describe('brand IDs on both search paths (#98)', () => {
+  it.each(['Tesco', 'tesco', 'xx:TESCO'])('covers typed capitals for %s (#136)', (value) => {
+    expect(brandTextIds(value).sort()).toEqual(['tesco', 'xx:TESCO', 'xx:Tesco', 'xx:tesco']);
+  });
+
+  it.each(['‘', 'ʼ', '’', "'"])('matches both stored apostrophes for %s (#137)', (mark) => {
+    expect(brandTextIds(`Ben & Jerry${mark}s`)).toEqual(
+      expect.arrayContaining(["xx:Ben & Jerry's", 'xx:Ben & Jerry’s', 'ben-jerry-s']),
+    );
+  });
+
   it.each(STORED_BRAND_TAGS)(
     'reaches %j under %j, the tag Product Opener stores, on the live tag path and the text path',
     (input, stored) => {
@@ -2271,30 +2281,143 @@ describe('brand IDs on both search paths (#98)', () => {
 });
 
 describe('brandLiveIds', () => {
-  it.each([['nutella'], ['heinz'], ['nutell'], ['ブルボン']])(
-    'sends %j, a brand that keys to itself, as given alone: the request a brand always sent',
-    (brand) => {
-      expect(brandLiveIds(brand)).toEqual([brand]);
-    },
-  );
+  it.each([
+    ['nutella', ['nutella', 'xx:Nutella!', 'xx:NUTELLA!']],
+    ['heinz', ['heinz', 'xx:Heinz!', 'xx:HEINZ!']],
+    ['nutell', ['nutell', 'xx:Nutell!', 'xx:NUTELL!']],
+    ['ブルボン', ['ブルボン']],
+  ])('sends %j with its exact typed variants', (brand, ids) => {
+    expect(brandLiveIds(brand)).toEqual(ids);
+  });
 
   it.each<[string, string[]]>([
     // Live 2026-11-24: 16 products as given, 23 with the key beside it.
-    ['Красный Октябрь', ['Красный Октябрь', 'xx:красный-октябрь!']],
-    ['  Nutella  ', ['Nutella', 'xx:nutella!']],
-    ['xx:nutella', ['xx:nutella', 'xx:nutella!']],
-    ['ΌΛΥΜΠΟΣ', ['ΌΛΥΜΠΟΣ', 'xx:όλυμποσ!']],
+    [
+      'Красный Октябрь',
+      [
+        'Красный Октябрь',
+        'xx:красный-октябрь!',
+        'xx:красный октябрь!',
+        'xx:КРАСНЫЙ ОКТЯБРЬ!',
+        'xx:Красный-Октябрь!',
+        'xx:КРАСНЫЙ-ОКТЯБРЬ!',
+      ],
+    ],
+    ['  Nutella  ', ['Nutella', 'xx:nutella!', 'xx:NUTELLA!']],
+    ['xx:nutella', ['xx:nutella', 'xx:nutella!', 'xx:Nutella!', 'xx:NUTELLA!']],
+    ['ΌΛΥΜΠΟΣ', ['ΌΛΥΜΠΟΣ', 'xx:όλυμποσ!', 'xx:όλυμπος!', 'xx:Όλυμπος!', 'xx:Όλυμποσ!']],
   ])('sends %j as given, then its key as an exact stored tag', (input, ids) => {
     expect(brandLiveIds(input)).toEqual(ids);
   });
 
   it.each<[string, string[]]>([
-    ['7-Up', ['7-Up', 'xx:7-up!', 'xx:7up!', 'xx:seven-up!']],
-    ['7 Up', ['7 Up', 'xx:7-up!', 'xx:7up!', 'xx:seven-up!']],
-    ['Seven Up', ['Seven Up', 'xx:seven-up!', 'xx:7up!', 'xx:7-up!']],
-    ['7up', ['7up', 'xx:7-up!', 'xx:seven-up!']],
-    ['Andechser', ['Andechser', 'xx:andechser!', 'xx:andechser-natur!']],
-    ['kelloggs', ['kelloggs', 'xx:kellogg-s!', 'xx:kellogg!']],
+    [
+      '7-Up',
+      [
+        '7-Up',
+        'xx:7-up!',
+        'xx:7up!',
+        'xx:seven-up!',
+        'xx:7-UP!',
+        'xx:7UP!',
+        'xx:Seven-Up!',
+        'xx:SEVEN-UP!',
+        'xx:7 up!',
+        'xx:7 Up!',
+        'xx:7 UP!',
+        'xx:seven up!',
+        'xx:Seven Up!',
+        'xx:SEVEN UP!',
+      ],
+    ],
+    [
+      '7 Up',
+      [
+        '7 Up',
+        'xx:7-up!',
+        'xx:7up!',
+        'xx:seven-up!',
+        'xx:7 up!',
+        'xx:7 UP!',
+        'xx:7-Up!',
+        'xx:7-UP!',
+        'xx:7UP!',
+        'xx:Seven-Up!',
+        'xx:SEVEN-UP!',
+        'xx:seven up!',
+        'xx:Seven Up!',
+        'xx:SEVEN UP!',
+      ],
+    ],
+    [
+      'Seven Up',
+      [
+        'Seven Up',
+        'xx:seven-up!',
+        'xx:7up!',
+        'xx:7-up!',
+        'xx:seven up!',
+        'xx:SEVEN UP!',
+        'xx:Seven-Up!',
+        'xx:SEVEN-UP!',
+        'xx:7UP!',
+        'xx:7-Up!',
+        'xx:7-UP!',
+        'xx:7 up!',
+        'xx:7 Up!',
+        'xx:7 UP!',
+      ],
+    ],
+    [
+      '7up',
+      [
+        '7up',
+        'xx:7-up!',
+        'xx:seven-up!',
+        'xx:7UP!',
+        'xx:7-Up!',
+        'xx:7-UP!',
+        'xx:Seven-Up!',
+        'xx:SEVEN-UP!',
+        'xx:7 up!',
+        'xx:7 Up!',
+        'xx:7 UP!',
+        'xx:seven up!',
+        'xx:Seven Up!',
+        'xx:SEVEN UP!',
+      ],
+    ],
+    [
+      'Andechser',
+      [
+        'Andechser',
+        'xx:andechser!',
+        'xx:andechser-natur!',
+        'xx:ANDECHSER!',
+        'xx:Andechser-Natur!',
+        'xx:ANDECHSER-NATUR!',
+        'xx:andechser natur!',
+        'xx:Andechser Natur!',
+        'xx:ANDECHSER NATUR!',
+      ],
+    ],
+    [
+      'kelloggs',
+      [
+        'kelloggs',
+        'xx:kellogg-s!',
+        'xx:kellogg!',
+        'xx:Kelloggs!',
+        'xx:KELLOGGS!',
+        'xx:Kellogg-S!',
+        'xx:KELLOGG-S!',
+        'xx:Kellogg!',
+        'xx:KELLOGG!',
+        'xx:kellogg s!',
+        'xx:Kellogg S!',
+        'xx:KELLOGG S!',
+      ],
+    ],
   ])('sends %j as given, then every key of its brand entry that differs from it', (input, ids) => {
     expect(brandLiveIds(input)).toEqual(ids);
   });
@@ -2312,8 +2435,8 @@ describe('brandLiveIds', () => {
   it.each<[string, string[]]>([
     ['-196', ['xx:-196!', 'xx:196!']],
     ['-PLOSION', ['xx:-PLOSION!', 'xx:plosion!']],
-    // Not hyphen-led to Product Opener, which reads the prefix first.
-    ['xx:-196', ['xx:-196', 'xx:196!']],
+    // Product Opener reads the prefix first. Also match the exact contributor spelling.
+    ['xx:-196', ['xx:-196', 'xx:196!', 'xx:-196!']],
   ])('sends %j, a hyphen-led brand, so the hyphen never negates (#126)', (brand, ids) => {
     expect(brandLiveIds(brand)).toEqual(ids);
   });
@@ -2493,11 +2616,50 @@ describe('a value as /api/v2/search reads it (#126)', () => {
 describe('brandTextIds', () => {
   it.each<[string, string[]]>([
     // Live 2026-11-24: Heinz under `xx:heinz` (3,157) and bare `heinz` (523).
-    ['heinz', ['xx:heinz', 'heinz']],
+    ['heinz', ['xx:heinz', 'heinz', 'xx:Heinz', 'xx:HEINZ']],
     // Live 2026-11-24: 16 under the typed form, 7 under the slug.
-    ['Красный Октябрь', ['xx:Красный Октябрь', 'красный-октябрь', 'xx:красный-октябрь']],
-    ['xx:Красный Октябрь', ['xx:Красный Октябрь', 'красный-октябрь', 'xx:красный-октябрь']],
-    ["en:Ben & Jerry's", ["xx:Ben & Jerry's", 'ben-jerry-s', 'xx:ben-jerry-s']],
+    [
+      'Красный Октябрь',
+      [
+        'xx:Красный Октябрь',
+        'красный-октябрь',
+        'xx:красный-октябрь',
+        'xx:красный октябрь',
+        'xx:КРАСНЫЙ ОКТЯБРЬ',
+        'xx:Красный-Октябрь',
+        'xx:КРАСНЫЙ-ОКТЯБРЬ',
+      ],
+    ],
+    [
+      'xx:Красный Октябрь',
+      [
+        'xx:Красный Октябрь',
+        'красный-октябрь',
+        'xx:красный-октябрь',
+        'xx:красный октябрь',
+        'xx:КРАСНЫЙ ОКТЯБРЬ',
+        'xx:Красный-Октябрь',
+        'xx:КРАСНЫЙ-ОКТЯБРЬ',
+      ],
+    ],
+    [
+      "en:Ben & Jerry's",
+      [
+        "xx:Ben & Jerry's",
+        'ben-jerry-s',
+        'xx:ben-jerry-s',
+        'xx:Ben & Jerry’s',
+        "xx:ben & jerry's",
+        'xx:ben & jerry’s',
+        "xx:BEN & JERRY'S",
+        'xx:BEN & JERRY’S',
+        'xx:Ben-Jerry-S',
+        'xx:BEN-JERRY-S',
+        'xx:ben jerry s',
+        'xx:Ben Jerry S',
+        'xx:BEN JERRY S',
+      ],
+    ],
   ])('sends %j as typed under xx:, then its key bare and under xx:', (input, ids) => {
     expect(brandTextIds(input)).toEqual(ids);
   });
@@ -2511,6 +2673,16 @@ describe('brandTextIds', () => {
       'xx:7up',
       'seven-up',
       'xx:seven-up',
+      'xx:7-UP',
+      'xx:7UP',
+      'xx:Seven-Up',
+      'xx:SEVEN-UP',
+      'xx:7 up',
+      'xx:7 Up',
+      'xx:7 UP',
+      'xx:seven up',
+      'xx:Seven Up',
+      'xx:SEVEN UP',
     ]);
     expect(brandTextIds('Andechser')).toEqual([
       'xx:Andechser',
@@ -2518,6 +2690,12 @@ describe('brandTextIds', () => {
       'xx:andechser',
       'andechser-natur',
       'xx:andechser-natur',
+      'xx:ANDECHSER',
+      'xx:Andechser-Natur',
+      'xx:ANDECHSER-NATUR',
+      'xx:andechser natur',
+      'xx:Andechser Natur',
+      'xx:ANDECHSER NATUR',
     ]);
   });
 
@@ -2526,11 +2704,29 @@ describe('brandTextIds', () => {
    * 2026-11-24 the index holds 10 Όλυμπος products under `όλυμπος` and none under `όλυμποσ`.
    */
   it.each<[string, string[]]>([
-    ['ΌΛΥΜΠΟΣ', ['xx:ΌΛΥΜΠΟΣ', 'όλυμποσ', 'xx:όλυμποσ', 'όλυμπος', 'xx:όλυμπος']],
-    ['Όλυμπος', ['xx:Όλυμπος', 'όλυμποσ', 'xx:όλυμποσ', 'όλυμπος', 'xx:όλυμπος']],
+    [
+      'ΌΛΥΜΠΟΣ',
+      ['xx:ΌΛΥΜΠΟΣ', 'όλυμποσ', 'xx:όλυμποσ', 'όλυμπος', 'xx:όλυμπος', 'xx:Όλυμπος', 'xx:Όλυμποσ'],
+    ],
+    [
+      'Όλυμπος',
+      ['xx:Όλυμπος', 'όλυμποσ', 'xx:όλυμποσ', 'όλυμπος', 'xx:όλυμπος', 'xx:ΌΛΥΜΠΟΣ', 'xx:Όλυμποσ'],
+    ],
     [
       'xx:ΣΟΦΟΣ ΚΑΦΕΣ',
-      ['xx:ΣΟΦΟΣ ΚΑΦΕΣ', 'σοφοσ-καφεσ', 'xx:σοφοσ-καφεσ', 'σοφος-καφες', 'xx:σοφος-καφες'],
+      [
+        'xx:ΣΟΦΟΣ ΚΑΦΕΣ',
+        'σοφοσ-καφεσ',
+        'xx:σοφοσ-καφεσ',
+        'σοφος-καφες',
+        'xx:σοφος-καφες',
+        'xx:σοφος καφες',
+        'xx:Σοφος Καφες',
+        'xx:Σοφοσ-Καφεσ',
+        'xx:ΣΟΦΟΣ-ΚΑΦΕΣ',
+        'xx:σοφοσ καφεσ',
+        'xx:Σοφοσ Καφεσ',
+      ],
     ],
   ])('sends %j also under the final-ς spelling of its key', (input, ids) => {
     expect(brandTextIds(input)).toEqual(ids);
@@ -2538,7 +2734,7 @@ describe('brandTextIds', () => {
 
   it.each([
     // A sigma that opens a word, or sits inside one, is never final.
-    ['ΜΑΣΤΙΧΑ', ['xx:ΜΑΣΤΙΧΑ', 'μαστιχα', 'xx:μαστιχα']],
+    ['ΜΑΣΤΙΧΑ', ['xx:ΜΑΣΤΙΧΑ', 'μαστιχα', 'xx:μαστιχα', 'xx:Μαστιχα']],
     ['Σ', ['xx:Σ', 'σ', 'xx:σ']],
   ])('sends %j under one spelling of its key when no sigma ends a word', (input, ids) => {
     expect(brandTextIds(input)).toEqual(ids);
@@ -2555,7 +2751,7 @@ describe('brandTextIds', () => {
   );
 
   it('matches no entry by part of a name: nutell keys to itself alone', () => {
-    expect(brandTextIds('nutell')).toEqual(['xx:nutell', 'nutell']);
+    expect(brandTextIds('nutell')).toEqual(['xx:nutell', 'nutell', 'xx:Nutell', 'xx:NUTELL']);
   });
 });
 
@@ -2627,6 +2823,7 @@ describe('brand slug timing', () => {
     ['breaks throughout', (n: number) => '  \r\n'.repeat(n / 4)],
     ['a long dash run', (n: number) => '-'.repeat(n)],
     ['dots between letters', (n: number) => 'a.'.repeat(n / 2)],
+    ['mixed apostrophes', (n: number) => "a’b'cʼ".repeat(n / 6)],
     ['folded letters that expand', (n: number) => 'ßœæ'.repeat(n / 3)],
     ['capital sigmas', (n: number) => 'Σ'.repeat(n)],
     // A whole-string lowercase looks past case-ignorable marks on both sides of each capital sigma.

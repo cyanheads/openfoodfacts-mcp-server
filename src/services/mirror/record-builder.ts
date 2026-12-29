@@ -43,12 +43,13 @@ import { brandKey } from '@/services/taxonomy/brand-keys.js';
 import { searchNames } from './search-names.js';
 
 /** Bumped whenever the projection or tag set changes; the store re-ingests every row stamped with an older version. */
-export const MIRROR_RECORD_VERSION = 7;
+export const MIRROR_RECORD_VERSION = 8;
 
 /**
  * The record version that added each doc field a version-1 row lacks: 2 added `generic_name` and
  * `nutrient_levels`; 3 added `lang`, `ingredients_text_languages`, `nutriscore_score`,
  * `ecoscore_score`, `image_ingredients_url`, and `image_nutrition_url`; 6 added the NOVA markers.
+ * Version 8 added the Nutri-Score breakdown and the two data-quality severity lists.
  * Two fields an older row holds without a part a later version added count from that version:
  * `ingredients`, whose parsed shares came at 6, and `nutriments`, whose modifiers came at 7.
  */
@@ -64,6 +65,11 @@ const FIELD_SINCE: ReadonlyMap<string, number> = new Map([
   ['nova_groups_markers', 6],
   ['ingredients', 6],
   ['nutriments', 7],
+  ['stores_tags', 8],
+  ['emb_codes_tags', 8],
+  ['nutriscore_data', 8],
+  ['data_quality_errors_tags', 8],
+  ['data_quality_warnings_tags', 8],
 ]);
 
 /** What an older row's modifiers are named as when unread: the row keeps its figures. */
@@ -132,7 +138,8 @@ export interface MirrorRecord {
  * `ecoscore_tags` copy an older record may hold alone; rows carry it from
  * `GREEN_SCORE_RECORD_VERSION`. `states` indexes one value of `states_tags`,
  * `INGREDIENTS_COMPLETED_STATE`, from `TEXT_SEARCH_RECORD_VERSION`. Ingredient origins are
- * indexed from `NAMES_AND_ORIGINS_RECORD_VERSION`.
+ * indexed from `NAMES_AND_ORIGINS_RECORD_VERSION`, stores and packager codes from
+ * `STORE_AND_PACKAGER_RECORD_VERSION`.
  */
 export const MIRROR_TAG_FACETS = [
   'categories',
@@ -147,6 +154,8 @@ export const MIRROR_TAG_FACETS = [
   'environmental_score',
   'countries',
   'origins',
+  'stores',
+  'emb_codes',
   'states',
 ] as const;
 
@@ -181,6 +190,9 @@ export const TEXT_SEARCH_RECORD_VERSION = 5;
 /** Both language-specific name terms and origin keys require a full load at this version. */
 export const NAMES_AND_ORIGINS_RECORD_VERSION = 6;
 
+/** Both provenance filters need complete postings across the loaded export. */
+export const STORE_AND_PACKAGER_RECORD_VERSION = 8;
+
 const TAG_FACETS: ReadonlySet<string> = new Set(MIRROR_TAG_FACETS);
 
 /**
@@ -202,8 +214,8 @@ function nutrientValues(
 
 /**
  * The one place the tag key format lives. `facet` is the search tool's tag-filter facet name, and
- * `storedTag` the value as the export stores it in `<facet>_tags`, except a brand, which is
- * `brandTag`'s form (`xx:` and its `brandKey`). Product Opener stores a brand the taxonomy does not
+ * `storedTag` the value as the export stores it in `<facet>_tags`, except stores (the bare slug)
+ * and brands (`xx:` and the slug). Product Opener stores a brand the taxonomy does not
  * know as typed on a schema 1004 record (`xx:Slimfast`, `xx:Красный Октябрь`) and as its slug on an
  * older one (`xx:красный-октябрь`, or bare `красный-октябрь`), and its tag search compares the
  * stored text exactly, so live splits one brand across spellings no single query reaches. Keyed by
@@ -240,13 +252,15 @@ const NOVA_GROUP_TAGS: ReadonlyMap<string, string> = new Map([
  * brands the value Product Opener's tag search matches (`add_params_to_query` in
  * `lib/ProductOpener/Display.pm`): a NOVA digit is its taxonomy id, and an additive id is cut at its
  * first hyphen. A brand, given in any spelling, is `brandTag`'s form, the key the builder indexes
- * every stored spelling of it under; one that slugs to nothing matches no product. Every other
+ * every stored spelling of it under. A store uses its bare key without brand synonyms. Every other
  * facet stores the canonical id as given. Throws for a facet outside `MIRROR_TAG_FACETS`, a
  * programmer error at the query seam.
  */
 export function toStoredTag(facet: string, canonicalValue: string): string {
   if (!TAG_FACETS.has(facet)) throw new Error(`Unknown mirror tag facet: ${facet}`);
   switch (facet) {
+    case 'stores':
+      return brandKey(canonicalValue);
     case 'brands':
       return brandTag(canonicalValue);
     case 'nova_groups':
@@ -439,6 +453,17 @@ const REGENERATED_TAG_FIELDS = new Set([
  * adds parents introduced since the record was saved; the stored hierarchy is the first half.
  */
 function v2Tags(p: Raw, field: string, from: number): unknown {
+  // Before schema 1004 stores_tags held slugs. A v2 read rebuilds the names from stores.
+  if (from < 1004 && field === 'stores_tags' && typeof p.stores === 'string') {
+    return [
+      ...new Set(
+        p.stores
+          .split(',')
+          .map((name) => name.trim())
+          .filter(Boolean),
+      ),
+    ].sort();
+  }
   if (from >= 1004 || !REGENERATED_TAG_FIELDS.has(field)) return p[field];
   const hierarchy = p[`${field.slice(0, -'_tags'.length)}_hierarchy`];
   return Array.isArray(hierarchy) && hierarchy.length > 0 ? hierarchy : p[field];
@@ -1276,6 +1301,7 @@ export function buildMirrorRecord(p: unknown): MirrorRecord | null {
   }
   set('nutriscore_grade', p.nutriscore_grade);
   set('nutriscore_score', withPerlNumbers(p.nutriscore_score));
+  set('nutriscore_data', withPerlNumbers(p.nutriscore_data));
   set('nova_group', p.nova_group);
   set('nova_groups_markers', p.nova_groups_markers);
   const ecoscore = v2Ecoscore(p, from);
@@ -1301,6 +1327,8 @@ export function buildMirrorRecord(p: unknown): MirrorRecord | null {
     'labels_tags',
     'packaging_tags',
     'origins_tags',
+    'stores_tags',
+    'emb_codes_tags',
     'countries_tags',
   ]) {
     set(field, v2Tags(p, field, from));
@@ -1313,18 +1341,25 @@ export function buildMirrorRecord(p: unknown): MirrorRecord | null {
     typeof p.completeness === 'number' ? perlNumber(p.completeness) : p.completeness,
   );
   set('data_quality_tags', p.data_quality_tags);
+  set('data_quality_errors_tags', p.data_quality_errors_tags);
+  set('data_quality_warnings_tags', p.data_quality_warnings_tags);
+  // The active export normally omits withdrawn products. Never force an older row live for this mark.
+  if (p.obsolete === 'on' || p.obsolete === true) {
+    set('obsolete', p.obsolete);
+    set('obsolete_since_date', p.obsolete_since_date);
+  }
   if (holdsOnlyPreparedFigures(nutriments)) {
     set('_input_sets', withPerlNumbers(nutrition ? nutrition.inputSets : stored?.input_sets));
   }
 
   const tags = new Set<string>();
   for (const facet of MIRROR_TAG_FACETS) {
-    const values = p[`${facet}_tags`];
+    const values = facet === 'stores' ? doc.stores_tags : p[`${facet}_tags`];
     if (!Array.isArray(values)) continue;
     for (const tag of values) {
       if (typeof tag !== 'string') continue;
       if (facet === 'states' && tag !== INGREDIENTS_COMPLETED_STATE) continue;
-      const stored = facet === 'brands' ? brandTag(tag) : tag;
+      const stored = facet === 'brands' || facet === 'stores' ? toStoredTag(facet, tag) : tag;
       if (stored !== '') tags.add(mirrorTagKey(facet, stored));
     }
   }

@@ -6,14 +6,25 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import {
+  BARCODE_CAP,
+  barcodeAliases,
+  barcodeList,
+  groupBarcodes,
+} from '@/mcp-server/tools/barcode-groups.js';
+import {
   mirrorCopyNote,
   mirrorSnapshotTrailer,
   type SourceGroup,
   sourcesLine,
   unreadFieldsNote,
 } from '@/mcp-server/tools/read-source.js';
-import { completenessScore } from '@/mcp-server/tools/record-metadata.js';
-import { barcodeLookupKey, UNREAD_MODIFIERS } from '@/services/mirror/record-builder.js';
+import {
+  completenessScore,
+  withdrawal,
+  withdrawalFields,
+  withdrawalLine,
+} from '@/mcp-server/tools/record-metadata.js';
+import { UNREAD_MODIFIERS } from '@/services/mirror/record-builder.js';
 import {
   applyAsSoldSelection,
   holdsOnlyPreparedFigures,
@@ -23,16 +34,12 @@ import {
   getOpenFoodFactsService,
   type ProductRead,
   type ReadSource,
+  SISTER_DATABASES,
+  SisterProductError,
   type StoredAsSoldRead,
   type UnreadFields,
 } from '@/services/openfoodfacts/openfoodfacts-service.js';
-import {
-  BARCODE_PATTERN,
-  BARCODE_PATTERN_MESSAGE,
-  type RawNutriments,
-  type RawProduct,
-  stripBarcodeSpacing,
-} from '@/services/openfoodfacts/types.js';
+import type { RawNutriments, RawProduct } from '@/services/openfoodfacts/types.js';
 import { mdInline } from '@/utils/markdown.js';
 
 /**
@@ -40,7 +47,7 @@ import { mdInline } from '@/utils/markdown.js';
  * copy holds, so a comparison can use it for each barcode it can identify.
  */
 const COMPARE_FIELDS =
-  'product_name,brands,nutriscore_grade,nutriscore_score,nova_group,ecoscore_grade,ecoscore_score,nutriments,completeness';
+  'product_name,brands,nutriscore_grade,nutriscore_score,nova_group,ecoscore_grade,ecoscore_score,nutriments,completeness,obsolete,obsolete_since_date';
 
 /** The `nutriscore_score` output field's description, one for both product tools. */
 export const NUTRISCORE_POINTS_DESCRIPTION =
@@ -77,7 +84,7 @@ export const MODIFIERS_MEANING =
  * `unprocessed` without being fetched, so one compare never spends more of the per-minute product
  * budget than this.
  */
-export const COMPARE_BARCODE_CAP = 10;
+export const COMPARE_BARCODE_CAP = BARCODE_CAP;
 
 /** The next step for barcodes left unprocessed, sized to the 2-barcode minimum of a compare. */
 function unprocessedNextStep(count: number): string {
@@ -157,23 +164,25 @@ type RenderedFigures = Partial<Record<NutritionKey, number | undefined>> & {
   modifiers?: Partial<Record<ModifierKey, string | undefined>> | undefined;
 };
 
-type CompareRow = NutritionFigures & {
-  barcode: string;
-  product_name?: string;
-  brands?: string;
-  found: boolean;
-  nutriscore_grade?: string;
-  nutriscore_score?: number;
-  nova_group?: number;
-  ecoscore_grade?: string;
-  ecoscore_score?: number;
-  prepared?: NutritionFigures;
-  completeness?: number;
-  stored_as_sold?: StoredAsSold;
-  source?: ReadSource['source'];
-  mirror_as_of?: string;
-  mirror_fields_unread?: string;
-};
+type CompareRow = NutritionFigures &
+  ReturnType<typeof withdrawal> & {
+    barcode: string;
+    product_name?: string;
+    brands?: string;
+    found: boolean;
+    product_type?: SisterProductError['productType'];
+    nutriscore_grade?: string;
+    nutriscore_score?: number;
+    nova_group?: number;
+    ecoscore_grade?: string;
+    ecoscore_score?: number;
+    prepared?: NutritionFigures;
+    completeness?: number;
+    stored_as_sold?: StoredAsSold;
+    source?: ReadSource['source'];
+    mirror_as_of?: string;
+    mirror_fields_unread?: string;
+  };
 
 /**
  * Read every column's per-100 figure of one preparation state, with its modifier. One raw key per
@@ -514,7 +523,7 @@ function buildCompareRow(
   from: ProductRead,
   storedAsSold?: StoredAsSold,
 ): CompareRow {
-  const row: CompareRow = { barcode, found: true };
+  const row: CompareRow = { barcode, found: true, ...withdrawal(raw) };
 
   if (raw.product_name) row.product_name = raw.product_name;
   if (raw.brands) row.brands = raw.brands;
@@ -554,19 +563,9 @@ export const offCompareProductsTool = tool('off_compare_products', {
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
   input: z.object({
-    barcodes: z
-      .array(
-        z
-          .string()
-          .overwrite(stripBarcodeSpacing)
-          .regex(BARCODE_PATTERN, BARCODE_PATTERN_MESSAGE)
-          .describe('Product barcode, digits only: 4–40 digits after any leading zeros.'),
-      )
-      .min(2)
-      .max(100)
-      .describe(
-        `Barcodes in input order; two identical barcodes yield one row. Leading-zero variants share the first spelling (see aliases), except codes starting with 01 followed by at least 14 digits, which Open Food Facts may read as GS1. One call fetches at most ${COMPARE_BARCODE_CAP} distinct barcodes: up to 100 are accepted, and those past the ${COMPARE_BARCODE_CAP}th distinct one are returned in unprocessed. Example: ["3017620422003", "7622210449283"].`,
-      ),
+    barcodes: barcodeList(2).describe(
+      `Barcodes in input order; two identical barcodes yield one row. Leading-zero variants share the first spelling (see aliases), except codes starting with 01 followed by at least 14 digits, which Open Food Facts may read as GS1. One call fetches at most ${COMPARE_BARCODE_CAP} distinct barcodes: up to 100 are accepted, and those past the ${COMPARE_BARCODE_CAP}th distinct one are returned in unprocessed. Example: ["3017620422003", "7622210449283"].`,
+    ),
   }),
 
   output: z.object({
@@ -584,7 +583,16 @@ export const offCompareProductsTool = tool('off_compare_products', {
               .optional()
               .describe('Product name. Absent when not yet entered by contributors.'),
             brands: z.string().optional().describe('Brand name(s), comma-separated.'),
-            found: z.boolean().describe('False if the barcode has no contributor record.'),
+            ...withdrawalFields,
+            found: z
+              .boolean()
+              .describe('False if Open Food Facts has no food record for this barcode.'),
+            product_type: z
+              .enum(['beauty', 'petfood', 'product'])
+              .optional()
+              .describe(
+                'Product type in a sister database, only when reported for a missing food record: beauty (Open Beauty Facts), petfood (Open Pet Food Facts) or product (Open Products Facts).',
+              ),
             nutriscore_grade: z
               .string()
               .optional()
@@ -657,9 +665,9 @@ export const offCompareProductsTool = tool('off_compare_products', {
       ),
     succeeded: z.number().describe('Number of barcodes that resolved to a found product.'),
     not_found: z
-      .array(z.string().describe('Barcode with no contributor record, digits only.'))
+      .array(z.string().describe('Barcode with no food record, digits only.'))
       .describe(
-        'Barcodes Open Food Facts answered for with no contributor record — the product may exist unentered. Never a failed fetch.',
+        'Barcodes Open Food Facts answered for with no food record. The product may exist unentered, or in a sister database when its row carries product_type. Never a failed fetch.',
       ),
     failed: z
       .array(
@@ -692,21 +700,7 @@ export const offCompareProductsTool = tool('off_compare_products', {
       .describe(
         `Distinct barcodes past the ${COMPARE_BARCODE_CAP}th, in input order, never fetched; absent at ${COMPARE_BARCODE_CAP} or fewer. Compare them in another call, or look one up with off_get_product.`,
       ),
-    aliases: z
-      .array(
-        z
-          .object({
-            barcode: z.string().describe('First input spelling for this group, digits only.'),
-            spellings: z
-              .array(z.string().describe('Alternative input spelling, digits only.'))
-              .describe('Distinct alternatives in input order, excluding the first spelling.'),
-          })
-          .describe('One barcode and the spellings that share its outcome.'),
-      )
-      .optional()
-      .describe(
-        'Other leading-zero spellings grouped by the first spelling, including for missing, failed and unprocessed barcodes. Absent when no spellings merged.',
-      ),
+    aliases: barcodeAliases,
   }),
 
   enrichment: {
@@ -764,20 +758,8 @@ export const offCompareProductsTool = tool('off_compare_products', {
   async handler(input, ctx) {
     const svc = getOpenFoodFactsService();
 
-    // Group before the cap so even an unprocessed barcode owns its aliases. A GS1 candidate
-    // stays literal: no normalized key can begin with zero and still be 16 or more digits long.
-    const groups = new Map<string, { barcode: string; spellings: string[] }>();
-    for (const code of new Set(input.barcodes)) {
-      const key = barcodeLookupKey(code) ?? code;
-      const group = groups.get(key);
-      if (group) group.spellings.push(code);
-      else groups.set(key, { barcode: code, spellings: [] });
-    }
-    const ordered = [...groups.values()];
-    const aliases = ordered.filter(({ spellings }) => spellings.length > 0);
-    const distinct = ordered.map(({ barcode }) => barcode);
-    const compared = distinct.slice(0, COMPARE_BARCODE_CAP);
-    const unprocessed = distinct.slice(COMPARE_BARCODE_CAP);
+    const { selected, aliases, unprocessed } = groupBarcodes(input.barcodes);
+    const compared = selected.map(({ barcode }) => barcode);
 
     // A row the local copy holds from before it stored a compared field is served as it is, the
     // field named unread, rather than read live: a reload rewrites rows over hours, and reading each
@@ -810,15 +792,17 @@ export const offCompareProductsTool = tool('off_compare_products', {
     const failed: FailedFetch[] = [];
     let succeeded = 0;
 
-    // Classify by how the fetch settled, never by error text. The service resolves null only for a
-    // barcode Open Food Facts confirmed it has no record of, so a rejection is always a failure to
-    // learn anything about that barcode — reporting it as not_found would assert the opposite.
-    // Failures stay per-barcode so a mixed batch keeps the rows that did resolve.
+    // A named sister database confirms a food miss. Other failures tell us nothing about the barcode.
     for (let i = 0; i < compared.length; i++) {
       const barcode = compared[i] as string;
       const result = settlements[i] as PromiseSettledResult<ProductRead | null>;
 
       if (result.status === 'rejected') {
+        if (result.reason instanceof SisterProductError) {
+          products.push({ barcode, found: false, product_type: result.reason.productType });
+          not_found.push(barcode);
+          continue;
+        }
         failed.push(
           describeFailure(
             barcode,
@@ -892,10 +876,18 @@ export const offCompareProductsTool = tool('off_compare_products', {
       lines.push('');
     }
 
-    if (result.not_found.length > 0) {
-      lines.push(
-        `**Not found:** ${result.not_found.join(', ')} (not yet entered in Open Food Facts)\n`,
+    const sisters = result.products.filter((row) => row.product_type);
+    const ordinary = result.not_found.filter(
+      (code) => !sisters.some((row) => row.barcode === code),
+    );
+    if (ordinary.length > 0) {
+      lines.push(`**Not found:** ${ordinary.join(', ')} (not yet entered in Open Food Facts)\n`);
+    }
+    if (sisters.length) {
+      const listed = result.products.flatMap(({ barcode, product_type }) =>
+        product_type ? [`${barcode} (${product_type}, ${SISTER_DATABASES[product_type]})`] : [],
       );
+      lines.push(`**Recorded in sister databases:** ${listed.join(', ')}\n`);
     }
 
     if (result.failed && result.failed.length > 0) {
@@ -917,11 +909,22 @@ export const offCompareProductsTool = tool('off_compare_products', {
 
     const found = result.products.filter((p) => p.found);
     if (found.length === 0) {
-      lines.push(zeroFoundSummary(result.not_found, result.failed ?? []));
+      if (sisters.length) {
+        lines.push(
+          'No food records resolved. Look up the listed product types in their sister databases.',
+        );
+      } else {
+        lines.push(zeroFoundSummary(result.not_found, result.failed ?? []));
+      }
       return [{ type: 'text' as const, text: lines.join('\n') }];
     }
 
-    // Scores table — includes all products with found status
+    for (const product of found) {
+      const withdrawn = withdrawalLine(product);
+      if (withdrawn) lines.push(`${withdrawn} — ${product.barcode}`);
+    }
+
+    // Keep the full set of answered barcodes in the same order on both surfaces.
     lines.push('### Scores');
     lines.push('| Product | Barcode | Found | Nutri-Score | NOVA | Green-Score | Completeness |');
     lines.push('|:--------|:--------|:------|:------------|:-----|:------------|:-------------|');
@@ -1011,7 +1014,7 @@ export const offCompareProductsTool = tool('off_compare_products', {
 
     // Scoped rather than dropped when an "as prepared" table prints: Scores keeps its N/As even
     // when no as-sold table does.
-    const naScope = asPrepared.length > 0 ? ' outside the "as prepared" table' : '';
+    const naScope = `${sisters.length ? ' for food records' : ''}${asPrepared.length > 0 ? ' outside the "as prepared" table' : ''}`;
     // The rows' sources, one line for the whole comparison, close the answer above its footer,
     // with the fields rows the local copy predates lack. Those are missing because they were not
     // read, so the footer's claim narrows to exclude them.

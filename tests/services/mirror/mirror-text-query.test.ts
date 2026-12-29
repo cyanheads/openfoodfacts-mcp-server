@@ -55,6 +55,18 @@ describe('language-specific name terms', () => {
 });
 
 describe('mirrorTextMatch', () => {
+  it('keeps Turkish suffix analysis in the names index', () => {
+    expect(searchNames({ product_name_tr: "Ve'süt" })).toBe(searchNames({ product_name_tr: 'Ve' }));
+  });
+
+  it.each(["o'brien", 'o’boy', "de'longhi", "ve'süt"])('requires distinctive %s (#133)', (word) => {
+    expect(mirrorTextMatch(`rocky ${word}`)).toEqual(['rocky', word]);
+  });
+
+  it.each(['‘', 'ʼ'])('joins a pasted %s within a word (#137)', (mark) => {
+    expect(mirrorTextMatch(`jerry${mark}s cookie`)).toEqual(["jerry's", 'cookie']);
+  });
+
   it.each([
     ['½ milk', ['milk']],
     ['² milk', ['milk']],
@@ -83,7 +95,7 @@ describe('mirrorTextMatch', () => {
     expect(mirrorTextMatch(`rocky ${word}`)).toBeUndefined();
   });
 
-  it.each(["l'a", 'l’a', "d'une", 'dell’un', "nell'una", 'd’an', "the's", 'it’s', "ve'süt"])(
+  it.each(["l'a", 'l’a', "d'une", 'dell’un', "nell'una", 'd’an', "the's", 'it’s'])(
     'keeps the mirror answer when one analyzer makes %s a stop word',
     (word) => {
       expect(mirrorTextMatch(`rocky ${word}`)).toEqual(['rocky']);

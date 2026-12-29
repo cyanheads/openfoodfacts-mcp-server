@@ -3,7 +3,7 @@
   "shape": "prepared_only",
   "code": "7613035530799",
   "capturedAt": "2026-11-24T07:48:33.000Z",
-  "request": "/api/v2/product/7613035530799.json?fields=product_name,generic_name,brands,quantity,lang,ingredients_text,ingredients_text_languages,ingredients,allergens_tags,traces_tags,additives_tags,ingredients_analysis_tags,nutriscore_grade,nutriscore_score,nova_group,nova_groups_markers,ecoscore_grade,ecoscore_score,nutrient_levels,nutriments,serving_size,serving_quantity,serving_quantity_unit,categories_tags,labels_tags,packaging_tags,origins_tags,countries_tags,image_url,image_ingredients_url,image_nutrition_url,completeness,data_quality_tags,code,last_modified_t,created_t",
+  "request": "/api/v2/product/7613035530799.json?fields=product_name,generic_name,brands,quantity,lang,ingredients_text,ingredients_text_languages,ingredients,allergens_tags,traces_tags,additives_tags,ingredients_analysis_tags,nutriscore_grade,nutriscore_score,nutriscore_data,nova_group,nova_groups_markers,ecoscore_grade,ecoscore_score,nutrient_levels,nutriments,serving_size,serving_quantity,serving_quantity_unit,categories_tags,labels_tags,packaging_tags,origins_tags,stores_tags,emb_codes_tags,countries_tags,image_url,image_ingredients_url,image_nutrition_url,completeness,data_quality_tags,data_quality_errors_tags,data_quality_warnings_tags,obsolete,obsolete_since_date,code,last_modified_t,created_t",
   "lineSource": "GET /api/v2/product/7613035530799.json?fields=raw at 2026-11-01T13:05:23.754Z, image_* and selected_images fields removed",
   "line": {
     "_id": "7613035530799",
@@ -4372,6 +4372,7 @@
         "en:switzerland"
       ],
       "created_t": 1468476332,
+      "data_quality_errors_tags": [],
       "data_quality_tags": [
         "en:photo-and-data-checked-by-an-experienced-contributor",
         "en:ingredients-en-photo-selected",
@@ -4407,8 +4408,17 @@
         "en:nutri-score-grade-from-label-does-not-match-calculated-grade",
         "en:environmental-score-packaging-unspecified-material"
       ],
+      "data_quality_warnings_tags": [
+        "en:ingredients-en-ending-comma",
+        "en:nutrition-data-prepared-without-category-dried-products-to-be-rehydrated",
+        "en:nutriscore-grade-producer-mismatch-nok",
+        "en:nutri-score-grade-from-producer-does-not-match-calculated-grade",
+        "en:nutri-score-grade-from-label-does-not-match-calculated-grade",
+        "en:environmental-score-packaging-unspecified-material"
+      ],
       "ecoscore_grade": "a-plus",
       "ecoscore_score": 90,
+      "emb_codes_tags": [],
       "generic_name": "",
       "image_ingredients_url": "https://images.openfoodfacts.org/images/products/761/303/553/0799/ingredients_en.254.400.jpg",
       "image_nutrition_url": "https://images.openfoodfacts.org/images/products/761/303/553/0799/nutrition_en.352.400.jpg",
@@ -4644,11 +4654,91 @@
         "zinc_prepared_value": 0.00095,
         "zinc_unit": "g"
       },
+      "nutriscore_data": {
+        "components": {
+          "negative": [
+            {
+              "id": "energy",
+              "points": 6,
+              "points_max": 10,
+              "unit": "kJ",
+              "value": 287
+            },
+            {
+              "id": "sugars",
+              "points": 5,
+              "points_max": 10,
+              "unit": "g",
+              "value": 6.3
+            },
+            {
+              "id": "saturated_fat",
+              "points": 1,
+              "points_max": 10,
+              "unit": "g",
+              "value": 1.1
+            },
+            {
+              "id": "salt",
+              "points": 0,
+              "points_max": 20,
+              "unit": "g",
+              "value": 0.12
+            },
+            {
+              "id": "non_nutritive_sweeteners",
+              "points": 0,
+              "points_max": 4,
+              "unit": "number",
+              "value": 0
+            }
+          ],
+          "positive": [
+            {
+              "id": "proteins",
+              "points": 7,
+              "points_max": 7,
+              "unit": "g",
+              "value": 3.8
+            },
+            {
+              "id": "fiber",
+              "points": 0,
+              "points_max": 5,
+              "unit": "g",
+              "value": 1.9
+            },
+            {
+              "id": "fruits_vegetables_legumes",
+              "points": 0,
+              "points_max": 6,
+              "unit": "%",
+              "value": null
+            }
+          ]
+        },
+        "count_proteins": 1,
+        "count_proteins_reason": "beverage",
+        "grade": "c",
+        "is_beverage": 1,
+        "is_cheese": 0,
+        "is_fat_oil_nuts_seeds": 0,
+        "is_red_meat_product": 0,
+        "is_water": 0,
+        "negative_points": 12,
+        "negative_points_max": 54,
+        "positive_nutrients": ["proteins", "fiber", "fruits_vegetables_legumes"],
+        "positive_points": 7,
+        "positive_points_max": 18,
+        "score": 5
+      },
       "nutriscore_grade": "c",
       "nutriscore_score": 5,
       "nutrition_data_per": "100g",
       "nutrition_data_prepared": "on",
       "nutrition_data_prepared_per": "100g",
+      "obsolete": "",
+      "obsolete_since_date": "",
       "origins_tags": ["en:france", "en:africa"],
       "packaging_tags": [
         "en:plastic",
@@ -4665,6 +4755,7 @@
       "serving_quantity": 210,
       "serving_quantity_unit": "g",
       "serving_size": "210 g (portion)",
+      "stores_tags": ["carrefour-fr", "cora", "magasins-u"],
       "traces_tags": []
     },
     "status": 1,

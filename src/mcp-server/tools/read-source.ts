@@ -14,6 +14,9 @@ export const RENAMED_FIELDS = {
   last_modified_t: 'last_modified',
   created_t: 'created',
   nova_groups_markers: 'nova_markers',
+  nutriscore_data: 'nutriscore_components',
+  obsolete: 'taken_off_market',
+  obsolete_since_date: 'taken_off_market_since',
 } as const;
 
 /** Whether this upstream key has a public alias. */
@@ -65,7 +68,7 @@ export function sourcesLine([first, ...rest]: readonly [SourceGroup, ...SourceGr
  * reach the copy only with a full reload: the note bounds the computed values by that instead.
  */
 export function mirrorCopyNote(read: string, mirrorAsOf: string, missed: string): string {
-  return `${read} from ${SOURCE_LABELS.off_mirror}, not the live database: the copy reflects contributor edits through ${mirrorAsOf}, so ${missed}; computed values (Nutri-Score, NOVA group, Green-Score, nutrient levels, estimated nutrients, parsed ingredients and their analysis, additives, allergens and traces, completeness, data-quality tags) are as of the record's last edit or the copy's last full reload (about every 30 days), whichever is later; and a product removed since that reload can still be shown.`;
+  return `${read} from ${SOURCE_LABELS.off_mirror}, not the live database: the copy reflects contributor edits through ${mirrorAsOf}, so ${missed}; computed values (Nutri-Score, NOVA group, Green-Score, nutrient levels, estimated nutrients, parsed ingredients and their analysis, additives, allergens and traces, completeness, data-quality tags) are as of the record's last edit or the copy's last full reload (about every 30 days), whichever is later; and a product removed, taken off the market or moved to a sister database since that reload can still be shown.`;
 }
 
 /**
@@ -85,6 +88,9 @@ export function mirrorSnapshotTrailer(note: string | undefined): string {
 function unreadOutcome(unread: UnreadFields, them: string, mirrorAsOf: string): string {
   switch (unread.outcome) {
     case 'not_found':
+      if (unread.productType) {
+        return `the live read for ${them} found the barcode in a sister database (product type: ${unread.productType}). This copy can still show the food record until its next full reload.`;
+      }
       return `the live read for ${them} found no product under this barcode, which Open Food Facts may have removed at any time since the copy's last full reload (about every 30 days): only a full reload brings a removal, so the copy's edits through ${mirrorAsOf} do not bound it.`;
     case 'failed': {
       const { reason } = unread.error.data ?? {};

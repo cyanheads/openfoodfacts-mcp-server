@@ -18,6 +18,11 @@ import {
   unreadBesideStoredSet,
 } from '@/mcp-server/tools/definitions/compare-products.tool.js';
 import {
+  nutriscoreComponents,
+  nutriscoreLines,
+  readNutriscoreComponents,
+} from '@/mcp-server/tools/nutriscore-components.js';
+import {
   isRenamed,
   mirrorCopyNote,
   mirrorSnapshotTrailer,
@@ -30,6 +35,9 @@ import {
   completenessScore,
   recordDates,
   recordDatesLine,
+  withdrawal,
+  withdrawalFields,
+  withdrawalLine,
 } from '@/mcp-server/tools/record-metadata.js';
 import {
   holdsOnlyPreparedFigures,
@@ -62,10 +70,12 @@ import { mdCodeFence, mdInline } from '@/utils/markdown.js';
  * entry lists its whole set.
  */
 const FIELD_DEPENDENCIES: Record<string, readonly string[]> = {
+  data_quality_tags: ['data_quality_errors_tags', 'data_quality_warnings_tags'],
   ecoscore_score: ['ecoscore_grade'],
   ingredients_text: ['lang'],
   ingredients_text_languages: ['lang'],
   nova_markers: ['nova_group'],
+  nutriscore_components: ['nutriscore_score', 'nutriscore_grade'],
   nutriscore_score: ['nutriscore_grade'],
   nutriments: ['serving_size', 'serving_quantity', 'serving_quantity_unit'],
   nutrient_levels: ['nutriments', 'serving_size', 'serving_quantity', 'serving_quantity_unit'],
@@ -82,6 +92,8 @@ function expandFields(fields: readonly string[]): string[] {
   for (const field of fields) {
     for (const dependency of FIELD_DEPENDENCIES[field] ?? []) expanded.add(dependency);
   }
+  expanded.add('taken_off_market');
+  expanded.add('taken_off_market_since');
   return [...expanded];
 }
 
@@ -519,7 +531,7 @@ function servingSizeLine(
 export const offGetProductTool = tool('off_get_product', {
   title: 'Get Food Product by Barcode',
   description:
-    'Fetch a packaged food product by barcode (4–40 digits: EAN-13, EAN-8, UPC, and the shorter and longer codes Open Food Facts also holds) from Open Food Facts. Returns name and generic name, brand, quantity, ingredients (raw text and parsed list with parsed and estimated percentages), declared allergens, trace allergens the label warns about, additives, the vegan/vegetarian/palm-oil analysis, computed scores (Nutri-Score a–e and Green-Score, each with the points behind its grade, and NOVA 1–4 with its markers), the fat, saturated fat, sugars, and salt levels Open Food Facts computes, nutrition per serving and per 100 g, or per 100 ml for liquids, categories, labels, packaging, origins, countries of sale, image URLs, data completeness, and when the record was last modified and created. The ingredients text is in the record\'s main language and can be a contributor\'s translation. Open Food Facts is a crowd-sourced database — a missing field means "not yet entered by contributors," not that the attribute is absent from the actual product. Nutrition is the exception: Open Food Facts returns one preparation state per read, so a read of prepared figures (_prepared keys) omits as-sold figures the record can still hold; one more product read then fetches the as-sold set the record stores into the as-sold fields, and nutriments.stored_as_sold says how it went. Computed scores carry regional formula caveats and are indicators, not absolute rankings; Nutri-Score points rank products of one kind only. Data is under ODbL 1.0 — cite Open Food Facts in downstream use.',
+    'Fetch a packaged food product by barcode (4–40 digits: EAN-13, EAN-8, UPC, and the shorter and longer codes Open Food Facts also holds) from Open Food Facts. Returns name and generic name, brand, quantity, ingredients (raw text and parsed list with parsed and estimated percentages), declared allergens, trace allergens the label warns about, additives, the vegan/vegetarian/palm-oil analysis, computed scores (Nutri-Score a–e and Green-Score, each with the points behind its grade, and NOVA 1–4 with its markers), the fat, saturated fat, sugars, and salt levels Open Food Facts computes, nutrition per serving and per 100 g, or per 100 ml for liquids, categories, labels, packaging, origins, countries of sale, image URLs, data completeness, quality errors and warnings, Nutri-Score components, and when the record was last modified and created. The ingredients text is in the record\'s main language and can be a contributor\'s translation. Open Food Facts is a crowd-sourced database — a missing contributor field means "not yet entered by contributors," not that the attribute is absent from the actual product. Nutrition is the exception: Open Food Facts returns one preparation state per read, so a read of prepared figures (_prepared keys) omits as-sold figures the record can still hold; one more product read then fetches the as-sold set the record stores into the as-sold fields, and nutriments.stored_as_sold says how it went. Computed scores carry regional formula caveats and are indicators, not absolute rankings; Nutri-Score points rank products of one kind only. Data is under ODbL 1.0 — cite Open Food Facts in downstream use.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
   input: z.object({
@@ -534,7 +546,7 @@ export const offGetProductTool = tool('off_get_product', {
       .array(z.enum(FIELD_OPTIONS))
       .optional()
       .describe(
-        'Subset of fields to return, to cut payload; omitting it returns all standard fields. A field arrives with what it depends on: nutriments brings serving_size, serving_quantity, and serving_quantity_unit; serving_quantity and serving_quantity_unit each bring the other plus serving_size; nutrient_levels brings nutriments and the same serving fields; ingredients_text and ingredients_text_languages bring lang; nova_markers brings nova_group; nutriscore_score brings nutriscore_grade and ecoscore_score brings ecoscore_grade. requested_fields echoes the full set fetched.',
+        'Subset of fields to return, to cut payload; omitting it returns all standard fields. A field arrives with what it depends on: nutriments brings serving_size, serving_quantity, and serving_quantity_unit; serving_quantity and serving_quantity_unit each bring the other plus serving_size; nutrient_levels brings nutriments and the same serving fields; ingredients_text and ingredients_text_languages bring lang; nova_markers brings nova_group; nutriscore_score brings nutriscore_grade and ecoscore_score brings ecoscore_grade. nutriscore_components brings nutriscore_score and nutriscore_grade. data_quality_tags brings data_quality_errors_tags and data_quality_warnings_tags. Every subset includes taken_off_market and taken_off_market_since. requested_fields echoes the full set fetched.',
       ),
   }),
 
@@ -634,6 +646,7 @@ export const offGetProductTool = tool('off_get_product', {
             'Nutri-Score grade: "a" (highest nutritional quality) through "e"; "unknown" when the nutrition entered cannot compute it, or "not-applicable" for categories the score does not cover. Regional formula variants exist.',
           ),
         nutriscore_score: z.number().optional().describe(NUTRISCORE_POINTS_DESCRIPTION),
+        nutriscore_components: nutriscoreComponents.optional(),
         nova_group: z
           .number()
           .optional()
@@ -789,6 +802,18 @@ export const offGetProductTool = tool('off_get_product', {
           .array(z.string())
           .optional()
           .describe('Ingredient origin tag IDs (e.g. "en:france"). Frequently empty.'),
+        stores_tags: z
+          .array(z.string())
+          .optional()
+          .describe(
+            'Undated contributor reports of stores where the product was found. Use one name as store in off_search_products. These reports do not establish current stock.',
+          ),
+        emb_codes_tags: z
+          .array(z.string())
+          .optional()
+          .describe(
+            'Recorded packager marks. Pass one as packager_code in off_search_products. A shared mark alone does not establish recall status.',
+          ),
         countries_tags: z
           .array(z.string())
           .optional()
@@ -816,8 +841,21 @@ export const offGetProductTool = tool('off_get_product', {
           .array(z.string())
           .optional()
           .describe(
-            'Crowd-sourced data quality flags (e.g. "en:nutrition-completed"). Absence means not yet checked.',
+            'All data quality tags, including completeness checks. A missing list is unknown.',
           ),
+        data_quality_errors_tags: z
+          .array(z.string())
+          .optional()
+          .describe(
+            'Data quality errors reported by Open Food Facts. An empty list means none reported.',
+          ),
+        data_quality_warnings_tags: z
+          .array(z.string())
+          .optional()
+          .describe(
+            'Data quality warnings reported by Open Food Facts, empty when it reported none.',
+          ),
+        ...withdrawalFields,
         last_modified: z
           .string()
           .optional()
@@ -876,7 +914,7 @@ export const offGetProductTool = tool('off_get_product', {
     {
       reason: 'not_found',
       code: JsonRpcErrorCode.NotFound,
-      when: 'Open Food Facts answers HTTP 404 or status 0 for the barcode — no contributor has recorded it',
+      when: 'No food record for this barcode (HTTP 404 or status 0). When a sister database holds it, product_type and the hint identify it.',
       severity: 'notice',
       recovery:
         'Try off_search_products with the product name or brand to find the correct barcode, or check that the barcode digits are correct.',
@@ -1006,6 +1044,8 @@ export const offGetProductTool = tool('off_get_product', {
       : 'Unknown product';
     lines.push(`## ${p.product_name === undefined ? missingName : mdInline(p.product_name)}`);
     lines.push(`**Barcode:** ${result.barcode}`);
+    const withdrawn = withdrawalLine(p);
+    if (withdrawn) lines.push(withdrawn);
     const dates = recordDatesLine(p);
     if (dates) lines.push(dates);
     if (requested && requested.length > 0) {
@@ -1031,6 +1071,7 @@ export const offGetProductTool = tool('off_get_product', {
       scores.push(`Green-Score: ${gradeWithPoints(p.ecoscore_grade, p.ecoscore_score)}`);
     }
     if (scores.length > 0) lines.push(`**Scores:** ${scores.join(' | ')}`);
+    if (p.nutriscore_components) lines.push(...nutriscoreLines(p.nutriscore_components));
     if (p.nova_markers) {
       lines.push(p.nova_markers.length ? '**NOVA markers:**' : '**NOVA markers:** No markers');
       for (const { group, source, tag } of p.nova_markers) {
@@ -1231,9 +1272,26 @@ export const offGetProductTool = tool('off_get_product', {
       lines.push(`**Additives:** ${tagList(p.additives_tags)}`);
     }
 
-    // Data quality
-    if (p.data_quality_tags && p.data_quality_tags.length > 0) {
-      lines.push(`**Data quality tags:** ${tagList(p.data_quality_tags)}`);
+    // Print a tag once, at its highest reported severity. Keep the upstream arrays intact.
+    const shown = new Set<string>();
+    for (const [label, tags] of [
+      ['errors', p.data_quality_errors_tags],
+      ['warnings', p.data_quality_warnings_tags],
+      ['tags', p.data_quality_tags],
+    ] as const) {
+      if (!tags) continue;
+      const remaining = tags.filter((tag) => {
+        if (shown.has(tag)) return false;
+        shown.add(tag);
+        return true;
+      });
+      const summary =
+        tags.length === 0
+          ? 'None reported'
+          : remaining.length
+            ? tagList(remaining)
+            : 'All listed above';
+      lines.push(`**Data quality ${label}:** ${summary}`);
     }
 
     // Categories / labels
@@ -1246,6 +1304,10 @@ export const offGetProductTool = tool('off_get_product', {
     if (p.packaging_tags && p.packaging_tags.length > 0) {
       lines.push(`**Packaging:** ${tagList(p.packaging_tags)}`);
     }
+    if (p.stores_tags)
+      lines.push(`**Stores (undated reports):** ${tagList(p.stores_tags) || 'Not entered'}`);
+    if (p.emb_codes_tags)
+      lines.push(`**Packager codes:** ${tagList(p.emb_codes_tags) || 'Not entered'}`);
     if (p.origins_tags && p.origins_tags.length > 0) {
       lines.push(`**Origins:** ${tagList(p.origins_tags)}`);
     }
@@ -1296,7 +1358,7 @@ const novaMarkerGroups = z.partialRecord(
 );
 
 /** The normalized `product` payload. Mirrors the `product` field of the output schema. */
-type ProductOutput = {
+type ProductOutput = ReturnType<typeof withdrawal> & {
   product_name?: string;
   generic_name?: string;
   brands?: string;
@@ -1311,6 +1373,7 @@ type ProductOutput = {
   ingredients_analysis_tags?: string[];
   nutriscore_grade?: string;
   nutriscore_score?: number;
+  nutriscore_components?: z.infer<typeof nutriscoreComponents>;
   nova_group?: number;
   nova_markers?: { group: number; source: string; tag: string }[];
   ecoscore_grade?: string;
@@ -1324,12 +1387,16 @@ type ProductOutput = {
   labels_tags?: string[];
   packaging_tags?: string[];
   origins_tags?: string[];
+  stores_tags?: string[];
+  emb_codes_tags?: string[];
   countries_tags?: string[];
   image_url?: string;
   image_ingredients_url?: string;
   image_nutrition_url?: string;
   completeness?: number;
   data_quality_tags?: string[];
+  data_quality_errors_tags?: string[];
+  data_quality_warnings_tags?: string[];
   last_modified?: string;
   created?: string;
 };
@@ -1399,7 +1466,11 @@ function buildProductOutput(
   }
   if (raw.nutriscore_grade) product.nutriscore_grade = raw.nutriscore_grade;
   // Points are passed through as Open Food Facts computed them, never derived from a grade.
-  if (typeof raw.nutriscore_score === 'number') product.nutriscore_score = raw.nutriscore_score;
+  if (typeof raw.nutriscore_score === 'number') {
+    product.nutriscore_score = raw.nutriscore_score;
+    const components = raw.nutriscore_data && readNutriscoreComponents(raw.nutriscore_data);
+    if (components) product.nutriscore_components = components;
+  }
   if (typeof raw.nova_group === 'number') product.nova_group = raw.nova_group;
   const markers = raw.nova_groups_markers && novaMarkerGroups.safeParse(raw.nova_groups_markers);
   if (markers?.success) {
@@ -1437,6 +1508,8 @@ function buildProductOutput(
   if (raw.labels_tags) product.labels_tags = raw.labels_tags;
   if (raw.packaging_tags) product.packaging_tags = raw.packaging_tags;
   if (raw.origins_tags) product.origins_tags = raw.origins_tags;
+  if (raw.stores_tags) product.stores_tags = raw.stores_tags;
+  if (raw.emb_codes_tags) product.emb_codes_tags = raw.emb_codes_tags;
   if (raw.countries_tags) product.countries_tags = raw.countries_tags;
   if (raw.image_url) product.image_url = raw.image_url;
   if (raw.image_ingredients_url) product.image_ingredients_url = raw.image_ingredients_url;
@@ -1444,7 +1517,10 @@ function buildProductOutput(
   const completeness = completenessScore(raw.completeness);
   if (completeness !== undefined) product.completeness = completeness;
   if (raw.data_quality_tags) product.data_quality_tags = raw.data_quality_tags;
-  Object.assign(product, recordDates(raw));
+  if (raw.data_quality_errors_tags) product.data_quality_errors_tags = raw.data_quality_errors_tags;
+  if (raw.data_quality_warnings_tags)
+    product.data_quality_warnings_tags = raw.data_quality_warnings_tags;
+  Object.assign(product, recordDates(raw), withdrawal(raw));
 
   return {
     barcode,

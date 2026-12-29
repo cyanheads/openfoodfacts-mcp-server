@@ -3,7 +3,7 @@
   "shape": "prepared_only",
   "code": "0799475327049",
   "capturedAt": "2026-11-24T07:49:40.000Z",
-  "request": "/api/v2/product/0799475327049.json?fields=product_name,generic_name,brands,quantity,lang,ingredients_text,ingredients_text_languages,ingredients,allergens_tags,traces_tags,additives_tags,ingredients_analysis_tags,nutriscore_grade,nutriscore_score,nova_group,nova_groups_markers,ecoscore_grade,ecoscore_score,nutrient_levels,nutriments,serving_size,serving_quantity,serving_quantity_unit,categories_tags,labels_tags,packaging_tags,origins_tags,countries_tags,image_url,image_ingredients_url,image_nutrition_url,completeness,data_quality_tags,code,last_modified_t,created_t",
+  "request": "/api/v2/product/0799475327049.json?fields=product_name,generic_name,brands,quantity,lang,ingredients_text,ingredients_text_languages,ingredients,allergens_tags,traces_tags,additives_tags,ingredients_analysis_tags,nutriscore_grade,nutriscore_score,nutriscore_data,nova_group,nova_groups_markers,ecoscore_grade,ecoscore_score,nutrient_levels,nutriments,serving_size,serving_quantity,serving_quantity_unit,categories_tags,labels_tags,packaging_tags,origins_tags,stores_tags,emb_codes_tags,countries_tags,image_url,image_ingredients_url,image_nutrition_url,completeness,data_quality_tags,data_quality_errors_tags,data_quality_warnings_tags,obsolete,obsolete_since_date,code,last_modified_t,created_t",
   "lineSource": "openfoodfacts-products.jsonl.gz (ETag ad2fd53245eaf2e7428201ea1b72132a-797, Last-Modified 2026-11-01T05:24:25Z)",
   "line": {
     "_id": "0799475327049",
@@ -1585,6 +1585,7 @@
       "completeness": 0.575,
       "countries_tags": ["en:united-states"],
       "created_t": 1489079873,
+      "data_quality_errors_tags": [],
       "data_quality_tags": [
         "en:no-packaging-data",
         "en:nutrition-data-prepared",
@@ -1598,8 +1599,16 @@
         "en:ecoscore-packaging-packaging-data-missing",
         "en:ecoscore-production-system-no-label"
       ],
+      "data_quality_warnings_tags": [
+        "en:ingredients-percent-analysis-not-ok",
+        "en:serving-quantity-defined-but-quantity-undefined",
+        "en:ecoscore-origins-of-ingredients-origins-are-100-percent-unknown",
+        "en:ecoscore-packaging-packaging-data-missing",
+        "en:ecoscore-production-system-no-label"
+      ],
       "ecoscore_grade": "unknown",
       "ecoscore_tags": ["unknown"],
+      "emb_codes_tags": [],
       "generic_name": "Chicken flavored bouillon",
       "image_nutrition_url": "https://images.openfoodfacts.org/images/products/079/947/532/7049/nutrition_en.10.400.jpg",
       "image_url": "https://images.openfoodfacts.org/images/products/079/947/532/7049/front_en.5.400.jpg",
@@ -2022,6 +2031,77 @@
         "trans-fat_prepared_value": 0,
         "trans-fat_unit": "g"
       },
+      "nutriscore_data": {
+        "components": {
+          "negative": [
+            {
+              "id": "energy",
+              "points": 0,
+              "points_max": 10,
+              "unit": "kJ",
+              "value": 16.8
+            },
+            {
+              "id": "sugars",
+              "points": 0,
+              "points_max": 15,
+              "unit": "g",
+              "value": 0
+            },
+            {
+              "id": "saturated_fat",
+              "points": 0,
+              "points_max": 10,
+              "unit": "g",
+              "value": 0.2
+            },
+            {
+              "id": "salt",
+              "points": 5,
+              "points_max": 20,
+              "unit": "g",
+              "value": 1.07
+            }
+          ],
+          "positive": [
+            {
+              "id": "proteins",
+              "points": 0,
+              "points_max": 7,
+              "unit": "g",
+              "value": 0
+            },
+            {
+              "id": "fiber",
+              "points": 0,
+              "points_max": 5,
+              "unit": "g",
+              "value": 0
+            },
+            {
+              "id": "fruits_vegetables_legumes",
+              "points": 0,
+              "points_max": 5,
+              "unit": "%",
+              "value": null
+            }
+          ]
+        },
+        "count_proteins": 1,
+        "count_proteins_reason": "negative_points_less_than_11",
+        "grade": "c",
+        "is_beverage": 0,
+        "is_cheese": 0,
+        "is_fat_oil_nuts_seeds": 0,
+        "is_red_meat_product": 0,
+        "is_water": 0,
+        "negative_points": 5,
+        "negative_points_max": 55,
+        "positive_nutrients": ["proteins", "fiber", "fruits_vegetables_legumes"],
+        "positive_points": 0,
+        "positive_points_max": 17,
+        "score": 5
+      },
       "nutriscore_grade": "c",
       "nutriscore_score": 5,
       "nutrition_data_per": "100g",
@@ -2034,6 +2114,7 @@
       "serving_quantity": 250,
       "serving_quantity_unit": "ml",
       "serving_size": "1 cup (250 ml)",
+      "stores_tags": [],
       "traces_tags": []
     },
     "status": 1,

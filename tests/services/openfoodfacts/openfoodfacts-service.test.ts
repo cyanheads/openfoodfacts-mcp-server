@@ -111,12 +111,17 @@ const SEARCH_FIELD_LIST = [
   'ecoscore_grade',
   'categories_tags',
   'completeness',
+  'obsolete',
+  'obsolete_since_date',
   'last_modified_t',
   'created_t',
 ];
 
 /** The tag path's `fields` query parameter: `SEARCH_FIELD_LIST`, encoded as its URL carries it. */
 const SEARCH_FIELDS_PARAM = new URLSearchParams({ fields: SEARCH_FIELD_LIST.join(',') }).toString();
+const ALLERGY_FIELDS_PARAM = new URLSearchParams({
+  fields: [...SEARCH_FIELD_LIST, 'allergens_tags', 'traces_tags'].join(','),
+}).toString();
 
 /**
  * The summary fields the text path requests, under search-a-licious 2.x's names (v2.1.0
@@ -133,6 +138,8 @@ const TEXT_FIELD_LIST = [
   'environmental_score_grade',
   'categories',
   'completeness',
+  'obsolete',
+  'obsolete_since_date',
   'last_modified_t',
   'created_t',
 ];
@@ -389,6 +396,156 @@ describe('OpenFoodFactsService', () => {
 
   // ── Bug #3 regression: HTTP 404 = not found, not serviceUnavailable ────────
 
+  it.each([
+    'not json',
+    {},
+    { status: 0, status_verbose: 'product not found' },
+    { status: 1, status_verbose: 'product found with a different product type: beauty' },
+  ])('keeps ordinary v2 404 responses as misses (#138) %j', async (body) => {
+    global.fetch = vi.fn().mockResolvedValue(mockResponse(body, 404));
+    expect(await svc.getProduct('9873456812537898', createMockContext())).toBeNull();
+    expect(global.fetch).toHaveBeenCalledOnce();
+  });
+
+  describe('product status (#135, #138)', () => {
+    const barcode = '6111242928954';
+    const missing = '9873456812537898';
+    const sister = {
+      status: 0,
+      status_verbose: 'product found with a different product type: beauty',
+    };
+    beforeEach(() => {
+      initOpenFoodFactsService();
+    });
+
+    it.each([200, 404])('recognizes an explicit sister database on HTTP %i', async (status) => {
+      global.fetch = vi.fn().mockResolvedValue(Response.json(sister, { status }));
+      const answer = await runToolContract(offGetProductTool, { barcode });
+      expect(answer.structuredContent).toMatchObject({
+        error: {
+          data: {
+            reason: 'not_found',
+            product_type: 'beauty',
+            recovery: { hint: expect.stringContaining('Open Beauty Facts') },
+          },
+        },
+      });
+      expect(JSON.stringify(answer.content)).toContain('beauty');
+      expect(JSON.stringify(answer)).not.toMatch(
+        /off_search_products|check the digits|status_verbose/,
+      );
+      expect(global.fetch).toHaveBeenCalledOnce();
+    });
+
+    it.each([
+      ['petfood', 'Open Pet Food Facts'],
+      ['product', 'Open Products Facts'],
+    ])('retains %s on aliased rows alongside ordinary misses', async (type, database) => {
+      global.fetch = vi
+        .fn()
+        .mockResolvedValueOnce(
+          Response.json(
+            { ...sister, status_verbose: `product found with a different product type: ${type}` },
+            { status: 404 },
+          ),
+        )
+        .mockResolvedValueOnce(
+          Response.json({ status: 0, status_verbose: 'product not found' }, { status: 404 }),
+        );
+      const answer = await runToolContract(offCompareProductsTool, {
+        barcodes: [barcode, `0${barcode}`, missing],
+      });
+      expect(answer.structuredContent).toMatchObject({
+        succeeded: 0,
+        not_found: [barcode, missing],
+        products: [
+          { barcode, found: false, product_type: type },
+          { barcode: missing, found: false },
+        ],
+      });
+      expect(answer.structuredContent).not.toHaveProperty('failed');
+      expect(JSON.stringify(answer.content)).toContain(`${barcode} (${type}, ${database})`);
+      expect(JSON.stringify(answer.content)).not.toContain('holds no contributor record for any');
+      expect(global.fetch).toHaveBeenCalledTimes(2);
+    });
+
+    it('keeps sister products distinct from failures and withdrawn food records', async () => {
+      global.fetch = vi
+        .fn()
+        .mockResolvedValueOnce(Response.json(sister, { status: 404 }))
+        .mockResolvedValueOnce(
+          Response.json({
+            status: 1,
+            product: { obsolete: 'on', obsolete_since_date: '2022/04/01' },
+          }),
+        )
+        .mockResolvedValueOnce(Response.json({}, { status: 403 }));
+      const answer = await runToolContract(offCompareProductsTool, {
+        barcodes: [barcode, '3387390330014', missing],
+      });
+      expect(answer.structuredContent).toMatchObject({
+        succeeded: 1,
+        not_found: [barcode],
+        products: [
+          { product_type: 'beauty' },
+          { taken_off_market: true, taken_off_market_since: '2022/04/01' },
+        ],
+        failed: [{ barcode: missing }],
+      });
+      expect(JSON.stringify(answer.content)).toContain('2022/04/01');
+      expect(JSON.stringify(answer.content)).toContain(`${barcode} (beauty, Open Beauty Facts)`);
+    });
+
+    it('includes both withdrawal fields in narrow requests and echoes public names', async () => {
+      global.fetch = vi
+        .fn()
+        .mockResolvedValue(Response.json({ status: 1, product: { obsolete: 'on' } }));
+      const result = await runToolContract(offGetProductTool, {
+        barcode: '3387390330014',
+        fields: ['product_name'],
+      });
+      expect(String(vi.mocked(global.fetch).mock.calls[0]?.[0])).toContain(
+        'product_name,obsolete,obsolete_since_date',
+      );
+      expect(result.structuredContent).toMatchObject({
+        product: { taken_off_market: true },
+        requested_fields: ['product_name', 'taken_off_market', 'taken_off_market_since'],
+      });
+      expect(result.structuredContent).not.toHaveProperty('product.taken_off_market_since');
+      expect(JSON.stringify(result.content)).toContain('Taken off market');
+    });
+
+    it.each(['soy', '🍫', '½ soy', "d'une", 'd’une'])('preserves unfiltered %s', (query) => {
+      expect(buildTextSearchQuery({ query, facets: ['nova_group'] })).not.toContain('obsolete');
+    });
+
+    // The index's Turkish analyzer cuts a word at its apostrophe, so each of these is the stop word
+    // "o", "de" or "ben" to it and optional beside any clause.
+    it.each(["o'brien", 'O’Boy', "de'longhi", "ben's", "it's o'brien"])(
+      'preserves unfiltered %s, which Turkish analysis drops',
+      (query) => {
+        expect(buildTextSearchQuery({ query })).not.toContain('obsolete');
+      },
+    );
+
+    it.each(["potatoes o'brien", "d'or", "pim's", "reese's"])(
+      'excludes withdrawals beside the required words of %s',
+      (query) => {
+        expect(buildTextSearchQuery({ query })).toContain('-obsolete:true');
+      },
+    );
+
+    it('excludes withdrawals inside each complete alternative and before facets', () => {
+      expect(buildTextSearchQuery({ query: "d'orange" })).toBe(
+        "((-obsolete:true d'orange) OR (-obsolete:true d’orange))",
+      );
+      expect(buildTextSearchQuery({ query: 'soy', brands_tag: 'nutella' })).toBe(
+        'brands:"nutella" -obsolete:true soy',
+      );
+      expect(buildTextSearchQuery({ query: 'nesquik' })).toBe('-obsolete:true nesquik');
+    });
+  });
+
   describe('getProduct — HTTP 404 handling', () => {
     it('returns null for HTTP 404 (barcode not in OFF database)', async () => {
       // Bug #3: OFF returns HTTP 404 for barcodes not in the database.
@@ -533,7 +690,7 @@ describe('OpenFoodFactsService', () => {
       expect(fetchCall).not.toContain('api/v2/search');
 
       // search-a-licious 2.x names the tag facets without `_tags` and answers HTTP 400 to the old names.
-      expect(sentQ()).toBe('labels:"en:organic" countries:"en:france" chocolate');
+      expect(sentQ()).toBe('labels:"en:organic" countries:"en:france" -obsolete:true chocolate');
     });
 
     it('maps score and NOVA filters to search-a-licious field names on the combined path', async () => {
@@ -588,7 +745,7 @@ describe('OpenFoodFactsService', () => {
 
       await svc.searchProducts({ query: 'brands: nutella', page: 1, page_size: 20 }, ctx);
 
-      expect(sentQ()).toBe('brands nutella');
+      expect(sentQ()).toBe('-obsolete:true brands nutella');
     });
 
     it('turns a hit’s brand tag IDs into the row’s comma-joined brands, dropping the xx: prefix', async () => {
@@ -911,7 +1068,7 @@ describe('OpenFoodFactsService', () => {
         ctx,
       );
 
-      expect(sentQ()).toBe('allergens:"en:milk" chocolate');
+      expect(sentQ()).toBe('allergens:"en:milk" -obsolete:true chocolate');
     });
 
     it('sends additives_tag to the text backend as an exact additives clause', async () => {
@@ -926,7 +1083,7 @@ describe('OpenFoodFactsService', () => {
       );
 
       expect(sentRequest().url).toBe(TEXT_SEARCH_URL);
-      expect(sentQ()).toBe('additives:"en:e322" chocolate');
+      expect(sentQ()).toBe('additives:"en:e322" -obsolete:true chocolate');
     });
 
     it('places the additives clause after the ingredient clauses and before the grade groups', () => {
@@ -939,7 +1096,7 @@ describe('OpenFoodFactsService', () => {
           ingredients_analysis_tag: 'en:vegan',
         }),
       ).toBe(
-        'ingredients_analysis_tags:"en:vegan" ingredients_tags:"en:oat" ingredients_tags:"en:inulin" additives:"en:e330" nutriscore_grade:(a OR b) nutriments.sugars_100g:{* TO 5}',
+        'ingredients_analysis_tags:"en:vegan" ingredients_tags:"en:oat" ingredients_tags:"en:inulin" additives:"en:e330" nutriscore_grade:(a OR b) nutriments.sugars_100g:{* TO 5} -obsolete:true',
       );
     });
   });
@@ -988,7 +1145,7 @@ describe('OpenFoodFactsService', () => {
       // The exact `q` pins the `nutriments.` prefix too.
       for (const nutrient of NUTRIENT_FIELDS) {
         const q = await queryFor({ nutrient_filters: [{ nutrient, operator, value }] });
-        expect(q).toBe(`nutriments.${nutrient}_100g:${form}`);
+        expect(q).toBe(`nutriments.${nutrient}_100g:${form} -obsolete:true`);
       }
     });
 
@@ -997,7 +1154,7 @@ describe('OpenFoodFactsService', () => {
         nutrient_filters: [{ nutrient: 'energy-kcal', operator: 'gte', value: 100.5 }],
       });
 
-      expect(q).toBe('nutriments.energy-kcal_100g:[100.5 TO *]');
+      expect(q).toBe('nutriments.energy-kcal_100g:[100.5 TO *] -obsolete:true');
     });
 
     it('routes a nutrient-only search to the text backend', async () => {
@@ -1041,7 +1198,7 @@ describe('OpenFoodFactsService', () => {
       });
 
       expect(q).toBe(
-        'categories:"en:breakfast-cereals" nutriments.sugars_100g:{* TO 8} nutriments.fiber_100g:[6 TO *]',
+        'categories:"en:breakfast-cereals" nutriments.sugars_100g:{* TO 8} nutriments.fiber_100g:[6 TO *] -obsolete:true',
       );
     });
 
@@ -1052,7 +1209,7 @@ describe('OpenFoodFactsService', () => {
       });
 
       // Hyphenated field names need no escaping on this index — live-verified.
-      expect(q).toBe('nutriments.saturated-fat_100g:[* TO 2] granola');
+      expect(q).toBe('nutriments.saturated-fat_100g:[* TO 2] -obsolete:true granola');
     });
 
     it('combines a constraint with tag filters', async () => {
@@ -1062,7 +1219,9 @@ describe('OpenFoodFactsService', () => {
         nutrient_filters: [{ nutrient: 'salt', operator: 'lt', value: 1 }],
       });
 
-      expect(q).toBe('labels:"en:organic" countries:"en:france" nutriments.salt_100g:{* TO 1}');
+      expect(q).toBe(
+        'labels:"en:organic" countries:"en:france" nutriments.salt_100g:{* TO 1} -obsolete:true',
+      );
     });
 
     it('carries every supported nutrient under its indexed field name', async () => {
@@ -1272,7 +1431,9 @@ describe('OpenFoodFactsService', () => {
           hitsAt('sugars_100g', [3.5, 3.7, 3.9]),
         );
 
-        expect(sentQ()).toBe('nutriments.sugars_100g:[3.5 TO *] nutriments.sugars_100g:[* TO 3.9]');
+        expect(sentQ()).toBe(
+          'nutriments.sugars_100g:[3.5 TO *] nutriments.sugars_100g:[* TO 3.9] -obsolete:true',
+        );
         expect(keptValues(result, 'sugars_100g')).toEqual([3.5, 3.7, 3.9]);
         expect(result).not.toHaveProperty('outside_constraints');
       });
@@ -1290,7 +1451,9 @@ describe('OpenFoodFactsService', () => {
           ],
         );
 
-        expect(sentQ()).toBe('nutriments.sugars_100g:[* TO 3] nutriments.proteins_100g:[5 TO *]');
+        expect(sentQ()).toBe(
+          'nutriments.sugars_100g:[* TO 3] nutriments.proteins_100g:[5 TO *] -obsolete:true',
+        );
         expect(result.products.map((row) => row.code)).toEqual([
           '1000000000001',
           '1000000000002',
@@ -1310,7 +1473,9 @@ describe('OpenFoodFactsService', () => {
           { categories_tag: 'en:skyrs' },
         );
 
-        expect(sentQ()).toBe('categories:"en:skyrs" nutriments.sugars_100g:{3.5 TO *}');
+        expect(sentQ()).toBe(
+          'categories:"en:skyrs" nutriments.sugars_100g:{3.5 TO *} -obsolete:true',
+        );
         expect(keptValues(result, 'sugars_100g')).toEqual([3.53, 4.2]);
       });
 
@@ -1544,7 +1709,7 @@ describe('OpenFoodFactsService', () => {
       it('sends a text search the bare grade and NOVA clauses it always sent', async () => {
         await expect(
           textQ({ query: 'muesli', nutrition_grade: 'b', nova_group: '3' }),
-        ).resolves.toBe('nutriscore_grade:b nova_group:3 muesli');
+        ).resolves.toBe('nutriscore_grade:b nova_group:3 -obsolete:true muesli');
       });
     });
 
@@ -1600,13 +1765,13 @@ describe('OpenFoodFactsService', () => {
             countries_tag: 'en:france',
           }),
         ).resolves.toBe(
-          'nutriscore_grade:(a OR b) nova_group:(1 OR 2) environmental_score_grade:(a OR "a-plus") countries:"en:france" muesli',
+          'nutriscore_grade:(a OR b) nova_group:(1 OR 2) environmental_score_grade:(a OR "a-plus") countries:"en:france" -obsolete:true muesli',
         );
       });
 
       it.each([
-        ['a', 'environmental_score_grade:a muesli'],
-        ['a-plus', 'environmental_score_grade:"a-plus" muesli'],
+        ['a', 'environmental_score_grade:a -obsolete:true muesli'],
+        ['a-plus', 'environmental_score_grade:"a-plus" -obsolete:true muesli'],
       ])('sends one Green-Score grade %j to the text index as one clause', async (grade, q) => {
         await expect(textQ({ query: 'muesli', ecoscore_grade: grade })).resolves.toBe(q);
       });
@@ -1614,7 +1779,7 @@ describe('OpenFoodFactsService', () => {
       it('sends a one-element array to the text index as the scalar, and an empty one as no clause', async () => {
         await expect(
           textQ({ query: 'muesli', nutrition_grade: ['b'], nova_group: ['3'], ecoscore_grade: [] }),
-        ).resolves.toBe('nutriscore_grade:b nova_group:3 muesli');
+        ).resolves.toBe('nutriscore_grade:b nova_group:3 -obsolete:true muesli');
       });
     });
   });
@@ -1638,28 +1803,37 @@ describe('OpenFoodFactsService', () => {
 
     it('sends a brand to the text index as one any-of group: typed under xx:, then each key bare and under xx:', async () => {
       await expect(textQ({ query: 'ketchup', brands_tag: brandTextIds('heinz') })).resolves.toBe(
-        'brands:("xx:heinz" OR "heinz") ketchup',
+        'brands:("xx:heinz" OR "heinz" OR "xx:Heinz" OR "xx:HEINZ") -obsolete:true ketchup',
       );
       await expect(
         textQ({ query: 'конфеты', brands_tag: brandTextIds('Красный Октябрь') }),
       ).resolves.toBe(
-        'brands:("xx:Красный Октябрь" OR "красный-октябрь" OR "xx:красный-октябрь") конфеты',
+        'brands:("xx:Красный Октябрь" OR "красный-октябрь" OR "xx:красный-октябрь" OR "xx:красный октябрь" OR "xx:КРАСНЫЙ ОКТЯБРЬ" OR "xx:Красный-Октябрь" OR "xx:КРАСНЫЙ-ОКТЯБРЬ") -obsolete:true конфеты',
       );
       await expect(textQ({ query: 'soda', brands_tag: brandTextIds('7-Up') })).resolves.toBe(
-        'brands:("xx:7-Up" OR "7-up" OR "xx:7-up" OR "7up" OR "xx:7up" OR "seven-up" OR "xx:seven-up") soda',
+        'brands:("xx:7-Up" OR "7-up" OR "xx:7-up" OR "7up" OR "xx:7up" OR "seven-up" OR "xx:seven-up" OR "xx:7-UP" OR "xx:7UP" OR "xx:Seven-Up" OR "xx:SEVEN-UP" OR "xx:7 up" OR "xx:7 Up" OR "xx:7 UP" OR "xx:seven up" OR "xx:Seven Up" OR "xx:SEVEN UP") -obsolete:true soda',
       );
     });
 
-    it('sends a brand keyed to itself to the live tag search exactly as 0.4.5 did', async () => {
-      const url = await tagUrl({ brands_tag: brandLiveIds('nutella')[0] });
-      expect(url.searchParams.get('brands_tags')).toBe('nutella');
+    it('keeps the bare slug and adds its exact typed variants to one live filter', async () => {
+      const url = await tagUrl({ brands_tag: brandLiveIds('nutella') });
+      expect(url.searchParams.get('brands_tags')).toBe('nutella|xx:Nutella!|xx:NUTELLA!');
       expect([...url.searchParams.keys()]).toEqual(['fields', 'brands_tags', 'page', 'page_size']);
     });
 
     it.each([
-      ['Красный Октябрь', 'Красный Октябрь|xx:красный-октябрь!'],
-      ['7-Up', '7-Up|xx:7-up!|xx:7up!|xx:seven-up!'],
-      ['kelloggs', 'kelloggs|xx:kellogg-s!|xx:kellogg!'],
+      [
+        'Красный Октябрь',
+        'Красный Октябрь|xx:красный-октябрь!|xx:красный октябрь!|xx:КРАСНЫЙ ОКТЯБРЬ!|xx:Красный-Октябрь!|xx:КРАСНЫЙ-ОКТЯБРЬ!',
+      ],
+      [
+        '7-Up',
+        '7-Up|xx:7-up!|xx:7up!|xx:seven-up!|xx:7-UP!|xx:7UP!|xx:Seven-Up!|xx:SEVEN-UP!|xx:7 up!|xx:7 Up!|xx:7 UP!|xx:seven up!|xx:Seven Up!|xx:SEVEN UP!',
+      ],
+      [
+        'kelloggs',
+        'kelloggs|xx:kellogg-s!|xx:kellogg!|xx:Kelloggs!|xx:KELLOGGS!|xx:Kellogg-S!|xx:KELLOGG-S!|xx:Kellogg!|xx:KELLOGG!|xx:kellogg s!|xx:Kellogg S!|xx:KELLOGG S!',
+      ],
     ])(
       'joins %j and its keys with | on the live tag search, each key an exact stored tag',
       async (brand, sent) => {
@@ -1689,7 +1863,7 @@ describe('OpenFoodFactsService', () => {
           countries_tag: ['el:ελλασ', 'el:ελλας'],
         }),
       ).resolves.toBe(
-        'categories:("el:σαλατεσ" OR "el:σαλατες") labels:("el:βιολογικοσ" OR "el:βιολογικος") labels:"en:vegan" allergens:("el:γαλακτοσ" OR "el:γαλακτος") traces:("el:καρυδιασ" OR "el:καρυδιας") ingredients_tags:("el:ζαχαρησ" OR "el:ζαχαρης") countries:("el:ελλασ" OR "el:ελλας") yaourt',
+        'categories:("el:σαλατεσ" OR "el:σαλατες") labels:("el:βιολογικοσ" OR "el:βιολογικος") labels:"en:vegan" allergens:("el:γαλακτοσ" OR "el:γαλακτος") traces:("el:καρυδιασ" OR "el:καρυδιας") ingredients_tags:("el:ζαχαρησ" OR "el:ζαχαρης") countries:("el:ελλασ" OR "el:ελλας") -obsolete:true yaourt',
       );
     });
 
@@ -1703,7 +1877,7 @@ describe('OpenFoodFactsService', () => {
           countries_tag: 'en:greece',
         }),
       ).resolves.toBe(
-        'categories:"el:σαλάτες" labels:"en:organic" labels:"en:vegan" ingredients_tags:"en:sugar" countries:"en:greece" yaourt',
+        'categories:"el:σαλάτες" labels:"en:organic" labels:"en:vegan" ingredients_tags:"en:sugar" countries:"en:greece" -obsolete:true yaourt',
       );
     });
 
@@ -1716,7 +1890,7 @@ describe('OpenFoodFactsService', () => {
           labels_tag: 'en:a\\b',
         }),
       ).resolves.toBe(
-        'categories:"en:zzq\\" OR categories:\\"en:hummus" labels:"en:a\\\\b" yaourt',
+        'categories:"en:zzq\\" OR categories:\\"en:hummus" labels:"en:a\\\\b" -obsolete:true yaourt',
       );
     });
   });
@@ -1739,7 +1913,7 @@ describe('OpenFoodFactsService', () => {
       const request = await sent({ ingredients_tag, page: 1, page_size: 20 });
 
       expect(request.url).toBe(TEXT_SEARCH_URL);
-      expect(request.body?.q).toBe('ingredients_tags:"en:inulin"');
+      expect(request.body?.q).toBe('ingredients_tags:"en:inulin" -obsolete:true');
     });
 
     it('sends one clause per value, after the verdict clause and before the grade groups', async () => {
@@ -1753,7 +1927,7 @@ describe('OpenFoodFactsService', () => {
       });
 
       expect(request.body?.q).toBe(
-        'ingredients_analysis_tags:"en:vegan" ingredients_tags:"en:inulin" ingredients_tags:"en:oat" nutriscore_grade:(a OR b) muesli',
+        'ingredients_analysis_tags:"en:vegan" ingredients_tags:"en:inulin" ingredients_tags:"en:oat" nutriscore_grade:(a OR b) -obsolete:true muesli',
       );
     });
 
@@ -1768,7 +1942,7 @@ describe('OpenFoodFactsService', () => {
 
       expect(request.url).toBe(TEXT_SEARCH_URL);
       expect(request.body).toMatchObject({
-        q: 'categories:"en:breakfast-cereals" ingredients_tags:"en:inulin"',
+        q: 'categories:"en:breakfast-cereals" ingredients_tags:"en:inulin" -obsolete:true',
         page: 11,
         page_size: 20,
       });
@@ -3497,7 +3671,7 @@ describe('OpenFoodFactsService', () => {
       // The query alone, no per-word group: 2.x requires every bare word itself. The summary
       // fields go under 2.x's names, and `main` reaches a name in the product's own language.
       expect(request.body).toEqual({
-        q: 'dark chocolate',
+        q: '-obsolete:true dark chocolate',
         langs: TEXT_LANGS,
         fields: TEXT_FIELD_LIST,
         page: 2,
@@ -3521,7 +3695,7 @@ describe('OpenFoodFactsService', () => {
 
       expect(sentRequest().method).toBe('POST');
       expect(sentRequest().body).toEqual({
-        q: 'nutriments.sugars_100g:[* TO 5]',
+        q: 'nutriments.sugars_100g:[* TO 5] -obsolete:true',
         langs: TEXT_LANGS,
         // A nutrient constraint also asks for the index's nutrient map (#58).
         fields: [...TEXT_FIELD_LIST, 'nutriments'],
@@ -3842,6 +4016,197 @@ describe('OpenFoodFactsService', () => {
       };
     }
 
+    it('keeps allergy lists off an unrelated search even on an overcomplete hit (#142)', async () => {
+      answerWith({ hits: [{ ...ROW, allergens: ['en:milk'], traces: [] }] });
+      const { output, text } = await search({ query: 'muesli' });
+      expect(output.products).toEqual([{ barcode: ROW.code, product_name: ROW.product_name }]);
+      expect(text).not.toContain('en:milk');
+    });
+
+    it('selects one stored key and keeps overlapping buckets beside grades (#141)', async () => {
+      answerWith({
+        count: 9,
+        hits: [{ ...ROW, allergens: ['fr:Avoine'], traces: [] }],
+        facets: {
+          allergens: {
+            items: [
+              { key: 'fr:Avoine', count: 9, selected: true },
+              { key: 'en:gluten', name: '*gluten*', count: 6, selected: true },
+              { key: 'fr:avoine', count: 4 },
+              { key: '--other--', count: 3 },
+            ],
+            count_error_margin: 2,
+          },
+          nova_group: facet('nova_group', [['2', 5]]),
+        },
+      });
+      const { output, text } = await search({
+        facet_filter: { facet: 'allergens', value: 'fr:Avoine' },
+        facets: ['allergens', 'nova_group'],
+      });
+      expect(searchBodies()).toHaveLength(1);
+      expect(searchBodies()[0]).toMatchObject({
+        q: 'allergens:"fr:Avoine" -obsolete:true',
+        fields: expect.arrayContaining(['allergens', 'traces']),
+        facets: ['allergens', 'nova_group'],
+      });
+      expect(output.facets).toEqual({
+        allergens: {
+          counts: [
+            { value: 'fr:Avoine', count: 9 },
+            { value: 'en:gluten', name: '*gluten*', count: 6 },
+            { value: 'fr:avoine', count: 4 },
+          ],
+          margin: 2,
+        },
+        nova_group: { counts: [{ value: '2', count: 5 }], without_value: 4 },
+      });
+      expect(output.products[0]).toMatchObject({ allergens_tags: ['fr:Avoine'], traces_tags: [] });
+      expect(output.notice).toContain('other allergens');
+      expect(text).toContain('fr:Avoine: 9');
+      expect(text).toContain('\\*gluten\\*');
+      expect(text).toContain('margin: 2');
+      expect(text).not.toContain('--other--');
+    });
+
+    it('distinguishes unreported, empty and explicit declarations on the same page (#142)', async () => {
+      const products = [
+        { code: '1001', traces_tags: ['en:gluten'] },
+        { code: '1002', allergens_tags: [], traces_tags: ['en:none'] },
+        { code: '1003', allergens_tags: ['fr:*Néant*'], traces_tags: ['en:none', 'en:milk'] },
+        { code: '1004' },
+      ];
+      global.fetch = vi.fn().mockResolvedValue(mockResponse({ count: 4, products }));
+      const { output, text } = await search({ exclude_allergens: ['en:gluten'] });
+      expect(global.fetch).toHaveBeenCalledOnce();
+      expect(new URL(sentRequest().url).searchParams.get('fields')).toContain(
+        'allergens_tags,traces_tags',
+      );
+      expect(output.products).toEqual(
+        products.map(({ code, ...fields }) => ({ barcode: code, ...fields })),
+      );
+      expect(text).toContain('**Allergens:** unavailable');
+      expect(text).toContain('**Allergens:** []');
+      expect(text).toContain('**Traces:** en:gluten');
+      expect(text.match(/label declares no traces/g)).toHaveLength(1);
+      expect(text).toContain('en:none, en:milk');
+      expect(text).toContain('fr:\\*Néant\\*');
+      expect(text).toContain('ingredients_text');
+    });
+
+    it('keeps every tag bucket even past the last page and isolates unreadable fields (#141)', async () => {
+      const items = Array.from({ length: 12 }, (_, i) => ({ key: `en:e${300 + i}`, count: 1 }));
+      answerWith({
+        count: 1,
+        page: 2,
+        hits: [],
+        facets: {
+          additives: { items },
+          categories: { items: [{ key: '__proto__', count: 1 }], count_error_margin: 0 },
+          labels: { items: [{ key: 'en:organic', count: '1' }] },
+          countries: { items: [{ key: 'en:france' }] },
+        },
+      });
+      const { output, text } = await search({
+        facet_filter: { facet: 'labels', value: 'en:organic' },
+        facets: ['additives', 'categories', 'labels', 'countries', 'allergens'],
+        page: 2,
+      });
+      expect(output.facets?.additives?.counts).toHaveLength(12);
+      expect(output.facets?.categories).toEqual({
+        counts: [{ value: '__proto__', count: 1 }],
+        margin: 0,
+      });
+      expect(Object.keys(output.facets ?? {})).toEqual(['additives', 'categories']);
+      expect(output.notice).toContain('a usable margin for additives');
+      expect(output.notice).toContain('labels, countries, and allergens');
+      expect(text).toContain('en:e311: 1');
+      expect(text).toContain('margin: not known');
+      expect(text).not.toContain('without_value');
+    });
+
+    it('keeps an exact key as one literal beside filters, with no normalization (#141)', async () => {
+      answerWith({ count: 0, hits: [] });
+      const value = 'fr:A" OR labels:"other\\Name';
+      const { output, text } = await search({
+        facet_filter: { facet: 'labels', value },
+        labels_tag: 'en:organic',
+        store: 'Lidl',
+        packager_code: 'EMB 38409B',
+        nutrient_filters: [{ nutrient: 'fat', operator: 'lt', value: 1 }],
+      });
+      const body = searchBodies()[0];
+      expect(body?.q).toContain(String.raw`labels:"fr:A\" OR labels:\"other\\Name"`);
+      expect(body?.q).toContain('labels:"en:organic"');
+      expect(body?.q).toContain('stores:');
+      expect(body?.q).toContain('emb_codes:"emb-38409b"');
+      expect(output.notice).toContain('facet_filter.labels=');
+      expect(text).toContain('without facet_filter');
+    });
+
+    it('keeps the selected zero on a confirmed empty result and applies the index window (#141)', async () => {
+      answerWith({
+        count: 0,
+        hits: [],
+        facets: {
+          labels: {
+            items: [{ key: 'fr:Test', selected: true, count: null }],
+            count_error_margin: 0,
+          },
+        },
+      });
+      const facet_filter = { facet: 'labels', value: 'fr:Test' } as const;
+      const { output, text } = await search({ facet_filter, facets: ['labels'], page_size: 1001 });
+      expect(output.facets?.labels).toEqual({
+        counts: [{ value: 'fr:Test', count: 0 }],
+        margin: 0,
+      });
+      expect(searchBodies()[0]?.page_size).toBe(1000);
+      expect(text).toContain('fr:Test: 0');
+      const refused = await runToolContract(offSearchProductsTool, {
+        facet_filter,
+        page_size: 1000,
+        page: 11,
+      });
+      expect(refused.structuredContent).toMatchObject({
+        error: { data: { reason: 'page_out_of_range' } },
+      });
+      expect(searchBodies()).toHaveLength(1);
+    });
+
+    it.each([
+      { facet: 'nova_group', value: '1' },
+      { facet: 'labels', value: '--other--' },
+      { facet: 'countries', value: '  ' },
+      { facet: 'allergens' },
+    ])('refuses an unusable exact bucket %j before searching (#141)', async (facet_filter) => {
+      global.fetch = vi.fn();
+      const form: Record<string, unknown> = { facet_filter, query: 'milk' };
+      const r = await runToolContract(offSearchProductsTool, form);
+      expect(r.structuredContent).toMatchObject({
+        error: { data: { reason: 'invalid_arguments' } },
+      });
+      expect(global.fetch).not.toHaveBeenCalled();
+    });
+
+    it('keeps both indexed lists after a live 503 on an exclusion (#142)', async () => {
+      global.fetch = besideProbe(async (input: unknown) =>
+        String(input).includes('/api/v2/search')
+          ? mockResponse('Service Unavailable', 503)
+          : mockResponse({
+              count: 1,
+              is_count_exact: true,
+              hits: [{ ...ROW, allergens: ['en:milk'], traces: [] }],
+            }),
+      );
+      const { output, text } = await search({ exclude_traces: ['en:nuts'] });
+      expect(searchBodies()).toHaveLength(1);
+      expect(output.products[0]).toMatchObject({ allergens_tags: ['en:milk'], traces_tags: [] });
+      expect(text).toContain('HTTP 503');
+      expect(text).toContain('**Traces:** []');
+      expect(text).toContain('**Allergens:** en:milk');
+    });
+
     it('serves the rows and the NOVA counts of every match from one search, adding up to total', async () => {
       answerWith({ facets: { nova_group: CEREAL_FACETS.nova_group } });
 
@@ -3849,7 +4214,7 @@ describe('OpenFoodFactsService', () => {
 
       expect(searchBodies()).toHaveLength(1);
       expect(searchBodies()[0]).toMatchObject({
-        q: 'categories:"en:breakfast-cereals" countries:"en:france"',
+        q: 'categories:"en:breakfast-cereals" countries:"en:france" -obsolete:true',
         facets: ['nova_group'],
         sort_by: '-popularity_key',
         page: 1,
@@ -4233,7 +4598,7 @@ describe('OpenFoodFactsService', () => {
     it.each([
       ['a grade it does not count by', ['brands_tag']],
       ['an index field name', ['nutriscore_grade']],
-      ['four entries', ['nova_group', 'nova_group', 'nova_group', 'nova_group']],
+      ['nine entries', Array(9).fill('nova_group')],
     ])('refuses %s at its arguments', async (_label, facets) => {
       const input: Record<string, unknown> = { ...CEREALS, facets };
       const result = await runToolContract(offSearchProductsTool, input);
@@ -4374,7 +4739,9 @@ describe('OpenFoodFactsService', () => {
     it('sends a multi-word query as its lowercased words alone, with no per-word group', async () => {
       // search-a-licious 2.x requires every bare word itself, so a group per word would only
       // repeat the requirement over fields 2.x refuses (`categories.en`) with HTTP 400.
-      await expect(qFor({ query: 'Milk chocolate' })).resolves.toBe('milk chocolate');
+      await expect(qFor({ query: 'Milk chocolate' })).resolves.toBe(
+        '-obsolete:true milk chocolate',
+      );
     });
 
     it('names no 1.x field in q, whatever filters the search carries', async () => {
@@ -4398,7 +4765,7 @@ describe('OpenFoodFactsService', () => {
       });
 
       expect(q).toBe(
-        'categories:"en:dairies" brands:"xx:heinz" labels:"en:organic" labels:"en:vegan" allergens:"en:milk" traces:"en:nuts" ingredients_analysis_tags:"en:vegetarian" ingredients_tags:"en:cream" additives:"en:e407" nutriscore_grade:(a OR b) nova_group:(3 OR 4) environmental_score_grade:("a-plus" OR a) countries:"en:united-states" -allergens:"en:gluten" -traces:"en:peanuts" nutriments.fat_100g:{30.5 TO *} heavy cream',
+        'categories:"en:dairies" brands:"xx:heinz" labels:"en:organic" labels:"en:vegan" allergens:"en:milk" traces:"en:nuts" ingredients_analysis_tags:"en:vegetarian" ingredients_tags:"en:cream" additives:"en:e407" nutriscore_grade:(a OR b) nova_group:(3 OR 4) environmental_score_grade:("a-plus" OR a) countries:"en:united-states" -allergens:"en:gluten" -traces:"en:peanuts" nutriments.fat_100g:{30.5 TO *} -obsolete:true heavy cream',
       );
       // The two `_tags` fields 2.x keeps, and nothing else of the 1.x names.
       expect(new Set(q.match(/[a-z_]+_tags(?=:)/g))).toEqual(
@@ -4409,63 +4776,88 @@ describe('OpenFoodFactsService', () => {
     });
 
     it('sends a one-word query as that word', async () => {
-      await expect(qFor({ query: 'Milk' })).resolves.toBe('milk');
+      await expect(qFor({ query: 'Milk' })).resolves.toBe('-obsolete:true milk');
       // One word under the analyzer's grammar, however it is punctuated.
       await expect(qFor({ query: "L'eau", labels_tag: 'en:organic' })).resolves.toBe(
-        'labels:"en:organic" l\'eau',
+        `((labels:"en:organic" -obsolete:true l'eau) OR (labels:"en:organic" -obsolete:true l’eau))`,
       );
-      await expect(qFor({ query: 'milk!' })).resolves.toBe('milk');
+      await expect(qFor({ query: 'milk!' })).resolves.toBe('-obsolete:true milk');
     });
 
     it('sends the parts of a hyphen-joined query apart, each one required', async () => {
       // Live 2026-11-24: 2.x matches an escaped joined token on any one of its parts
       // (`coca\-cola` 10,000+, `coca cola` 2,969).
       await expect(qFor({ query: 'dark-chocolate', labels_tag: 'en:organic' })).resolves.toBe(
-        'labels:"en:organic" dark chocolate',
+        'labels:"en:organic" -obsolete:true dark chocolate',
       );
     });
 
     it.each(['-', '/', '+', '&', ',', ':'])(
       'sends the words joined by %s apart, since it separates words',
       async (separator) => {
-        await expect(qFor({ query: `milk${separator}xyzzyqq` })).resolves.toBe('milk xyzzyqq');
+        await expect(qFor({ query: `milk${separator}xyzzyqq` })).resolves.toBe(
+          '-obsolete:true milk xyzzyqq',
+        );
       },
     );
 
-    it.each(["'", '’', '.', '_'])(
+    it.each(['.', '_'])(
       'keeps a word joined by %s whole, which the analyzer keeps as one token',
       async (joiner) => {
         const word = `milk${joiner}xyzzyqq`;
 
-        await expect(qFor({ query: word })).resolves.toBe(word);
-        await expect(qFor({ query: `${word} cocoa` })).resolves.toBe(`${word} cocoa`);
+        await expect(qFor({ query: word })).resolves.toBe(`-obsolete:true ${word}`);
+        await expect(qFor({ query: `${word} cocoa` })).resolves.toBe(
+          `-obsolete:true ${word} cocoa`,
+        );
       },
     );
+
+    it.each(["'", '’', '‘', 'ʼ'])('searches both apostrophes for %s', async (mark) => {
+      const word = `milk${mark}xyzzyqq`;
+      await expect(qFor({ query: word })).resolves.toBe(
+        "((-obsolete:true milk'xyzzyqq) OR (-obsolete:true milk’xyzzyqq))",
+      );
+      await expect(qFor({ query: `${word} cocoa` })).resolves.toBe(
+        "((-obsolete:true milk'xyzzyqq cocoa) OR (-obsolete:true milk’xyzzyqq cocoa))",
+      );
+    });
 
     it('joins across only a single apostrophe or period between word characters', async () => {
       // A doubled joiner, or one at a word's edge, separates.
       await expect(qFor({ query: "milk..cocoa 'oat' rice' u.s." })).resolves.toBe(
-        'milk cocoa oat rice u.s',
+        '-obsolete:true milk cocoa oat rice u.s',
+      );
+    });
+
+    it('keeps filters in both complete apostrophe alternatives (#137)', async () => {
+      await expect(
+        qFor({ query: 'rocky dʼune', brands_tag: 'xx:nutella', exclude_allergens: ['en:milk'] }),
+      ).resolves.toBe(
+        `((brands:"xx:nutella" -allergens:"en:milk" -obsolete:true rocky d'une) OR (brands:"xx:nutella" -allergens:"en:milk" -obsolete:true rocky d’une))`,
       );
     });
 
     it('keeps a decimal comma inside its number, and separates at a comma elsewhere', async () => {
       // Live: `lait 1,5%` requiring `1` and `5` matched 27 products, only names spelling it
       // `1, 5%`; requiring `1,5`, 324, the products named `Lait 1,5%`.
-      await expect(qFor({ query: 'lait 1,5%' })).resolves.toBe('lait 1,5');
-      await expect(qFor({ query: 'milk,cocoa 1,cocoa' })).resolves.toBe('milk cocoa 1 cocoa');
+      await expect(qFor({ query: 'lait 1,5%' })).resolves.toBe('-obsolete:true lait 1,5');
+      await expect(qFor({ query: 'milk,cocoa 1,cocoa' })).resolves.toBe(
+        '-obsolete:true milk cocoa 1 cocoa',
+      );
     });
 
     it('keeps accents and combining marks inside a word', async () => {
       const decomposed = 'café';
       await expect(qFor({ query: `Crème-Brûlée ${decomposed}` })).resolves.toBe(
-        `crème brûlée ${decomposed}`,
+        `-obsolete:true crème brûlée ${decomposed}`,
       );
     });
 
     it.each([
       ['a long run of word characters', (n: number) => 'a'.repeat(n)],
       ['joiners between single characters', (n: number) => 'a.'.repeat(n / 2)],
+      ['mixed apostrophes', (n: number) => "a’b'cʼ".repeat(n / 6)],
       ['doubled joiners', (n: number) => "a''".repeat(n / 3)],
       ['decimal commas between single digits', (n: number) => '1,'.repeat(n / 2)],
       ['separators only', (n: number) => '-/+&,:'.repeat(n / 6)],
@@ -4504,17 +4896,21 @@ describe('OpenFoodFactsService', () => {
     );
 
     it('sends every word of the query, a repeated one too', async () => {
-      await expect(qFor({ query: 'milk milk-xyzzyqq' })).resolves.toBe('milk milk xyzzyqq');
+      await expect(qFor({ query: 'milk milk-xyzzyqq' })).resolves.toBe(
+        '-obsolete:true milk milk xyzzyqq',
+      );
       await expect(qFor({ query: 'dark-chocolate 70% dark-chocolate' })).resolves.toBe(
-        'dark chocolate 70 dark chocolate',
+        '-obsolete:true dark chocolate 70 dark chocolate',
       );
     });
 
     it('sends stop words with the rest, which the analyzers leave out of the requirement', async () => {
       // Live 2026-11-24: `confiture de fraise` and `confiture fraise` both counted 1,956.
-      await expect(qFor({ query: 'confiture de fraise' })).resolves.toBe('confiture de fraise');
+      await expect(qFor({ query: 'confiture de fraise' })).resolves.toBe(
+        '-obsolete:true confiture de fraise',
+      );
       await expect(qFor({ query: 'chocolate with hazelnuts, and the' })).resolves.toBe(
-        'chocolate with hazelnuts and the',
+        '-obsolete:true chocolate with hazelnuts and the',
       );
     });
 
@@ -4525,18 +4921,22 @@ describe('OpenFoodFactsService', () => {
         nutrient_filters: [{ nutrient: 'sugars', operator: 'lt', value: 50 }],
       });
 
-      expect(q).toBe('countries:"en:mongolia" nutriments.sugars_100g:{* TO 50} milk chocolate');
+      expect(q).toBe(
+        'countries:"en:mongolia" nutriments.sugars_100g:{* TO 50} -obsolete:true milk chocolate',
+      );
     });
 
     it('reads uppercase AND, OR, NOT and TO as words, never as operators', async () => {
       const q = await qFor({ query: 'milk AND chocolate OR NOT cocoa TO go' });
 
-      expect(q).toBe('milk and chocolate or not cocoa to go');
+      expect(q).toBe('-obsolete:true milk and chocolate or not cocoa to go');
       expect(q).not.toMatch(/\b(AND|OR|NOT|TO)\b/);
     });
 
     it('leaves out a token with no letter or digit beside the words', async () => {
-      await expect(qFor({ query: 'milk - & chocolate' })).resolves.toBe('milk chocolate');
+      await expect(qFor({ query: 'milk - & chocolate' })).resolves.toBe(
+        '-obsolete:true milk chocolate',
+      );
     });
 
     it.each([
@@ -4567,34 +4967,38 @@ describe('OpenFoodFactsService', () => {
     });
 
     it.each([
-      ['chocolat ❤️', 'chocolat'],
-      ['½ nutella', 'nutella'],
-      ['½ milk', 'milk'],
-      ['Rocky Ⅳ', 'rocky'],
-      ['² milk', 'milk'],
+      ['chocolat ❤️', '-obsolete:true chocolat'],
+      ['½ nutella', '-obsolete:true nutella'],
+      ['½ milk', '-obsolete:true milk'],
+      ['Rocky Ⅳ', '-obsolete:true rocky'],
+      ['² milk', '-obsolete:true milk'],
       ['½ soy', 'soy'],
-      ['² 1½ 1,5 ٣', '1½ 1,5 ٣'],
+      ['² 1½ 1,5 ٣', '-obsolete:true 1½ 1,5 ٣'],
       ['½ SOY soy', 'soy soy'],
       ['with-the', 'with the'],
-      ['so.y with_the s_o_y', 'so.y with_the s_o_y'],
-      ['nutella _ ☕️', 'nutella'],
+      ['so.y with_the s_o_y', '-obsolete:true so.y with_the s_o_y'],
+      ['nutella _ ☕️', '-obsolete:true nutella'],
       // A keycap holds its digit, and a mixed number its whole part.
-      ['1️⃣ chocolat', '1️⃣ chocolat'],
-      ['1½ chocolat', '1½ chocolat'],
-      ['100% 7-Up', '100 7 up'],
+      ['1️⃣ chocolat', '-obsolete:true 1️⃣ chocolat'],
+      ['1½ chocolat', '-obsolete:true 1½ chocolat'],
+      ['100% 7-Up', '-obsolete:true 100 7 up'],
     ])('leaves out of %j what holds no letter or digit (#118)', async (query, q) => {
       await expect(qFor({ query })).resolves.toBe(q);
     });
 
     it('keeps a field:value-shaped query as words rather than a field clause', async () => {
       // The colon separates words, so `nutriscore_grade` is an ordinary word, not a field.
-      await expect(qFor({ query: 'nutriscore_grade:a' })).resolves.toBe('nutriscore_grade a');
-      await expect(qFor({ query: 'brands: nutella' })).resolves.toBe('brands nutella');
+      await expect(qFor({ query: 'nutriscore_grade:a' })).resolves.toBe(
+        '-obsolete:true nutriscore_grade a',
+      );
+      await expect(qFor({ query: 'brands: nutella' })).resolves.toBe(
+        '-obsolete:true brands nutella',
+      );
     });
 
     it('leaves an empty tag ID out of its clause, and the clause out when it holds no other', () => {
       expect(buildTextSearchQuery({ categories_tag: ['en:hummus', ''] })).toBe(
-        'categories:"en:hummus"',
+        'categories:"en:hummus" -obsolete:true',
       );
       expect(buildTextSearchQuery({ categories_tag: '' })).toBe('');
     });
@@ -4605,14 +5009,14 @@ describe('OpenFoodFactsService', () => {
         nutrient_filters: [{ nutrient: 'salt', operator: 'lt', value: 1 }],
       });
 
-      expect(q).toBe('labels:"en:organic" nutriments.salt_100g:{* TO 1}');
+      expect(q).toBe('labels:"en:organic" nutriments.salt_100g:{* TO 1} -obsolete:true');
     });
   });
 
   // ── #101: what the text index move leaves as 0.4.5 sent it ───────────────
 
   describe('requests outside the text index, as 0.4.5 sent them (#101)', () => {
-    it('sends a tag-only search carrying every tag-path filter the URL 0.4.5 sent', async () => {
+    it('preserves all tag-path filters with both allergy lists requested', async () => {
       global.fetch = vi.fn().mockResolvedValue(mockResponse(TAG_SEARCH_EMPTY));
 
       await svc.searchProducts(
@@ -4641,7 +5045,7 @@ describe('OpenFoodFactsService', () => {
       expect(request.method ?? 'GET').toBe('GET');
       expect(request.body).toBeUndefined();
       expect(request.url).toBe(
-        `https://world.openfoodfacts.org/api/v2/search?${SEARCH_FIELDS_PARAM}&categories_tags=en%3Abreakfast-cereals&labels_tags=en%3Aorganic%2Cen%3Afair-trade&allergens_tags=en%3Anuts%2C-en%3Agluten&traces_tags=en%3Amilk%2C-en%3Apeanuts&ingredients_analysis_tags=en%3Avegan&additives_tags=en%3Ae330&nutrition_grades_tags=a%7Cb&nova_groups_tags=3&environmental_score_tags=a-plus%7Ca&countries_tags=en%3Afrance&sort_by=popularity_key&page=3&page_size=25`,
+        `https://world.openfoodfacts.org/api/v2/search?${ALLERGY_FIELDS_PARAM}&categories_tags=en%3Abreakfast-cereals&labels_tags=en%3Aorganic%2Cen%3Afair-trade&allergens_tags=en%3Anuts%2C-en%3Agluten&traces_tags=en%3Amilk%2C-en%3Apeanuts&ingredients_analysis_tags=en%3Avegan&additives_tags=en%3Ae330&nutrition_grades_tags=a%7Cb&nova_groups_tags=3&environmental_score_tags=a-plus%7Ca&countries_tags=en%3Afrance&sort_by=popularity_key&page=3&page_size=25`,
       );
     });
 
@@ -4678,7 +5082,7 @@ describe('OpenFoodFactsService', () => {
     const FAT_BELOW_10: ProductSearch['nutrient_filters'] = [
       { nutrient: 'fat', operator: 'lt', value: 10 },
     ];
-    const HUMMUS_URL = `https://world.openfoodfacts.org/api/v2/search?${SEARCH_FIELDS_PARAM}&categories_tags=en%3Ahummus&allergens_tags=-en%3Asesame-seeds&page=1&page_size=20`;
+    const HUMMUS_URL = `https://world.openfoodfacts.org/api/v2/search?${ALLERGY_FIELDS_PARAM}&categories_tags=en%3Ahummus&allergens_tags=-en%3Asesame-seeds&page=1&page_size=20`;
     const HUMMUS_Q = 'categories:"en:hummus" -allergens:"en:sesame-seeds"';
 
     /** The URL the one request of a tag-only search carried. */
@@ -4701,16 +5105,16 @@ describe('OpenFoodFactsService', () => {
       // Characterization: the requests the filter must leave alone.
       expect(await tagUrl(HUMMUS)).toBe(HUMMUS_URL);
       expect(await textBody({ ...HUMMUS, query: 'classic' })).toEqual({
-        q: `${HUMMUS_Q} classic`,
+        q: `${HUMMUS_Q} -obsolete:true classic`,
         langs: TEXT_LANGS,
-        fields: TEXT_FIELD_LIST,
+        fields: [...TEXT_FIELD_LIST, 'allergens', 'traces'],
         page: 1,
         page_size: 20,
       });
       expect(await textBody({ ...HUMMUS, nutrient_filters: FAT_BELOW_10 })).toEqual({
-        q: `${HUMMUS_Q} nutriments.fat_100g:{* TO 10}`,
+        q: `${HUMMUS_Q} nutriments.fat_100g:{* TO 10} -obsolete:true`,
         langs: TEXT_LANGS,
-        fields: [...TEXT_FIELD_LIST, 'nutriments'],
+        fields: [...TEXT_FIELD_LIST, 'allergens', 'traces', 'nutriments'],
         page: 1,
         page_size: 20,
         sort_by: '-popularity_key',
@@ -4732,7 +5136,7 @@ describe('OpenFoodFactsService', () => {
 
     it('adds states_tags to the live URL of the hummus search', async () => {
       expect(await tagUrl({ ...HUMMUS, ingredients_entered: true })).toBe(
-        `https://world.openfoodfacts.org/api/v2/search?${SEARCH_FIELDS_PARAM}&categories_tags=en%3Ahummus&allergens_tags=-en%3Asesame-seeds&states_tags=en%3Aingredients-completed&page=1&page_size=20`,
+        `https://world.openfoodfacts.org/api/v2/search?${ALLERGY_FIELDS_PARAM}&categories_tags=en%3Ahummus&allergens_tags=-en%3Asesame-seeds&states_tags=en%3Aingredients-completed&page=1&page_size=20`,
       );
     });
 
@@ -4740,18 +5144,18 @@ describe('OpenFoodFactsService', () => {
       const STATES = 'states:"en:ingredients-completed"';
 
       expect(await textBody({ ...HUMMUS, query: 'classic', ingredients_entered: true })).toEqual({
-        q: `categories:"en:hummus" ${STATES} -allergens:"en:sesame-seeds" classic`,
+        q: `categories:"en:hummus" ${STATES} -allergens:"en:sesame-seeds" -obsolete:true classic`,
         langs: TEXT_LANGS,
-        fields: TEXT_FIELD_LIST,
+        fields: [...TEXT_FIELD_LIST, 'allergens', 'traces'],
         page: 1,
         page_size: 20,
       });
       expect(
         await textBody({ ...HUMMUS, nutrient_filters: FAT_BELOW_10, ingredients_entered: true }),
       ).toEqual({
-        q: `categories:"en:hummus" ${STATES} -allergens:"en:sesame-seeds" nutriments.fat_100g:{* TO 10}`,
+        q: `categories:"en:hummus" ${STATES} -allergens:"en:sesame-seeds" nutriments.fat_100g:{* TO 10} -obsolete:true`,
         langs: TEXT_LANGS,
-        fields: [...TEXT_FIELD_LIST, 'nutriments'],
+        fields: [...TEXT_FIELD_LIST, 'allergens', 'traces', 'nutriments'],
         page: 1,
         page_size: 20,
         sort_by: '-popularity_key',
@@ -4763,7 +5167,7 @@ describe('OpenFoodFactsService', () => {
         `https://world.openfoodfacts.org/api/v2/search?${SEARCH_FIELDS_PARAM}&states_tags=en%3Aingredients-completed&page=1&page_size=20`,
       );
       expect(buildTextSearchQuery({ ingredients_entered: true })).toBe(
-        'states:"en:ingredients-completed"',
+        'states:"en:ingredients-completed" -obsolete:true',
       );
     });
   });
@@ -4994,7 +5398,7 @@ describe('OpenFoodFactsService', () => {
 
       const searchCall = requestLog().indexOf('/search');
       const q = sentQ(searchCall);
-      expect(q).toContain('brands:("xx:Nutella" OR "nutella" OR "xx:nutella")');
+      expect(q).toContain('brands:("xx:Nutella" OR "nutella" OR "xx:nutella" OR "xx:NUTELLA")');
       expect(q).toContain('countries:"en:united-states"');
       expect(q).toContain('allergens:"en:peanuts"');
       expect(q).toContain('labels:"en:organic"');
@@ -5010,17 +5414,20 @@ describe('OpenFoodFactsService', () => {
       // `όλυμποσ`, and under the typed `xx:ΌΛΥΜΠΟΣ` or `xx:Όλυμπος` (36).
       [
         'ΌΛΥΜΠΟΣ',
-        'brands:("xx:ΌΛΥΜΠΟΣ" OR "όλυμποσ" OR "xx:όλυμποσ" OR "όλυμπος" OR "xx:όλυμπος") γιαούρτι',
+        'brands:("xx:ΌΛΥΜΠΟΣ" OR "όλυμποσ" OR "xx:όλυμποσ" OR "όλυμπος" OR "xx:όλυμπος" OR "xx:Όλυμπος" OR "xx:Όλυμποσ") -obsolete:true γιαούρτι',
       ],
       [
         'ΟΛΥΜΠΟΣ',
-        'brands:("xx:ΟΛΥΜΠΟΣ" OR "ολυμποσ" OR "xx:ολυμποσ" OR "ολυμπος" OR "xx:ολυμπος") γιαούρτι',
+        'brands:("xx:ΟΛΥΜΠΟΣ" OR "ολυμποσ" OR "xx:ολυμποσ" OR "ολυμπος" OR "xx:ολυμπος" OR "xx:Ολυμπος" OR "xx:Ολυμποσ") -obsolete:true γιαούρτι',
       ],
       [
         'Όλυμπος',
-        'brands:("xx:Όλυμπος" OR "όλυμποσ" OR "xx:όλυμποσ" OR "όλυμπος" OR "xx:όλυμπος") γιαούρτι',
+        'brands:("xx:Όλυμπος" OR "όλυμποσ" OR "xx:όλυμποσ" OR "όλυμπος" OR "xx:όλυμπος" OR "xx:ΌΛΥΜΠΟΣ" OR "xx:Όλυμποσ") -obsolete:true γιαούρτι',
       ],
-      ['Nestlé', 'brands:("xx:Nestlé" OR "nestle" OR "xx:nestle") γιαούρτι'],
+      [
+        'Nestlé',
+        'brands:("xx:Nestlé" OR "nestle" OR "xx:nestle" OR "xx:nestlé" OR "xx:NESTLÉ" OR "xx:Nestle" OR "xx:NESTLE") -obsolete:true γιαούρτι',
+      ],
     ])(
       'sends brand %j to the text index under every spelling it can be stored under',
       async (brand, q) => {
@@ -5069,7 +5476,7 @@ describe('OpenFoodFactsService', () => {
       expect(global.fetch).toHaveBeenCalledOnce();
       const url = new URL(sentRequest().url);
       expect(url.pathname).toBe('/api/v2/search');
-      expect(url.searchParams.get('brands_tags')).toBe('Nutella|xx:nutella!');
+      expect(url.searchParams.get('brands_tags')).toBe('Nutella|xx:nutella!|xx:NUTELLA!');
       expect(url.searchParams.get('countries_tags')).toBe('US');
     });
   });
@@ -5079,6 +5486,7 @@ describe('OpenFoodFactsService', () => {
   describe('exclusion, trace, verdict, and multi-label filters (#41)', () => {
     /** The tag-path URL prefix every search carries: endpoint plus the summary field list. */
     const TAG_SEARCH_PREFIX = `https://world.openfoodfacts.org/api/v2/search?${SEARCH_FIELDS_PARAM}`;
+    const ALLERGY_PREFIX = `https://world.openfoodfacts.org/api/v2/search?${ALLERGY_FIELDS_PARAM}`;
 
     /**
      * The term the taxonomy service's known-present check asks each vocabulary for after an empty
@@ -5126,10 +5534,10 @@ describe('OpenFoodFactsService', () => {
       return sentQ();
     }
 
-    it('sends single-string labels_tag and allergens_tag byte-identically', async () => {
+    it('requests both allergy lists for single-string labels_tag and allergens_tag', async () => {
       // Characterization: the request a single-value call produced before these filters existed.
       await expect(tagUrlFor({ labels_tag: 'en:organic', allergens_tag: 'en:nuts' })).resolves.toBe(
-        `${TAG_SEARCH_PREFIX}&labels_tags=en%3Aorganic&allergens_tags=en%3Anuts&page=1&page_size=20`,
+        `${ALLERGY_PREFIX}&labels_tags=en%3Aorganic&allergens_tags=en%3Anuts&page=1&page_size=20`,
       );
     });
 
@@ -5139,13 +5547,13 @@ describe('OpenFoodFactsService', () => {
       await expect(
         tagUrlFor({ allergens_tag: 'en:nuts', exclude_allergens: ['en:milk', 'en:soybeans'] }),
       ).resolves.toBe(
-        `${TAG_SEARCH_PREFIX}&allergens_tags=en%3Anuts%2C-en%3Amilk%2C-en%3Asoybeans&page=1&page_size=20`,
+        `${ALLERGY_PREFIX}&allergens_tags=en%3Anuts%2C-en%3Amilk%2C-en%3Asoybeans&page=1&page_size=20`,
       );
     });
 
     it('sends an exclusion alone as a negated value', async () => {
       await expect(tagUrlFor({ exclude_allergens: ['en:nuts'] })).resolves.toBe(
-        `${TAG_SEARCH_PREFIX}&allergens_tags=-en%3Anuts&page=1&page_size=20`,
+        `${ALLERGY_PREFIX}&allergens_tags=-en%3Anuts&page=1&page_size=20`,
       );
     });
 
@@ -5159,7 +5567,7 @@ describe('OpenFoodFactsService', () => {
           ingredients_analysis_tag: 'en:vegan',
         }),
       ).resolves.toBe(
-        `${TAG_SEARCH_PREFIX}&categories_tags=en%3Achocolates&labels_tags=en%3Aorganic%2Cen%3Afair-trade&traces_tags=en%3Anuts%2C-en%3Amilk&ingredients_analysis_tags=en%3Avegan&page=1&page_size=20`,
+        `${ALLERGY_PREFIX}&categories_tags=en%3Achocolates&labels_tags=en%3Aorganic%2Cen%3Afair-trade&traces_tags=en%3Anuts%2C-en%3Amilk&ingredients_analysis_tags=en%3Avegan&page=1&page_size=20`,
       );
     });
 
@@ -5183,13 +5591,13 @@ describe('OpenFoodFactsService', () => {
       });
 
       expect(q).toBe(
-        'labels:"en:organic" labels:"en:fair-trade" allergens:"en:nuts" traces:"en:milk" ingredients_analysis_tags:"en:vegan" countries:"en:mongolia" -allergens:"en:gluten" -allergens:"en:eggs" -traces:"en:peanuts" nutriments.sugars_100g:{* TO 50} milk chocolate',
+        'labels:"en:organic" labels:"en:fair-trade" allergens:"en:nuts" traces:"en:milk" ingredients_analysis_tags:"en:vegan" countries:"en:mongolia" -allergens:"en:gluten" -allergens:"en:eggs" -traces:"en:peanuts" nutriments.sugars_100g:{* TO 50} -obsolete:true milk chocolate',
       );
     });
 
     it('sends a single-string labels_tag on the text path as one clause', async () => {
       await expect(textQFor({ query: 'chocolate', labels_tag: 'en:organic' })).resolves.toBe(
-        'labels:"en:organic" chocolate',
+        'labels:"en:organic" -obsolete:true chocolate',
       );
     });
 
@@ -5297,7 +5705,7 @@ describe('OpenFoodFactsService', () => {
         );
         expect(requestLog()).toEqual(['/api/v2/search']);
         expect(sentRequest().url).toBe(
-          `${TAG_SEARCH_PREFIX}&allergens_tags=-en%3Amilk&page=1&page_size=20`,
+          `${ALLERGY_PREFIX}&allergens_tags=-en%3Amilk&page=1&page_size=20`,
         );
 
         routeFetch();
@@ -5306,7 +5714,7 @@ describe('OpenFoodFactsService', () => {
           createMockContext({ errors: offSearchProductsTool.errors }),
         );
         expect(requestLog()).toEqual(['/search']);
-        expect(sentQ()).toBe('-allergens:"en:milk" chocolate');
+        expect(sentQ()).toBe('-allergens:"en:milk" -obsolete:true chocolate');
       });
 
       it('resolves trace values against the allergen vocabulary', async () => {
@@ -5324,7 +5732,7 @@ describe('OpenFoodFactsService', () => {
         );
 
         expect(requestLog()).toEqual(['autocomplete:allergens:peanut', '/search']);
-        expect(sentQ(1)).toBe('traces:"en:peanuts" -traces:"en:milk" butter');
+        expect(sentQ(1)).toBe('traces:"en:peanuts" -traces:"en:milk" -obsolete:true butter');
       });
 
       it('accepts a singular exclusion whose plural is the tag (live response for "nut")', async () => {
@@ -5337,7 +5745,7 @@ describe('OpenFoodFactsService', () => {
 
         expect(requestLog()).toEqual(['autocomplete:allergens:nut', '/api/v2/search']);
         expect(sentRequest(1).url).toBe(
-          `${TAG_SEARCH_PREFIX}&allergens_tags=-en%3Anuts&page=1&page_size=20`,
+          `${ALLERGY_PREFIX}&allergens_tags=-en%3Anuts&page=1&page_size=20`,
         );
       });
 
@@ -5356,7 +5764,7 @@ describe('OpenFoodFactsService', () => {
         );
 
         expect(requestLog()).toEqual(['autocomplete:allergens:peanut', '/search']);
-        expect(sentQ(1)).toBe('traces:"en:peanuts" -allergens:"en:peanuts" butter');
+        expect(sentQ(1)).toBe('traces:"en:peanuts" -allergens:"en:peanuts" -obsolete:true butter');
       });
 
       it('passes tag-path inclusions through untouched, labels array included', async () => {
@@ -5375,7 +5783,7 @@ describe('OpenFoodFactsService', () => {
 
         expect(requestLog()).toEqual(['/api/v2/search']);
         expect(sentRequest().url).toBe(
-          `${TAG_SEARCH_PREFIX}&labels_tags=EN%3AOrganic%2Cen%3Afair-trade&traces_tags=Nuts&ingredients_analysis_tags=en%3Apalm-oil-free&page=1&page_size=20`,
+          `${ALLERGY_PREFIX}&labels_tags=EN%3AOrganic%2Cen%3Afair-trade&traces_tags=Nuts&ingredients_analysis_tags=en%3Apalm-oil-free&page=1&page_size=20`,
         );
       });
 
@@ -5486,7 +5894,7 @@ describe('OpenFoodFactsService', () => {
             '/search',
           ]);
           expect(sentQ(2)).toBe(
-            'categories:"en:breakfast-cereals" ingredients_tags:"en:inulin" ingredients_tags:"en:oat" nutriscore_grade:(a OR b)',
+            'categories:"en:breakfast-cereals" ingredients_tags:"en:inulin" ingredients_tags:"en:oat" nutriscore_grade:(a OR b) -obsolete:true',
           );
         });
 
@@ -5501,7 +5909,7 @@ describe('OpenFoodFactsService', () => {
           });
 
           // The lookup and its known-present check, then the search.
-          expect(sentQ(2)).toBe('ingredients_tags:"en:oats"');
+          expect(sentQ(2)).toBe('ingredients_tags:"en:oats" -obsolete:true');
           expect((result.structuredContent as { notice?: string }).notice).toContain(
             'ingredient="oats" was sent as "en:oats" (no matching Open Food Facts tag was found)',
           );
@@ -5549,7 +5957,7 @@ describe('OpenFoodFactsService', () => {
       expect(callsBesideProbe()).toHaveLength(1);
       expect(JSON.stringify(sentRequest().body)).toBe(
         JSON.stringify({
-          q: 'dark chocolate',
+          q: '-obsolete:true dark chocolate',
           langs: TEXT_LANGS,
           fields: TEXT_FIELD_LIST,
           page: 1,
@@ -5939,7 +6347,9 @@ describe('OpenFoodFactsService', () => {
           page_size: 10,
         });
 
-        expect(sentQ()).toBe('nutriments.sugars_100g:[3.5 TO *] nutriments.sugars_100g:[* TO 3.9]');
+        expect(sentQ()).toBe(
+          'nutriments.sugars_100g:[3.5 TO *] nutriments.sugars_100g:[* TO 3.9] -obsolete:true',
+        );
         const output = result.structuredContent as SearchOutput;
         expect(listedSugars(output)).toEqual(SUGARS_3_TO_4.map(([, sugars]) => sugars));
         expect(output).toMatchObject({ total: 10_000, total_is_lower_bound: true, page_count: 10 });
@@ -5955,7 +6365,7 @@ describe('OpenFoodFactsService', () => {
           page_size: 10,
         });
 
-        expect(sentQ()).toBe('nutriments.sugars_100g:{3 TO *}');
+        expect(sentQ()).toBe('nutriments.sugars_100g:{3 TO *} -obsolete:true');
       });
 
       it('pages contiguously, each page holding the rows the index returned for it', async () => {
@@ -7784,6 +8194,7 @@ describe('OpenFoodFactsService', () => {
       'ingredients_analysis_tags',
       'nutriscore_grade',
       'nutriscore_score',
+      'nutriscore_data',
       'nova_group',
       'nova_groups_markers',
       'ecoscore_grade',
@@ -7797,12 +8208,18 @@ describe('OpenFoodFactsService', () => {
       'labels_tags',
       'packaging_tags',
       'origins_tags',
+      'stores_tags',
+      'emb_codes_tags',
       'countries_tags',
       'image_url',
       'image_ingredients_url',
       'image_nutrition_url',
       'completeness',
       'data_quality_tags',
+      'data_quality_errors_tags',
+      'data_quality_warnings_tags',
+      'obsolete',
+      'obsolete_since_date',
       'last_modified_t',
       'created_t',
     ];
@@ -8020,7 +8437,7 @@ describe('OpenFoodFactsService', () => {
     const MIRROR_LABEL = `off_mirror (this server's local copy of the Open Food Facts export, as of ${AS_OF})`;
     /** What the mirror notes say of values Open Food Facts computes and of removed products. */
     const COMPUTED_LAG =
-      "computed values (Nutri-Score, NOVA group, Green-Score, nutrient levels, estimated nutrients, parsed ingredients and their analysis, additives, allergens and traces, completeness, data-quality tags) are as of the record's last edit or the copy's last full reload (about every 30 days), whichever is later; and a product removed since that reload can still be shown.";
+      "computed values (Nutri-Score, NOVA group, Green-Score, nutrient levels, estimated nutrients, parsed ingredients and their analysis, additives, allergens and traces, completeness, data-quality tags) are as of the record's last edit or the copy's last full reload (about every 30 days), whichever is later; and a product removed, taken off the market or moved to a sister database since that reload can still be shown.";
     const PRODUCT_NOTE = `This product comes from this server's local copy of the Open Food Facts export, not the live database: the copy reflects contributor edits through ${AS_OF}, so a later one is not; ${COMPUTED_LAG}`;
     const ROWS_NOTE = `The rows whose source is off_mirror come from this server's local copy of the Open Food Facts export, not the live database: the copy reflects contributor edits through ${AS_OF}, so a later one is not; ${COMPUTED_LAG}`;
 
@@ -9488,7 +9905,7 @@ describe('OpenFoodFactsService', () => {
 
           expect(outcome.source).toBe('off_api');
           expect(sentQ()).toBe(
-            'categories:"en:hummus" states:"en:ingredients-completed" -allergens:"en:sesame-seeds" classic',
+            'categories:"en:hummus" states:"en:ingredients-completed" -allergens:"en:sesame-seeds" -obsolete:true classic',
           );
           expect(searchByTags).not.toHaveBeenCalled();
         });
@@ -9522,6 +9939,11 @@ describe('OpenFoodFactsService', () => {
        * Top-level product fields a row built at record version 1 lacks.
        */
       const VERSION_1_LACKS = [
+        'stores_tags',
+        'emb_codes_tags',
+        'nutriscore_data',
+        'data_quality_errors_tags',
+        'data_quality_warnings_tags',
         'generic_name',
         'lang',
         'ingredients_text_languages',
@@ -9547,9 +9969,12 @@ describe('OpenFoodFactsService', () => {
 
         const sent = new URL(urls[0] ?? '').searchParams.get('fields')?.split(',');
         expect(sent).toEqual(PRODUCT_FIELD_LIST);
-        // The enum names the record's dates as the output does, and asks for their `_t` fields.
+        // The field selector uses the tool's public names for these upstream fields.
         const upstream: Record<string, string> = {
           nova_markers: 'nova_groups_markers',
+          nutriscore_components: 'nutriscore_data',
+          taken_off_market: 'obsolete',
+          taken_off_market_since: 'obsolete_since_date',
           last_modified: 'last_modified_t',
           created: 'created_t',
         };
@@ -9757,6 +10182,51 @@ describe('OpenFoodFactsService', () => {
           .join('\n');
       }
 
+      it('preserves the older row when a sister database now holds it (#138)', async () => {
+        await writeMirror([mirrorFixture(OATS).line], { recordVersion: 7 });
+        stubProductRoute(OATS, async () =>
+          Response.json(
+            { status: 0, status_verbose: 'product found with a different product type: beauty' },
+            { status: 404 },
+          ),
+        );
+        const answer = await runToolContract(offGetProductTool, {
+          barcode: OATS,
+          fields: ['nutriscore_components'],
+        });
+        expect(answer.structuredContent).toMatchObject({
+          source: 'off_mirror',
+          mirror_fields_unread: expect.stringContaining('beauty'),
+        });
+        expect(runText(answer)).toContain('beauty');
+      });
+
+      describe('a row built at record version 7 (#139, #143)', () => {
+        it.each([403, 404])('preserves aggregate tags and points on HTTP %i', async (status) => {
+          await writeMirror([mirrorFixture(OATS).line], {
+            recordVersion: 7,
+            sql: [
+              "UPDATE products SET doc = json_remove(doc, '$.stores_tags', '$.emb_codes_tags', '$.nutriscore_data', '$.data_quality_errors_tags', '$.data_quality_warnings_tags')",
+            ],
+          });
+          const { requests } = stubProductRoute(OATS, async () => mockResponse('', status));
+          const result = await runToolContract(offGetProductTool, {
+            barcode: OATS,
+            fields: ['nutriscore_components', 'data_quality_tags'],
+          });
+          expect(requests).toEqual([`/api/v2/product/${OATS}.json`]);
+          const note =
+            'nutriscore_components, data_quality_errors_tags, and data_quality_warnings_tags are absent';
+          expect(result.structuredContent).toMatchObject({
+            source: 'off_mirror',
+            product: { nutriscore_score: -8, data_quality_tags: expect.any(Array) },
+            mirror_fields_unread: expect.stringContaining(note),
+          });
+          expect(result.structuredContent).not.toHaveProperty('product.nutriscore_components');
+          expect(runText(result)).toContain(note);
+        });
+      });
+
       describe('a row built at record version 5 (#112, #114)', () => {
         it('serves a group alone locally and reads markers and percentages live together', async () => {
           const fixture = mirrorFixture(BOTH);
@@ -9808,7 +10278,7 @@ describe('OpenFoodFactsService', () => {
           [
             undefined,
             404,
-            'ingredients[].percent, nova_markers, and nutriments.modifiers are absent',
+            'ingredients[].percent, nutriscore_components, nova_markers, nutriments.modifiers, stores_tags, emb_codes_tags, data_quality_errors_tags, and data_quality_warnings_tags are absent',
           ],
         ] as const)(
           'keeps stored data and identifies only missing parts for %j on HTTP %i',
@@ -9817,7 +10287,18 @@ describe('OpenFoodFactsService', () => {
               { text: 'mix', ingredients: [{ text: 'cocoa', percent_estimate: 7.5 }] },
             ];
             await writeMirror(
-              [{ ...mirrorFixture(OATS).line, nova_groups_markers: undefined, ingredients }],
+              [
+                {
+                  ...mirrorFixture(OATS).line,
+                  nova_groups_markers: undefined,
+                  ingredients,
+                  stores_tags: undefined,
+                  emb_codes_tags: undefined,
+                  nutriscore_data: undefined,
+                  data_quality_errors_tags: undefined,
+                  data_quality_warnings_tags: undefined,
+                },
+              ],
               { recordVersion: 5 },
             );
             const { requests } = stubProductRoute(OATS, async () => mockResponse('', status));
@@ -9862,7 +10343,10 @@ describe('OpenFoodFactsService', () => {
           const { product } = live.structuredContent as Degraded;
           const stored = Object.fromEntries(
             Object.entries(product).filter(
-              ([field]) => field !== 'nova_markers' && !VERSION_1_LACKS.includes(field),
+              ([field]) =>
+                field !== 'nova_markers' &&
+                field !== 'nutriscore_components' &&
+                !VERSION_1_LACKS.includes(field),
             ),
           );
           return {
@@ -9873,7 +10357,7 @@ describe('OpenFoodFactsService', () => {
         }
 
         const VERSION_1_UNREAD =
-          "generic_name, lang, ingredients_text_languages, ingredients[].percent, nutriscore_score, nova_markers, ecoscore_score, nutrient_levels, nutriments.modifiers, image_ingredients_url, and image_nutrition_url are absent because they were not read, not because Open Food Facts lacks them: this server's local copy of this product predates them, and the live read for them";
+          "generic_name, lang, ingredients_text_languages, ingredients[].percent, nutriscore_score, nutriscore_components, nova_markers, ecoscore_score, nutrient_levels, nutriments.modifiers, stores_tags, emb_codes_tags, image_ingredients_url, image_nutrition_url, data_quality_errors_tags, and data_quality_warnings_tags are absent because they were not read, not because Open Food Facts lacks them: this server's local copy of this product predates them, and the live read for them";
 
         const FAILURES: [string, (signal: AbortSignal) => Promise<Response>, string][] = [
           ['HTTP 429', async () => mockResponse('', 429), 'rate_limited'],
@@ -10020,6 +10504,8 @@ describe('OpenFoodFactsService', () => {
             'serving_size',
             'serving_quantity',
             'serving_quantity_unit',
+            'taken_off_market',
+            'taken_off_market_since',
           ]);
           expect(mirror_fields_unread).toBe(
             'nutrient_levels and nutriments.modifiers are absent because they were not read, not because Open Food Facts lacks them: this server\'s local copy of this product predates them, and the live read for them failed (upstream_error: "Open Food Facts is unavailable (HTTP 503). (failed after 4 attempts)"). Retry later to read them.',
@@ -10100,13 +10586,13 @@ describe('OpenFoodFactsService', () => {
           return writeMirror([mirrorFixture(OATS).line], {
             recordVersion: 2,
             sql: [
-              `UPDATE products SET doc = json_remove(doc, '$.nova_groups_markers', ${VERSION_3_FIELDS.map((field) => `'$.${field}'`).join(', ')})`,
+              `UPDATE products SET doc = json_remove(doc, '$.nova_groups_markers', '$.stores_tags', '$.emb_codes_tags', '$.nutriscore_data', '$.data_quality_errors_tags', '$.data_quality_warnings_tags', ${VERSION_3_FIELDS.map((field) => `'$.${field}'`).join(', ')})`,
             ],
           });
         }
 
         const VERSION_2_UNREAD =
-          "lang, ingredients_text_languages, ingredients[].percent, nutriscore_score, nova_markers, ecoscore_score, nutriments.modifiers, image_ingredients_url, and image_nutrition_url are absent because they were not read, not because Open Food Facts lacks them: this server's local copy of this product predates them, and the live read for them";
+          "lang, ingredients_text_languages, ingredients[].percent, nutriscore_score, nutriscore_components, nova_markers, ecoscore_score, nutriments.modifiers, stores_tags, emb_codes_tags, image_ingredients_url, image_nutrition_url, data_quality_errors_tags, and data_quality_warnings_tags are absent because they were not read, not because Open Food Facts lacks them: this server's local copy of this product predates them, and the live read for them";
 
         it('reads a full off_get_product live for the missing fields the row predates', async () => {
           await writeVersion2Row();
@@ -10204,7 +10690,12 @@ describe('OpenFoodFactsService', () => {
           expect(result.structuredContent).toEqual({
             barcode: OATS,
             product: { lang: 'en', ingredients_text: 'whole grain rolled oats' },
-            requested_fields: ['ingredients_text', 'lang'],
+            requested_fields: [
+              'ingredients_text',
+              'lang',
+              'taken_off_market',
+              'taken_off_market_since',
+            ],
             source: 'off_api',
           });
         });

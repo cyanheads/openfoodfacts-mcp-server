@@ -3,7 +3,7 @@
   "shape": "as_sold",
   "code": "0011126007200",
   "capturedAt": "2026-11-24T07:45:13.000Z",
-  "request": "/api/v2/product/0011126007200.json?fields=product_name,generic_name,brands,quantity,lang,ingredients_text,ingredients_text_languages,ingredients,allergens_tags,traces_tags,additives_tags,ingredients_analysis_tags,nutriscore_grade,nutriscore_score,nova_group,nova_groups_markers,ecoscore_grade,ecoscore_score,nutrient_levels,nutriments,serving_size,serving_quantity,serving_quantity_unit,categories_tags,labels_tags,packaging_tags,origins_tags,countries_tags,image_url,image_ingredients_url,image_nutrition_url,completeness,data_quality_tags,code,last_modified_t,created_t",
+  "request": "/api/v2/product/0011126007200.json?fields=product_name,generic_name,brands,quantity,lang,ingredients_text,ingredients_text_languages,ingredients,allergens_tags,traces_tags,additives_tags,ingredients_analysis_tags,nutriscore_grade,nutriscore_score,nutriscore_data,nova_group,nova_groups_markers,ecoscore_grade,ecoscore_score,nutrient_levels,nutriments,serving_size,serving_quantity,serving_quantity_unit,categories_tags,labels_tags,packaging_tags,origins_tags,stores_tags,emb_codes_tags,countries_tags,image_url,image_ingredients_url,image_nutrition_url,completeness,data_quality_tags,data_quality_errors_tags,data_quality_warnings_tags,obsolete,obsolete_since_date,code,last_modified_t,created_t",
   "lineSource": "openfoodfacts-products.jsonl.gz (ETag ad2fd53245eaf2e7428201ea1b72132a-797, Last-Modified 2026-11-01T05:24:25Z)",
   "line": {
     "_id": "0011126007200",
@@ -1329,6 +1329,7 @@
       "completeness": 0.5625,
       "countries_tags": ["en:united-states"],
       "created_t": 1489062989,
+      "data_quality_errors_tags": [],
       "data_quality_tags": [
         "en:no-packaging-data",
         "en:ingredients-percent-analysis-ok",
@@ -1336,6 +1337,12 @@
         "en:food-groups-1-known",
         "en:food-groups-2-known",
         "en:food-groups-3-unknown",
+        "en:serving-quantity-defined-but-quantity-undefined",
+        "en:environmental-score-origins-of-ingredients-origins-are-100-percent-unknown",
+        "en:environmental-score-packaging-packaging-data-missing",
+        "en:environmental-score-production-system-no-label"
+      ],
+      "data_quality_warnings_tags": [
         "en:serving-quantity-defined-but-quantity-undefined",
         "en:environmental-score-origins-of-ingredients-origins-are-100-percent-unknown",
         "en:environmental-score-packaging-packaging-data-missing",

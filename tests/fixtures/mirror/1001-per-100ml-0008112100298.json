@@ -3,7 +3,7 @@
   "shape": "per_100ml",
   "code": "0008112100298",
   "capturedAt": "2026-11-24T07:45:23.000Z",
-  "request": "/api/v2/product/0008112100298.json?fields=product_name,generic_name,brands,quantity,lang,ingredients_text,ingredients_text_languages,ingredients,allergens_tags,traces_tags,additives_tags,ingredients_analysis_tags,nutriscore_grade,nutriscore_score,nova_group,nova_groups_markers,ecoscore_grade,ecoscore_score,nutrient_levels,nutriments,serving_size,serving_quantity,serving_quantity_unit,categories_tags,labels_tags,packaging_tags,origins_tags,countries_tags,image_url,image_ingredients_url,image_nutrition_url,completeness,data_quality_tags,code,last_modified_t,created_t",
+  "request": "/api/v2/product/0008112100298.json?fields=product_name,generic_name,brands,quantity,lang,ingredients_text,ingredients_text_languages,ingredients,allergens_tags,traces_tags,additives_tags,ingredients_analysis_tags,nutriscore_grade,nutriscore_score,nutriscore_data,nova_group,nova_groups_markers,ecoscore_grade,ecoscore_score,nutrient_levels,nutriments,serving_size,serving_quantity,serving_quantity_unit,categories_tags,labels_tags,packaging_tags,origins_tags,stores_tags,emb_codes_tags,countries_tags,image_url,image_ingredients_url,image_nutrition_url,completeness,data_quality_tags,data_quality_errors_tags,data_quality_warnings_tags,obsolete,obsolete_since_date,code,last_modified_t,created_t",
   "lineSource": "openfoodfacts-products.jsonl.gz (ETag ad2fd53245eaf2e7428201ea1b72132a-797, Last-Modified 2026-11-01T05:24:25Z)",
   "line": {
     "_id": "0008112100298",
@@ -1201,6 +1201,7 @@
       "completeness": 0.5625,
       "countries_tags": ["en:united-states", "en:world"],
       "created_t": 1489143293,
+      "data_quality_errors_tags": [],
       "data_quality_tags": [
         "en:no-packaging-data",
         "en:ingredients-percent-analysis-ok",
@@ -1209,6 +1210,12 @@
         "en:food-groups-1-known",
         "en:food-groups-2-known",
         "en:food-groups-3-unknown",
+        "en:serving-quantity-defined-but-quantity-undefined",
+        "en:environmental-score-origins-of-ingredients-origins-are-100-percent-unknown",
+        "en:environmental-score-packaging-packaging-data-missing",
+        "en:environmental-score-production-system-no-label"
+      ],
+      "data_quality_warnings_tags": [
         "en:serving-quantity-defined-but-quantity-undefined",
         "en:environmental-score-origins-of-ingredients-origins-are-100-percent-unknown",
         "en:environmental-score-packaging-packaging-data-missing",
@@ -1306,6 +1313,77 @@
         "trans-fat_serving": 1.05,
         "trans-fat_unit": "g",
         "trans-fat_value": 7
+      },
+      "nutriscore_data": {
+        "components": {
+          "negative": [
+            {
+              "id": "energy_from_saturated_fat",
+              "points": 4,
+              "points_max": 10,
+              "unit": "kJ",
+              "value": 518
+            },
+            {
+              "id": "sugars",
+              "points": 0,
+              "points_max": 15,
+              "unit": "g",
+              "value": 0
+            },
+            {
+              "id": "saturated_fat_ratio",
+              "points": 1,
+              "points_max": 10,
+              "unit": "%",
+              "value": 15.2
+            },
+            {
+              "id": "salt",
+              "points": 0,
+              "points_max": 20,
+              "unit": "g",
+              "value": 0
+            }
+          ],
+          "positive": [
+            {
+              "id": "proteins",
+              "points": 0,
+              "points_max": 7,
+              "unit": "g",
+              "value": 0
+            },
+            {
+              "id": "fiber",
+              "points": 0,
+              "points_max": 5,
+              "unit": "g",
+              "value": null
+            },
+            {
+              "id": "fruits_vegetables_legumes",
+              "points": 0,
+              "points_max": 5,
+              "unit": "%",
+              "value": 0
+            }
+          ]
+        },
+        "count_proteins": 1,
+        "count_proteins_reason": "negative_points_less_than_7",
+        "grade": "c",
+        "is_beverage": 0,
+        "is_cheese": 0,
+        "is_fat_oil_nuts_seeds": 1,
+        "is_red_meat_product": 0,
+        "is_water": 0,
+        "negative_points": 5,
+        "negative_points_max": 55,
+        "positive_nutrients": ["proteins", "fiber", "fruits_vegetables_legumes"],
+        "positive_points": 0,
+        "positive_points_max": 17,
+        "score": 5
       },
       "nutriscore_grade": "c",
       "nutriscore_score": 5,

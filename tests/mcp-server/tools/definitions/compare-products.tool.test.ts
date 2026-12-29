@@ -15,7 +15,8 @@ import {
 import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-vi.mock('@/services/openfoodfacts/openfoodfacts-service.js', () => ({
+vi.mock(import('@/services/openfoodfacts/openfoodfacts-service.js'), async (importOriginal) => ({
+  ...(await importOriginal()),
   getOpenFoodFactsService: vi.fn(),
 }));
 
@@ -25,6 +26,7 @@ import {
 } from '@/mcp-server/tools/definitions/compare-products.tool.js';
 import {
   getOpenFoodFactsService,
+  OpenFoodFactsService,
   type ProductRead,
 } from '@/services/openfoodfacts/openfoodfacts-service.js';
 import {
@@ -257,12 +259,9 @@ function jsonResponse(body: unknown, status = 200): Response {
 
 /**
  * Serve the tool from the real service, so a test can run checks that live in its fetch path —
- * the module-wide stub above bypasses them. Pair it with a stubbed global fetch.
+ * the stubbed service above bypasses them. Pair it with a stubbed global fetch.
  */
-async function useRealService(rateLimitProduct = 100): Promise<void> {
-  const { OpenFoodFactsService } = await vi.importActual<
-    typeof import('@/services/openfoodfacts/openfoodfacts-service.js')
-  >('@/services/openfoodfacts/openfoodfacts-service.js');
+function useRealService(rateLimitProduct = 100): void {
   vi.mocked(getOpenFoodFactsService).mockReturnValue(
     new OpenFoodFactsService({
       baseUrl: 'https://world.openfoodfacts.org',
@@ -595,7 +594,7 @@ describe('off_compare_products', () => {
   });
 
   it('lists a barcode the real service saw refused with a hint that blames no barcode (#102)', async () => {
-    await useRealService();
+    useRealService();
     global.fetch = vi.fn(async (input: unknown) =>
       String(input).includes('/api/v2/product/3017620422003.json')
         ? jsonResponse(PRODUCT_FOUND)
@@ -672,7 +671,7 @@ describe('off_compare_products', () => {
     }
 
     it("carries Open Food Facts' Retry-After on every failed entry and closes on the wait", async () => {
-      await useRealService();
+      useRealService();
       answer429('60');
 
       const result = await compareOnFakeTimers(BARCODES);
@@ -746,7 +745,7 @@ describe('off_compare_products', () => {
     });
 
     it('adds no retryAfter, and no wait, for a 429 without Retry-After', async () => {
-      await useRealService();
+      useRealService();
       answer429();
 
       const result = await compareOnFakeTimers(BARCODES);
@@ -760,7 +759,7 @@ describe('off_compare_products', () => {
     });
 
     it("carries the wait this server's own product budget names for each barcode it refused", async () => {
-      await useRealService(15);
+      useRealService(15);
       global.fetch = vi.fn(async () => jsonResponse({ status: 1, product: { product_name: 'x' } }));
       // Frozen, so the budget's wait is its whole 60 s window.
       vi.useFakeTimers({ toFake: ['Date'] });
@@ -786,7 +785,7 @@ describe('off_compare_products', () => {
     it('rounds a wait that falls between whole seconds up to the next one, on both paths', async () => {
       // 600 ms into the budget's window, the oldest slot frees in 59.4 s: rounding it to the
       // nearest second (59) or down would have the caller retry before the slot frees.
-      await useRealService(15);
+      useRealService(15);
       global.fetch = vi.fn(async () => jsonResponse({ status: 1, product: { product_name: 'x' } }));
       vi.useFakeTimers({ toFake: ['Date'], now: 0 });
       const batch = (from: number) => Array.from({ length: 10 }, (_, i) => String(from + i));
@@ -804,7 +803,7 @@ describe('off_compare_products', () => {
       expect(contractText(budget)).toContain('A slot frees in about 60s.');
 
       // An HTTP-date Retry-After 59.4 s ahead, past the retry ceiling, so each read fails at once.
-      await useRealService();
+      useRealService();
       vi.setSystemTime(Date.parse('2026-11-01T00:00:00.600Z'));
       answer429('Sun, 01 Nov 2026 00:01:00 GMT');
 
@@ -840,7 +839,7 @@ describe('off_compare_products', () => {
 
   it('lists a malformed product envelope in failed, never in not_found (#54)', async () => {
     // The malformed-envelope check lives in the service's fetch path.
-    await useRealService();
+    useRealService();
     const responses: Record<string, Response> = {
       '1000': jsonResponse({}),
       '1001': jsonResponse({ status: 1, status_verbose: 'product found' }),
@@ -1545,7 +1544,7 @@ describe('off_compare_products', () => {
     it('spends no product-budget request on unprocessed barcodes', async () => {
       // A product budget of exactly 10 per minute: an 11th fetch would be refused by the local
       // limiter and land in failed.
-      await useRealService(10);
+      useRealService(10);
       global.fetch = vi.fn(async () => jsonResponse(PRODUCT_FOUND));
       const input = barcodes(12);
 
@@ -3025,7 +3024,7 @@ describe('off_compare_products', () => {
 
     describe('through the service', () => {
       beforeEach(async () => {
-        await useRealService();
+        useRealService();
       });
 
       it('sends exactly 5 product requests for two prepared-only barcodes and an as-sold one', async () => {
@@ -3220,7 +3219,7 @@ describe('off_compare_products', () => {
       });
 
       it('spends the default 15 requests on ten reads and five prepared follow-ups despite aliases (#128)', async () => {
-        await useRealService(15);
+        useRealService(15);
         const codes = Array.from({ length: 10 }, (_, i) => String(3000 + i));
         const answers = captures();
         for (const code of codes) {
@@ -3261,7 +3260,7 @@ describe('off_compare_products', () => {
       });
 
       it('leaves the follow-up the product budget refuses unread as rate_limited, never failed', async () => {
-        await useRealService(4);
+        useRealService(4);
         const sent = routeFetch(captures());
         // Frozen, so the budget's wait is its whole 60 s window.
         vi.useFakeTimers({ toFake: ['Date'] });
@@ -3494,7 +3493,7 @@ describe('off_compare_products', () => {
       `off_mirror (this server's local copy of the Open Food Facts export, as of ${asOf})`;
     /** The mirrored rows' freshness note, citing `asOf` as the time edits are reflected through. */
     const noteThrough = (asOf: string) =>
-      `The rows whose source is off_mirror come from this server's local copy of the Open Food Facts export, not the live database: the copy reflects contributor edits through ${asOf}, so a later one is not; computed values (Nutri-Score, NOVA group, Green-Score, nutrient levels, estimated nutrients, parsed ingredients and their analysis, additives, allergens and traces, completeness, data-quality tags) are as of the record's last edit or the copy's last full reload (about every 30 days), whichever is later; and a product removed since that reload can still be shown.`;
+      `The rows whose source is off_mirror come from this server's local copy of the Open Food Facts export, not the live database: the copy reflects contributor edits through ${asOf}, so a later one is not; computed values (Nutri-Score, NOVA group, Green-Score, nutrient levels, estimated nutrients, parsed ingredients and their analysis, additives, allergens and traces, completeness, data-quality tags) are as of the record's last edit or the copy's last full reload (about every 30 days), whichever is later; and a product removed, taken off the market or moved to a sister database since that reload can still be shown.`;
     const NOTE = noteThrough(MIRROR_AS_OF);
     const LINGUINE_CODE = '7310100605412';
     const SPAGHETTI_CODE = '8076809545440';

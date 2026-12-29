@@ -96,7 +96,7 @@ const POSTINGS_PER_SEEK = 5;
 
 /**
  * A search by tag filters, and optionally by a text match and nutrient constraints. A store serves
- * nutrients and states from record version 5, names and origins from version 6.
+ * nutrients and states from record version 5, names and origins from version 6, stores and packagers from version 8.
  */
 export interface MirrorTagSearch {
   /** Filters a product must match none of. */

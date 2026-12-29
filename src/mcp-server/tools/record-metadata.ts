@@ -4,6 +4,43 @@
  * @module mcp-server/tools/record-metadata
  */
 
+import { z } from '@cyanheads/mcp-ts-core';
+import { mdInline } from '@/utils/markdown.js';
+
+/** Only a positive mark is authoritative. A date on its own is not proof of withdrawal. */
+export const withdrawalFields = {
+  taken_off_market: z
+    .literal(true)
+    .optional()
+    .describe(
+      'Open Food Facts marks this product as withdrawn. Absence does not establish current availability.',
+    ),
+  taken_off_market_since: z
+    .string()
+    .optional()
+    .describe('Withdrawal date as supplied by the source, when recorded.'),
+};
+
+/** v2 uses the checkbox string, the search index a boolean. Preserve each source's date format. */
+export function withdrawal(record: { obsolete?: unknown; obsolete_since_date?: unknown }) {
+  if (record.obsolete !== 'on' && record.obsolete !== true) return {};
+  const date = record.obsolete_since_date;
+  return {
+    taken_off_market: true as const,
+    ...(typeof date === 'string' && date.trim() !== '' && { taken_off_market_since: date }),
+  };
+}
+
+/** Keep withdrawal visible even if the date is unavailable. */
+export function withdrawalLine(record: {
+  taken_off_market?: true | undefined;
+  taken_off_market_since?: string | undefined;
+}): string | undefined {
+  return record.taken_off_market
+    ? `**Taken off market**${record.taken_off_market_since ? ` since ${mdInline(record.taken_off_market_since)}` : ''}`
+    : undefined;
+}
+
 /**
  * A completeness score with its exact value and a human-readable label. The rounded percentage
  * alone is lossy and unrecoverable — a text-only client reading "79%" cannot get back to 0.7875,

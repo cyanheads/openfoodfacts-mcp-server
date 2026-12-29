@@ -3,7 +3,7 @@
   "shape": "as_sold",
   "code": "0000460938714",
   "capturedAt": "2026-11-24T07:46:20.000Z",
-  "request": "/api/v2/product/0000460938714.json?fields=product_name,generic_name,brands,quantity,lang,ingredients_text,ingredients_text_languages,ingredients,allergens_tags,traces_tags,additives_tags,ingredients_analysis_tags,nutriscore_grade,nutriscore_score,nova_group,nova_groups_markers,ecoscore_grade,ecoscore_score,nutrient_levels,nutriments,serving_size,serving_quantity,serving_quantity_unit,categories_tags,labels_tags,packaging_tags,origins_tags,countries_tags,image_url,image_ingredients_url,image_nutrition_url,completeness,data_quality_tags,code,last_modified_t,created_t",
+  "request": "/api/v2/product/0000460938714.json?fields=product_name,generic_name,brands,quantity,lang,ingredients_text,ingredients_text_languages,ingredients,allergens_tags,traces_tags,additives_tags,ingredients_analysis_tags,nutriscore_grade,nutriscore_score,nutriscore_data,nova_group,nova_groups_markers,ecoscore_grade,ecoscore_score,nutrient_levels,nutriments,serving_size,serving_quantity,serving_quantity_unit,categories_tags,labels_tags,packaging_tags,origins_tags,stores_tags,emb_codes_tags,countries_tags,image_url,image_ingredients_url,image_nutrition_url,completeness,data_quality_tags,data_quality_errors_tags,data_quality_warnings_tags,obsolete,obsolete_since_date,code,last_modified_t,created_t",
   "lineSource": "openfoodfacts-products.jsonl.gz (ETag ad2fd53245eaf2e7428201ea1b72132a-797, Last-Modified 2026-11-01T05:24:25Z)",
   "line": {
     "_id": "0000460938714",
@@ -897,6 +897,7 @@
       "completeness": 0.8625,
       "countries_tags": ["en:germany"],
       "created_t": 1483097990,
+      "data_quality_errors_tags": [],
       "data_quality_tags": [
         "en:photo-and-data-to-be-checked-by-an-experienced-contributor",
         "en:ingredients-de-photo-to-be-selected",
@@ -926,7 +927,17 @@
         "en:environmental-score-packaging-unspecified-material",
         "en:environmental-score-production-system-no-label"
       ],
+      "data_quality_warnings_tags": [
+        "en:ingredients-unknown-score-above-0",
+        "en:ingredients-60-percent-unknown",
+        "en:vegan-label-but-could-not-confirm-for-all-ingredients",
+        "en:vegetarian-label-but-could-not-confirm-for-all-ingredients",
+        "en:environmental-score-origins-of-ingredients-origins-are-100-percent-unknown",
+        "en:environmental-score-packaging-unspecified-material",
+        "en:environmental-score-production-system-no-label"
+      ],
       "ecoscore_grade": "unknown",
+      "emb_codes_tags": [],
       "generic_name": "100% Soja Protein Haselnuss Geschmack",
       "image_url": "https://images.openfoodfacts.org/images/products/000/046/093/8714/front_de.3.400.jpg",
       "ingredients": [
@@ -1015,6 +1026,9 @@
         "proteins_unit": "g",
         "proteins_value": 88.5
       },
+      "nutriscore_data": {
+        "nutriscore_not_applicable_for_category": "en:dietary-supplements"
+      },
       "nutriscore_grade": "not-applicable",
       "nutrition_data": "on",
       "nutrition_data_per": "100g",
@@ -1028,6 +1042,7 @@
       "serving_quantity": 25,
       "serving_quantity_unit": "g",
       "serving_size": "25 g",
+      "stores_tags": ["allfitnessfactory.de"],
       "traces_tags": ["en:gluten", "en:milk", "en:nuts"]
     },
     "status": 1,

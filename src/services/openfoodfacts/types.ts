@@ -55,6 +55,8 @@ export type RawProduct = {
   nutriscore_grade?: string;
   /** Nutri-Score points behind `nutriscore_grade`; lower is better. */
   nutriscore_score?: number;
+  /** Scoring flags and component lists, or an ineligibility reason. */
+  nutriscore_data?: Record<string, unknown>;
   nova_group?: number;
   /** Group numbers map to the contributing [source, tag] pairs. An empty object means none. */
   nova_groups_markers?: Record<string, [string, string][]>;
@@ -83,6 +85,8 @@ export type RawProduct = {
   labels_tags?: string[];
   packaging_tags?: string[];
   origins_tags?: string[];
+  stores_tags?: string[];
+  emb_codes_tags?: string[];
   /** Countries the product is sold in — the values `off_search_products` accepts as `countries_tag`. */
   countries_tags?: string[];
   image_url?: string;
@@ -93,6 +97,10 @@ export type RawProduct = {
   /** A number, or on some records the numeric string Open Food Facts stored (`"0.65"`). */
   completeness?: number | string;
   data_quality_tags?: string[];
+  data_quality_errors_tags?: string[];
+  data_quality_warnings_tags?: string[];
+  obsolete?: string | boolean;
+  obsolete_since_date?: string;
   /** When the record was last edited, in epoch seconds; on the text index, the indexed revision's. */
   last_modified_t?: number;
   /** When the record was created, in epoch seconds. */
@@ -103,7 +111,7 @@ export type RawProduct = {
  * The fields a product read asks Open Food Facts for, in request order: the `fields=` list of a
  * full `off_get_product` read, and the values its `fields` input accepts, under the names its
  * output gives them (`last_modified_t`, `created_t` and `nova_groups_markers` become
- * `last_modified`, `created` and `nova_markers`).
+ * `last_modified`, `created` and `nova_markers`, and `nutriscore_data` becomes `nutriscore_components`).
  */
 export const PRODUCT_FIELD_NAMES = [
   'product_name',
@@ -120,6 +128,7 @@ export const PRODUCT_FIELD_NAMES = [
   'ingredients_analysis_tags',
   'nutriscore_grade',
   'nutriscore_score',
+  'nutriscore_data',
   'nova_group',
   'nova_groups_markers',
   'ecoscore_grade',
@@ -133,12 +142,18 @@ export const PRODUCT_FIELD_NAMES = [
   'labels_tags',
   'packaging_tags',
   'origins_tags',
+  'stores_tags',
+  'emb_codes_tags',
   'countries_tags',
   'image_url',
   'image_ingredients_url',
   'image_nutrition_url',
   'completeness',
   'data_quality_tags',
+  'data_quality_errors_tags',
+  'data_quality_warnings_tags',
+  'obsolete',
+  'obsolete_since_date',
   'last_modified_t',
   'created_t',
 ] as const satisfies readonly (keyof RawProduct)[];
@@ -227,9 +242,9 @@ export type RawTextSearchResponse = {
 export type RawTextSearchFacet = {
   name?: string;
   /**
-   * The 10 values most matches hold, selected ones first. `selected` marks a value the request
+   * Leading values, selected ones first. `selected` marks a value the request
    * filters this field by, and `count` is null on one no listed match holds. A last entry keyed
-   * `--other--` sums the values past the 10.
+   * `--other--` represents omitted values.
    */
   items?: { key?: string; name?: string; count?: number | null; selected?: boolean }[];
   /** The most any count can fall short by, as Elasticsearch bounds it across its shards. */
@@ -261,6 +276,10 @@ export type RawTextSearchHit = {
   nova_group?: number;
   environmental_score_grade?: string;
   categories?: string[];
+  allergens?: string[];
+  traces?: string[];
+  obsolete?: boolean;
+  obsolete_since_date?: string;
   /** The indexed revision's edit time, in epoch seconds, which can be older than the live record's. */
   last_modified_t?: number;
   created_t?: number;
@@ -395,21 +414,33 @@ export const NOVA_GROUPS = ['1', '2', '3', '4'] as const;
 /** The Green-Score grades a search filters by, lowest impact first. */
 export const GREEN_SCORE_GRADES = ['a-plus', 'a', 'b', 'c', 'd', 'e', 'f'] as const;
 
-/**
- * The grades a text search can count its matches by, under the names of the filters that take them
- * (`SearchParams`).
- */
-export const FACET_FIELDS = ['nova_group', 'nutrition_grade', 'ecoscore_grade'] as const;
+/** These facets count overlapping tags, each selectable by its literal stored key. */
+export const TAG_FACETS = ['additives', 'labels', 'allergens', 'categories', 'countries'] as const;
+
+/** The grades and tags the text index counts over every match. */
+export const FACET_FIELDS = [
+  'nova_group',
+  'nutrition_grade',
+  'ecoscore_grade',
+  ...TAG_FACETS,
+] as const;
 
 export type FacetField = (typeof FACET_FIELDS)[number];
 
-/** How many of a search's matches hold one value. */
-export type FacetCount = { value: string; count: number };
+/** Only grades can partition the match total. */
+export function isTagFacet(name: FacetField): name is (typeof TAG_FACETS)[number] {
+  return TAG_FACETS.some((tag) => name === tag);
+}
 
-/** One grade's counts over every match of a text search, as the index answered them. */
+/** How many of a search's matches hold one value. */
+export type FacetCount = { value: string; count: number; name?: string | undefined };
+
+/** One field's counts over every match of a text search, as the index answered them. */
 export type FacetCounts = {
-  /** The grades some match holds, in grade order, then `unknown` and `not-applicable`. */
+  /** Grades in grade order, tags in index order. */
   counts: FacetCount[];
+  /** A tag facet's catch-all marks an incomplete list, never another selectable tag. */
+  omittedTags?: boolean;
   /**
    * What the index counted under a key that is none of those, `--other--` included. Such a key can
    * stand for several values or for none, so it is kept apart from the counts.
@@ -462,7 +493,7 @@ export type TagValue = string | string[];
 
 /**
  * Search parameters shared by both search backends. A `query`, a nutrient constraint, an ingredient
- * filter, or `facets` (with or without tag filters) routes to search.openfoodfacts.org, where any
+ * filter, `facet_filter`, or `facets` (with or without tag filters) routes to search.openfoodfacts.org, where any
  * tag filters are folded into the Lucene `q`. Tag filters alone try /api/v2/search first. `sort_by`
  * applies on both paths, in each one's spelling. The text path quotes tag values verbatim into
  * exact-match clauses, so a caller routing there passes canonical values (the search tool
@@ -476,6 +507,8 @@ export type SearchParams = {
   labels_tag?: string | TagValue[];
   /** Ingredient origins must all match. Each origin may have several equivalent tag IDs. */
   origins_tag?: string | TagValue[];
+  store?: string;
+  packager_code?: TagValue;
   allergens_tag?: TagValue;
   /** An allergen the label warns the product may contain as a trace. */
   traces_tag?: TagValue;
@@ -526,10 +559,12 @@ export type SearchParams = {
    */
   nutrient_filters?: NutrientFilter[];
   /**
-   * Grades to count every match by, beside the page of rows. No filter, so it comes with one. Only
+   * Fields to count every match by, beside the page of rows. No filter, so it comes with one. Only
    * the text index counts, so a search carrying it is never read from the mirror or /api/v2/search.
    */
   facets?: FacetField[];
+  /** One exact text-index key. Never canonicalized or expanded to synonyms. */
+  facet_filter?: { facet: (typeof TAG_FACETS)[number]; value: string };
   /**
    * Sort order, applied on both paths. /api/v2/search reads the bare value as descending;
    * search-a-licious needs an explicit `-` prefix for the same order, which the text path adds.
@@ -561,7 +596,7 @@ export type SearchResult = {
   /** Rows the upstream returned on this page that were dropped for lacking a servable barcode. */
   dropped: number;
   /**
-   * Set on a search carrying `SearchParams.facets`, over every match whatever the page. A grade
+   * Set on a search carrying `SearchParams.facets`, over every match whatever the page. A facet
    * asked for and absent here is one whose counts the index did not answer in a readable form.
    */
   facets?: Partial<Record<FacetField, FacetCounts>>;

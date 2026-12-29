@@ -196,13 +196,14 @@ function tagGaps(doc: Json, live: Json) {
  * in the 2026-11-08 and 2026-11-24 captures, yet the 11-24 read files it under
  * `en:teas-in-tea-bags` and `en:green-or-white-teas` where the line stores `en:tea-bags`, returns
  * two of its three ingredients under unrecognized ids with new percent estimates (81 / 17.5 / 1.5
- * for 82 / 17 / 1), and drops `en:ingredients-percent-analysis-ok`.
+ * for 82 / 17 / 1), and drops `en:ingredients-percent-analysis-ok`. The v2 read of revision 15
+ * also reports energy 3 kJ in its Nutri-Score breakdown where the line has null.
  */
 const LIVE_DRIFT: ReadonlyMap<string, { fields: readonly string[]; why: string }> = new Map([
   [
     '0070177248499',
     {
-      fields: ['categories_tags', 'ingredients', 'data_quality_tags'],
+      fields: ['categories_tags', 'ingredients', 'data_quality_tags', 'nutriscore_data'],
       why: 'Open Food Facts changed them after the export without moving last_modified_t',
     },
   ],
@@ -941,6 +942,20 @@ describe('a mirror row built before modifiers were stored (#120)', () => {
       await writer.applyBatch(
         lines.map((line) => {
           const built = record(line);
+          if (recordVersion < 8) {
+            built.doc = Object.fromEntries(
+              Object.entries(built.doc).filter(
+                ([field]) =>
+                  ![
+                    'stores_tags',
+                    'emb_codes_tags',
+                    'nutriscore_data',
+                    'data_quality_errors_tags',
+                    'data_quality_warnings_tags',
+                  ].includes(field),
+              ),
+            );
+          }
           if (recordVersion < 7) {
             const nutriments = Object.entries(built.doc.nutriments as Json);
             built.doc.nutriments = Object.fromEntries(
@@ -1047,13 +1062,12 @@ describe('a mirror row built before modifiers were stored (#120)', () => {
       expect(source).toBe('off_mirror');
       expect(product.nutriments.energy_kcal_100g).toBe(362.9);
       expect(product.nutriments).not.toHaveProperty('modifiers');
-      expect(
-        mirror_fields_unread.startsWith(
-          `${UNREAD} the live read for it failed (upstream_rejected:`,
-        ),
-      ).toBe(true);
+      const missing = input.fields
+        ? `${UNREAD} the live read for it failed`
+        : "nutriscore_components, nutriments.modifiers, stores_tags, emb_codes_tags, data_quality_errors_tags, and data_quality_warnings_tags are absent because they were not read, not because Open Food Facts lacks them: this server's local copy of this product predates them, and the live read for them failed";
+      expect(mirror_fields_unread.startsWith(`${missing} (upstream_rejected:`)).toBe(true);
       expect(text(run)).toContain('**Energy:** 362.9 kcal');
-      expect(text(run)).toContain(`**Unread fields:** ${UNREAD} the live read for it failed`);
+      expect(text(run)).toContain(`**Unread fields:** ${missing}`);
     },
   );
 
@@ -1069,7 +1083,7 @@ describe('a mirror row built before modifiers were stored (#120)', () => {
     expect(globalThis.fetch).not.toHaveBeenCalled();
 
     await closeMirrorStore();
-    await serveRows([fixture(AS_SOLD).line], 7);
+    await serveRows([fixture(AS_SOLD).line], MIRROR_RECORD_VERSION);
     const run = await getProduct(AS_SOLD, new Map());
     expect(run.requests).toEqual([]);
     expect(structured(run)).toMatchObject({
@@ -1133,9 +1147,11 @@ describe('a mirror row built before modifiers were stored (#120)', () => {
       mirror_fields_unread: string;
     };
     expect(product.nutriments.modifiers).toEqual({ sugars: '<', salt: '~' });
-    expect(mirror_fields_unread.startsWith(`${PREPARED_UNREAD} the live read for it failed`)).toBe(
-      true,
-    );
+    expect(
+      mirror_fields_unread.startsWith(
+        "nutriscore_components, nutriments.modifiers for the prepared figures, stores_tags, emb_codes_tags, data_quality_errors_tags, and data_quality_warnings_tags are absent because they were not read, not because Open Food Facts lacks them: this server's local copy of this product predates them, and the live read for them failed",
+      ),
+    ).toBe(true);
   });
 });
 
@@ -1293,7 +1309,7 @@ describe('main language, ingredient texts, label photos, and score points (#91, 
 
   it('exposes the version that triggers a full reload through the sync builder', () => {
     const builder: MirrorBuilder = recordBuilder;
-    expect(builder.MIRROR_RECORD_VERSION).toBe(7);
+    expect(builder.MIRROR_RECORD_VERSION).toBe(8);
     expect(recordBuilder.NAMES_AND_ORIGINS_RECORD_VERSION).toBe(6);
     expect(fieldsNewerThan(3, ['lang', 'nutriscore_score', 'image_nutrition_url'])).toEqual([]);
   });
@@ -1409,6 +1425,15 @@ describe('main language, ingredient texts, label photos, and score points (#91, 
     expect(built.image_ingredients_url).toBe(`${path}/ingredients_en.6.400.jpg`);
     expect(built.image_nutrition_url).toBe(`${path}/nutrition_en.8.400.jpg`);
     expect('image_url' in built).toBe(false);
+  });
+
+  it('gates component and severity reads independently from the grade, points and aggregate', () => {
+    const added = ['nutriscore_data', 'data_quality_errors_tags', 'data_quality_warnings_tags'];
+    const fields = ['nutriscore_grade', 'nutriscore_score', 'data_quality_tags', ...added];
+    expect(fieldsNewerThan(7, fields)).toEqual(added);
+    expect(fieldsNewerThan(8, fields)).toEqual([]);
+    expect(doc({ data_quality_errors_tags: [] })).toMatchObject({ data_quality_errors_tags: [] });
+    expect(doc({})).not.toHaveProperty('data_quality_warnings_tags');
   });
 
   it('stores nutriscore_score as the export holds it, and none where none is computed', () => {
@@ -1649,6 +1674,8 @@ describe('mirrorTagKey and toStoredTag', () => {
       'environmental_score',
       'countries',
       'origins',
+      'stores',
+      'emb_codes',
       'states',
     ]);
   });

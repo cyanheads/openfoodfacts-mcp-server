@@ -3,7 +3,7 @@
   "shape": "both",
   "code": "3175681026650",
   "capturedAt": "2026-11-24T07:45:51.000Z",
-  "request": "/api/v2/product/3175681026650.json?fields=product_name,generic_name,brands,quantity,lang,ingredients_text,ingredients_text_languages,ingredients,allergens_tags,traces_tags,additives_tags,ingredients_analysis_tags,nutriscore_grade,nutriscore_score,nova_group,nova_groups_markers,ecoscore_grade,ecoscore_score,nutrient_levels,nutriments,serving_size,serving_quantity,serving_quantity_unit,categories_tags,labels_tags,packaging_tags,origins_tags,countries_tags,image_url,image_ingredients_url,image_nutrition_url,completeness,data_quality_tags,code,last_modified_t,created_t",
+  "request": "/api/v2/product/3175681026650.json?fields=product_name,generic_name,brands,quantity,lang,ingredients_text,ingredients_text_languages,ingredients,allergens_tags,traces_tags,additives_tags,ingredients_analysis_tags,nutriscore_grade,nutriscore_score,nutriscore_data,nova_group,nova_groups_markers,ecoscore_grade,ecoscore_score,nutrient_levels,nutriments,serving_size,serving_quantity,serving_quantity_unit,categories_tags,labels_tags,packaging_tags,origins_tags,stores_tags,emb_codes_tags,countries_tags,image_url,image_ingredients_url,image_nutrition_url,completeness,data_quality_tags,data_quality_errors_tags,data_quality_warnings_tags,obsolete,obsolete_since_date,code,last_modified_t,created_t",
   "lineSource": "openfoodfacts-products.jsonl.gz (ETag ad2fd53245eaf2e7428201ea1b72132a-797, Last-Modified 2026-11-01T05:24:25Z)",
   "line": {
     "_id": "3175681026650",
@@ -1809,6 +1809,7 @@
       "completeness": 0.5875,
       "countries_tags": [],
       "created_t": 1498306372,
+      "data_quality_errors_tags": [],
       "data_quality_tags": [
         "en:no-packaging-data",
         "en:ingredients-percent-analysis-ok",
@@ -1822,8 +1823,15 @@
         "en:ecoscore-packaging-packaging-data-missing",
         "en:ecoscore-production-system-no-label"
       ],
+      "data_quality_warnings_tags": [
+        "en:nutrition-data-prepared-without-category-dried-products-to-be-rehydrated",
+        "en:ecoscore-origins-of-ingredients-origins-are-100-percent-unknown",
+        "en:ecoscore-packaging-packaging-data-missing",
+        "en:ecoscore-production-system-no-label"
+      ],
       "ecoscore_grade": "unknown",
       "ecoscore_tags": ["unknown"],
+      "emb_codes_tags": [],
       "generic_name": "",
       "image_ingredients_url": "https://images.openfoodfacts.org/images/products/317/568/102/6650/ingredients_fr.13.400.jpg",
       "image_nutrition_url": "https://images.openfoodfacts.org/images/products/317/568/102/6650/nutrition_fr.14.400.jpg",
@@ -2310,6 +2318,7 @@
       "serving_quantity": 27,
       "serving_quantity_unit": "g",
       "serving_size": "27 g",
+      "stores_tags": [],
       "traces_tags": ["en:nuts"]
     },
     "status": 1,

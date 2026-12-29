@@ -3,7 +3,7 @@
   "shape": "prepared_only",
   "code": "0070177248499",
   "capturedAt": "2026-11-24T07:46:58.000Z",
-  "request": "/api/v2/product/0070177248499.json?fields=product_name,generic_name,brands,quantity,lang,ingredients_text,ingredients_text_languages,ingredients,allergens_tags,traces_tags,additives_tags,ingredients_analysis_tags,nutriscore_grade,nutriscore_score,nova_group,nova_groups_markers,ecoscore_grade,ecoscore_score,nutrient_levels,nutriments,serving_size,serving_quantity,serving_quantity_unit,categories_tags,labels_tags,packaging_tags,origins_tags,countries_tags,image_url,image_ingredients_url,image_nutrition_url,completeness,data_quality_tags,code,last_modified_t,created_t",
+  "request": "/api/v2/product/0070177248499.json?fields=product_name,generic_name,brands,quantity,lang,ingredients_text,ingredients_text_languages,ingredients,allergens_tags,traces_tags,additives_tags,ingredients_analysis_tags,nutriscore_grade,nutriscore_score,nutriscore_data,nova_group,nova_groups_markers,ecoscore_grade,ecoscore_score,nutrient_levels,nutriments,serving_size,serving_quantity,serving_quantity_unit,categories_tags,labels_tags,packaging_tags,origins_tags,stores_tags,emb_codes_tags,countries_tags,image_url,image_ingredients_url,image_nutrition_url,completeness,data_quality_tags,data_quality_errors_tags,data_quality_warnings_tags,obsolete,obsolete_since_date,code,last_modified_t,created_t",
   "lineSource": "openfoodfacts-products.jsonl.gz (ETag ad2fd53245eaf2e7428201ea1b72132a-797, Last-Modified 2026-11-01T05:24:25Z)",
   "line": {
     "_id": "0070177248499",
@@ -1260,6 +1260,7 @@
       "completeness": 0.8875,
       "countries_tags": ["en:united-kingdom"],
       "created_t": 1523285482,
+      "data_quality_errors_tags": [],
       "data_quality_tags": [
         "en:photo-and-data-to-be-checked-by-an-experienced-contributor",
         "en:ingredients-en-photo-selected",
@@ -1290,8 +1291,19 @@
         "en:environmental-score-packaging-unspecified-material",
         "en:environmental-score-production-system-no-label"
       ],
+      "data_quality_warnings_tags": [
+        "en:ingredients-unknown-score-above-0",
+        "en:ingredients-60-percent-unknown",
+        "en:nutrition-data-prepared-without-category-dried-products-to-be-rehydrated",
+        "en:nutrition-energy-value-in-kcal-does-not-match-value-in-kj",
+        "en:serving-quantity-over-product-quantity",
+        "en:environmental-score-origins-of-ingredients-origins-are-100-percent-unknown",
+        "en:environmental-score-packaging-unspecified-material",
+        "en:environmental-score-production-system-no-label"
+      ],
       "ecoscore_grade": "a",
       "ecoscore_score": 85,
+      "emb_codes_tags": [],
       "generic_name": "Green tea with orange & lotus flower",
       "image_ingredients_url": "https://images.openfoodfacts.org/images/products/007/017/724/8499/ingredients_en.9.400.jpg",
       "image_nutrition_url": "https://images.openfoodfacts.org/images/products/007/017/724/8499/nutrition_en.10.400.jpg",
@@ -1392,6 +1404,84 @@
         "sugars_prepared_value": 0,
         "sugars_unit": "g"
       },
+      "nutriscore_data": {
+        "components": {
+          "negative": [
+            {
+              "id": "energy",
+              "points": 0,
+              "points_max": 10,
+              "unit": "kJ",
+              "value": 3
+            },
+            {
+              "id": "sugars",
+              "points": 0,
+              "points_max": 10,
+              "unit": "g",
+              "value": 0
+            },
+            {
+              "id": "saturated_fat",
+              "points": 0,
+              "points_max": 10,
+              "unit": "g",
+              "value": 0
+            },
+            {
+              "id": "salt",
+              "points": 0,
+              "points_max": 20,
+              "unit": "g",
+              "value": 0
+            },
+            {
+              "id": "non_nutritive_sweeteners",
+              "points": 0,
+              "points_max": 4,
+              "unit": "number",
+              "value": 0
+            }
+          ],
+          "positive": [
+            {
+              "id": "proteins",
+              "points": 0,
+              "points_max": 7,
+              "unit": "g",
+              "value": 0
+            },
+            {
+              "id": "fiber",
+              "points": 0,
+              "points_max": 5,
+              "unit": "g",
+              "value": null
+            },
+            {
+              "id": "fruits_vegetables_legumes",
+              "points": 0,
+              "points_max": 6,
+              "unit": "%",
+              "value": null
+            }
+          ]
+        },
+        "count_proteins": 1,
+        "count_proteins_reason": "beverage",
+        "grade": "b",
+        "is_beverage": 1,
+        "is_cheese": 0,
+        "is_fat_oil_nuts_seeds": 0,
+        "is_red_meat_product": 0,
+        "is_water": 0,
+        "negative_points": 0,
+        "negative_points_max": 54,
+        "positive_nutrients": ["proteins", "fiber", "fruits_vegetables_legumes"],
+        "positive_points": 0,
+        "positive_points_max": 18,
+        "score": 0
+      },
       "nutriscore_grade": "b",
       "nutriscore_score": 0,
       "nutrition_data_per": "100g",
@@ -1406,6 +1496,7 @@
       "serving_quantity": 200,
       "serving_quantity_unit": "ml",
       "serving_size": "200 ml",
+      "stores_tags": ["Tesco"],
       "traces_tags": []
     },
     "status": 1,

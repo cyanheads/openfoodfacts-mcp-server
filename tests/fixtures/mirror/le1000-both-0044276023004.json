@@ -3,7 +3,7 @@
   "shape": "both",
   "code": "0044276023004",
   "capturedAt": "2026-11-24T07:49:02.000Z",
-  "request": "/api/v2/product/0044276023004.json?fields=product_name,generic_name,brands,quantity,lang,ingredients_text,ingredients_text_languages,ingredients,allergens_tags,traces_tags,additives_tags,ingredients_analysis_tags,nutriscore_grade,nutriscore_score,nova_group,nova_groups_markers,ecoscore_grade,ecoscore_score,nutrient_levels,nutriments,serving_size,serving_quantity,serving_quantity_unit,categories_tags,labels_tags,packaging_tags,origins_tags,countries_tags,image_url,image_ingredients_url,image_nutrition_url,completeness,data_quality_tags,code,last_modified_t,created_t",
+  "request": "/api/v2/product/0044276023004.json?fields=product_name,generic_name,brands,quantity,lang,ingredients_text,ingredients_text_languages,ingredients,allergens_tags,traces_tags,additives_tags,ingredients_analysis_tags,nutriscore_grade,nutriscore_score,nutriscore_data,nova_group,nova_groups_markers,ecoscore_grade,ecoscore_score,nutrient_levels,nutriments,serving_size,serving_quantity,serving_quantity_unit,categories_tags,labels_tags,packaging_tags,origins_tags,stores_tags,emb_codes_tags,countries_tags,image_url,image_ingredients_url,image_nutrition_url,completeness,data_quality_tags,data_quality_errors_tags,data_quality_warnings_tags,obsolete,obsolete_since_date,code,last_modified_t,created_t",
   "lineSource": "openfoodfacts-products.jsonl.gz (ETag ad2fd53245eaf2e7428201ea1b72132a-797, Last-Modified 2026-11-01T05:24:25Z)",
   "line": {
     "_id": "0044276023004",
@@ -1751,6 +1751,7 @@
       "completeness": 0.9625,
       "countries_tags": ["en:united-states"],
       "created_t": 1489061248,
+      "data_quality_errors_tags": [],
       "data_quality_tags": [
         "en:no-packaging-data",
         "en:ingredients-percent-analysis-ok",
@@ -1765,7 +1766,15 @@
         "en:environmental-score-packaging-packaging-data-missing",
         "en:environmental-score-production-system-no-label"
       ],
+      "data_quality_warnings_tags": [
+        "en:nutrition-data-prepared-without-category-dried-products-to-be-rehydrated",
+        "en:nutrition-value-under-0-001-g-salt",
+        "en:serving-quantity-over-product-quantity",
+        "en:environmental-score-packaging-packaging-data-missing",
+        "en:environmental-score-production-system-no-label"
+      ],
       "ecoscore_grade": "unknown",
+      "emb_codes_tags": [],
       "generic_name": "",
       "image_nutrition_url": "https://images.openfoodfacts.org/images/products/004/427/602/3004/nutrition_fr.8.400.jpg",
       "image_url": "https://images.openfoodfacts.org/images/products/004/427/602/3004/front_en.5.400.jpg",
@@ -2122,6 +2131,77 @@
         "trans-fat_prepared_value": 0,
         "trans-fat_unit": "g"
       },
+      "nutriscore_data": {
+        "components": {
+          "negative": [
+            {
+              "id": "energy",
+              "points": 0,
+              "points_max": 10,
+              "unit": "kJ",
+              "value": 308
+            },
+            {
+              "id": "sugars",
+              "points": 4,
+              "points_max": 15,
+              "unit": "g",
+              "value": 14.9
+            },
+            {
+              "id": "saturated_fat",
+              "points": 0,
+              "points_max": 10,
+              "unit": "g",
+              "value": 0.83
+            },
+            {
+              "id": "salt",
+              "points": 0,
+              "points_max": 20,
+              "unit": "g",
+              "value": 0
+            }
+          ],
+          "positive": [
+            {
+              "id": "proteins",
+              "points": 0,
+              "points_max": 7,
+              "unit": "g",
+              "value": 1.65
+            },
+            {
+              "id": "fiber",
+              "points": 0,
+              "points_max": 5,
+              "unit": "g",
+              "value": 0
+            },
+            {
+              "id": "fruits_vegetables_legumes",
+              "points": 0,
+              "points_max": 5,
+              "unit": "%",
+              "value": 0
+            }
+          ]
+        },
+        "count_proteins": 1,
+        "count_proteins_reason": "negative_points_less_than_11",
+        "grade": "c",
+        "is_beverage": 0,
+        "is_cheese": 0,
+        "is_fat_oil_nuts_seeds": 0,
+        "is_red_meat_product": 0,
+        "is_water": 0,
+        "negative_points": 4,
+        "negative_points_max": 55,
+        "positive_nutrients": ["proteins", "fiber", "fruits_vegetables_legumes"],
+        "positive_points": 0,
+        "positive_points_max": 17,
+        "score": 4
+      },
       "nutriscore_grade": "c",
       "nutriscore_score": 4,
       "nutrition_data_per": "100g",
@@ -2136,6 +2216,7 @@
       "serving_quantity": 110,
       "serving_quantity_unit": "g",
       "serving_size": "110.00000000000001g",
+      "stores_tags": ["Tigre géant"],
       "traces_tags": ["en:soybeans", "en:Contient : tartrazine"]
     },
     "status": 1,
