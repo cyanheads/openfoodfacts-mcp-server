@@ -1,7 +1,7 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.cyanheads/openfoodfacts-mcp-server",
-  "description": "Barcode lookup, nutrition search, and product comparison for 3M+ crowd-sourced food products.",
+  "description": "Search packaged foods, compare nutrition and look up prices by barcode with Open Food Facts.",
   "repository": {
     "url": "https://github.com/cyanheads/openfoodfacts-mcp-server",
     "source": "github"
@@ -29,6 +29,20 @@
           "default": "https://world.openfoodfacts.org"
         },
         {
+          "name": "OFF_PRICES_BASE_URL",
+          "description": "Base URL for the Open Prices API.",
+          "format": "string",
+          "isRequired": false,
+          "default": "https://prices.openfoodfacts.org"
+        },
+        {
+          "name": "OFF_RATE_LIMIT_PRICES",
+          "description": "Open Prices request budget per minute. Each distinct barcode takes one request.",
+          "format": "string",
+          "isRequired": false,
+          "default": "10"
+        },
+        {
           "name": "OFF_RATE_LIMIT_PRODUCT",
           "description": "Product read rate limit (requests/min). Matches the 15 req/min/IP Open Food Facts documents for product reads.",
           "format": "string",
@@ -44,7 +58,7 @@
         },
         {
           "name": "OFF_RATE_LIMIT_TEXT_SEARCH",
-          "description": "Text search rate limit (requests/min) on search.openfoodfacts.org. Covers searches with a query, nutrient filters or an ingredient filter, tag searches routed here after HTTP 503, and the text index date check.",
+          "description": "Text search requests per minute, including queries, nutrient and ingredient filters, facets, exact facet filters, HTTP 503 fallback and index date checks.",
           "format": "string",
           "isRequired": false,
           "default": "10"
@@ -58,7 +72,7 @@
         },
         {
           "name": "OFF_CLAMP_LIMITS",
-          "description": "Serves an off_browse_taxonomy limit or off_search_products page_size above its cap at the cap, with a notice, instead of rejecting it. Set to false to advertise and enforce the caps.",
+          "description": "Serve counts above the cap at the cap with a notice for taxonomy, product search and prices. Set to false to advertise and enforce the caps.",
           "format": "string",
           "isRequired": false,
           "default": "true"
@@ -96,6 +110,20 @@
           "default": "https://world.openfoodfacts.org"
         },
         {
+          "name": "OFF_PRICES_BASE_URL",
+          "description": "Base URL for the Open Prices API.",
+          "format": "string",
+          "isRequired": false,
+          "default": "https://prices.openfoodfacts.org"
+        },
+        {
+          "name": "OFF_RATE_LIMIT_PRICES",
+          "description": "Open Prices request budget per minute. Each distinct barcode takes one request.",
+          "format": "string",
+          "isRequired": false,
+          "default": "10"
+        },
+        {
           "name": "OFF_RATE_LIMIT_PRODUCT",
           "description": "Product read rate limit (requests/min). Matches the 15 req/min/IP Open Food Facts documents for product reads.",
           "format": "string",
@@ -111,7 +139,7 @@
         },
         {
           "name": "OFF_RATE_LIMIT_TEXT_SEARCH",
-          "description": "Text search rate limit (requests/min) on search.openfoodfacts.org. Covers searches with a query, nutrient filters or an ingredient filter, tag searches routed here after HTTP 503, and the text index date check.",
+          "description": "Text search requests per minute, including queries, nutrient and ingredient filters, facets, exact facet filters, HTTP 503 fallback and index date checks.",
           "format": "string",
           "isRequired": false,
           "default": "10"
@@ -125,7 +153,7 @@
         },
         {
           "name": "OFF_CLAMP_LIMITS",
-          "description": "Serves an off_browse_taxonomy limit or off_search_products page_size above its cap at the cap, with a notice, instead of rejecting it. Set to false to advertise and enforce the caps.",
+          "description": "Serve counts above the cap at the cap with a notice for taxonomy, product search and prices. Set to false to advertise and enforce the caps.",
           "format": "string",
           "isRequired": false,
           "default": "true"

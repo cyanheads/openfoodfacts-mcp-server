@@ -3,7 +3,7 @@
   "name": "openfoodfacts-mcp-server",
   "version": "0.6.1",
   "license": "Apache-2.0",
-  "description": "Look up food products by barcode, search by keyword, tag, allergen, or nutrition filter, compare products side-by-side, and browse the canonical tag vocabulary via MCP. STDIO or Streamable HTTP.",
+  "description": "Look up packaged foods by barcode, search by ingredients or nutrition, compare products, browse food tags, and check reported prices from Open Prices. STDIO or Streamable HTTP.",
   "author": { "name": "cyanheads" },
   "server": {
     "type": "node",
@@ -14,7 +14,9 @@
       "env": {
         "MCP_TRANSPORT_TYPE": "stdio",
         "MCP_AUTH_MODE": "none",
-        "NODE_ENV": "production"
+        "NODE_ENV": "production",
+        "OFF_PRICES_BASE_URL": "${user_config.OFF_PRICES_BASE_URL}",
+        "OFF_RATE_LIMIT_PRICES": "${user_config.OFF_RATE_LIMIT_PRICES}"
       }
     }
   },
@@ -23,5 +25,20 @@
   },
   "tools_generated": true,
   "prompts_generated": true,
-  "user_config": {}
+  "user_config": {
+    "OFF_PRICES_BASE_URL": {
+      "type": "string",
+      "title": "Open Prices API base URL",
+      "description": "Leave blank to use https://prices.openfoodfacts.org.",
+      "required": false,
+      "default": ""
+    },
+    "OFF_RATE_LIMIT_PRICES": {
+      "type": "string",
+      "title": "Open Prices requests per minute",
+      "description": "Leave blank for 10 requests per minute.",
+      "required": false,
+      "default": ""
+    }
+  }
 }
