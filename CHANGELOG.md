@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.7.0](changelog/0.7.x/0.7.0.md) — 2026-12-29
+
+Adds off_get_prices for prices recorded in Open Prices. Searches filter by store and packager code, count tags in facets, show allergens beside each match and leave out withdrawn products.
+
 ## [0.6.1](changelog/0.6.x/0.6.1.md) — 2026-12-26
 
 Equivalent barcode spellings share a comparison slot. Search notices explain when stop words may leave the match count unchanged.

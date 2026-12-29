@@ -1,7 +1,7 @@
 {
   "manifest_version": "0.3",
   "name": "openfoodfacts-mcp-server",
-  "version": "0.6.1",
+  "version": "0.7.0",
   "license": "Apache-2.0",
   "description": "Look up packaged foods by barcode, search by ingredients or nutrition, compare products, browse food tags, and check reported prices from Open Prices. STDIO or Streamable HTTP.",
   "author": { "name": "cyanheads" },

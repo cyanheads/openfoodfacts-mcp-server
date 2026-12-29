@@ -1,6 +1,6 @@
 # openfoodfacts-mcp-server - Directory Structure
 
-Generated on: 2026-12-15 08:32:14
+Generated on: 2026-12-29 17:47:34
 
 ```text
 openfoodfacts-mcp-server/
@@ -30,6 +30,7 @@ openfoodfacts-mcp-server/
 │   ├── 0.4.x/
 │   ├── 0.5.x/
 │   ├── 0.6.x/
+│   ├── 0.7.x/
 │   └── template.md
 ├── docs/
 │   ├── design.md
@@ -143,7 +144,6 @@ openfoodfacts-mcp-server/
 │   ├── mirror-init.ts
 │   ├── mirror-refresh.ts
 │   ├── mirror-status.ts
-│   ├── prune-musl-packages.ts
 │   ├── release-github.ts
 │   └── tree.ts
 ├── skills/
@@ -161,10 +161,13 @@ openfoodfacts-mcp-server/
 │   │       ├── definitions/
 │   │       │   ├── browse-taxonomy.tool.ts
 │   │       │   ├── compare-products.tool.ts
+│   │       │   ├── get-prices.tool.ts
 │   │       │   ├── get-product.tool.ts
 │   │       │   ├── index.ts
 │   │       │   └── search-products.tool.ts
+│   │       ├── barcode-groups.ts
 │   │       ├── count-limit.ts
+│   │       ├── nutriscore-components.ts
 │   │       ├── read-source.ts
 │   │       ├── record-metadata.ts
 │   │       └── search-facets.ts
@@ -189,12 +192,16 @@ openfoodfacts-mcp-server/
 │   │   ├── openfoodfacts/
 │   │   │   ├── nutrition-sets.ts
 │   │   │   ├── openfoodfacts-service.ts
+│   │   │   ├── packager-code.ts
 │   │   │   ├── text-search-langs.ts
 │   │   │   ├── types.ts
 │   │   │   └── user-agent.ts
+│   │   ├── openprices/
+│   │   │   └── openprices-service.ts
 │   │   └── taxonomy/
 │   │       ├── brand-keys.ts
 │   │       ├── brand-synonyms.ts
+│   │       ├── name-spellings.ts
 │   │       ├── stream-safe.ts
 │   │       ├── tag-id.ts
 │   │       ├── tag-operators.ts
@@ -270,6 +277,7 @@ openfoodfacts-mcp-server/
 │   │       │   │   └── tool-structure.snap
 │   │       │   ├── browse-taxonomy.tool.test.ts
 │   │       │   ├── compare-products.tool.test.ts
+│   │       │   ├── get-prices.tool.test.ts
 │   │       │   ├── get-product.tool.test.ts
 │   │       │   ├── index.test.ts
 │   │       │   └── search-products.tool.test.ts
@@ -291,7 +299,10 @@ openfoodfacts-mcp-server/
 │   │   │   └── record-builder.test.ts
 │   │   ├── openfoodfacts/
 │   │   │   ├── nutrition-sets.test.ts
-│   │   │   └── openfoodfacts-service.test.ts
+│   │   │   ├── openfoodfacts-service.test.ts
+│   │   │   └── packager-code.test.ts
+│   │   ├── openprices/
+│   │   │   └── openprices-service.test.ts
 │   │   └── taxonomy/
 │   │       ├── brand-keys.test.ts
 │   │       ├── tag-operators.test.ts
