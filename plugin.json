@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "openfoodfacts-mcp-server",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "description": "Look up packaged foods by barcode, search by ingredients or nutrition, compare products, browse food tags, and check reported prices from Open Prices. STDIO or Streamable HTTP.",
   "author": {
     "name": "Casey Hand",

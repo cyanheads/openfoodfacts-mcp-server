@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.8.0](changelog/0.8.x/0.8.0.md) — 2026-12-29 · ⚠️ Breaking
+
+Sort foods by Nutri-Score or Green-Score points, resolve food tags across languages and compare barcode prices in one currency.
+
 ## [0.7.0](changelog/0.7.x/0.7.0.md) — 2026-12-29
 
 Adds off_get_prices for prices recorded in Open Prices. Searches filter by store and packager code, count tags in facets, show allergens beside each match and leave out withdrawn products.
