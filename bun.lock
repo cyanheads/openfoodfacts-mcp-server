@@ -6,7 +6,7 @@
       "name": "@cyanheads/openfoodfacts-mcp-server",
       "dependencies": {
         "@cyanheads/mcp-ts-core": "^0.13.29",
-        "node-cron": "^4.6.2",
+        "node-cron": "^4.7.0",
         "pino-pretty": "^13.2.0",
         "snowball-stemmers-js": "3.1.2",
         "zod": "^4.6.7",
@@ -412,7 +412,7 @@
 
     "node-addon-api": ["node-addon-api@8.9.2", "", {}, "sha512-VijLXbi3UACN69I0JVXJsX4tjACjNoQDgv2gTF6sx2wWEi8tkSg2eX8p5gSIFi8z2+DL3oHmY6OyKce38SDolg=="],
 
-    "node-cron": ["node-cron@4.6.2", "", {}, "sha512-PWXJcZTIhLWupuQshh7rquSVzgMzadr5TJ/wzFL1AjX9xwrD3GuxjULoISReh36ie++LCkQg7EtTJBAdpwoNrg=="],
+    "node-cron": ["node-cron@4.7.0", "", {}, "sha512-5VidKgKMA0+88wqrMgR+wKddlLdiv8KyCyJf4oRjPpFvrPtXmqGHgRsKdE33FFyLpbB1U8Vl2kbii4I2aJs4Ew=="],
 
     "normalize-path": ["normalize-path@3.0.0", "", {}, "sha512-6eZs5Ls3WtCisHWp9S2GUy8dqkpGi4BVSz3GaqiE6ezub0512ESztXUwUB6C6IKbQkY2Pnb/mD4WYojCRwcwLA=="],
 
