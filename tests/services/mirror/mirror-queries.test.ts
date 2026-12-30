@@ -27,13 +27,12 @@ import {
   ensureNutrientIndexes,
   ensureSortIndexes,
   openMirrorStore,
-  SORT_COLUMNS,
   SORT_KEYS_INDEX,
   sortIndexName,
 } from '@/services/mirror/mirror-store.js';
 import { type MirrorTextMatch, mirrorTextMatch } from '@/services/mirror/mirror-text-query.js';
 import { buildMirrorRecord } from '@/services/mirror/record-builder.js';
-import type { NutrientFilter } from '@/services/openfoodfacts/types.js';
+import { type NutrientFilter, SEARCH_SORTS } from '@/services/openfoodfacts/types.js';
 import { partialSortIndexes } from '../../fixtures/mirror/partial-sort-indexes.js';
 
 type Line = Record<string, unknown>;
@@ -90,6 +89,8 @@ async function write(lines: Line[], recordVersion = 1): Promise<void> {
       code: record.code,
       popularity_key: record.popularityKey,
       unique_scans_n: record.uniqueScansN,
+      nutriscore_score_opposite: record.nutriscoreScoreOpposite,
+      ecoscore_score_fr: record.ecoscoreScoreFr,
       created_t: record.createdT,
       last_modified_t: record.lastModifiedT,
       generation: 1,
@@ -237,30 +238,29 @@ describe('getByCodes', () => {
     ]);
   });
 
-  it('returns the stored document of a barcode the store holds, with its row’s dates and record version', async () => {
+  it('returns the stored document of a barcode the store holds, with its row’s dates', async () => {
     const record = buildMirrorRecord(fixtureLine('3175681026650'));
     const docs = await getByCodes(store, ['3175681026650']);
     expect([...docs.keys()]).toEqual(['3175681026650']);
     expect(docs.get('3175681026650')).toEqual({
-      doc: {
-        ...record?.doc,
-        created_t: record?.createdT,
-        last_modified_t: record?.lastModifiedT,
-      },
-      recordVersion: 1,
+      ...record?.doc,
+      created_t: record?.createdT,
+      last_modified_t: record?.lastModifiedT,
     });
     expect(record?.createdT).toEqual(expect.any(Number));
     expect(record?.lastModifiedT).toEqual(expect.any(Number));
   });
 
-  it('reads each row’s own record version, as a reload leaves rows of two versions side by side', async () => {
+  it('reads all rows during a mixed-version reload', async () => {
     await write([fixtureLine('0030000010402')], 2);
 
     const docs = await getByCodes(store, ['0030000010402', '3175681026650', '01723380']);
 
-    expect(
-      Object.fromEntries([...docs].map(([code, stored]) => [code, stored.recordVersion])),
-    ).toEqual({ '0030000010402': 2, '3175681026650': 1, '01723380': 1 });
+    expect([...docs.values()].map((doc) => doc.code)).toEqual([
+      '0030000010402',
+      '3175681026650',
+      '01723380',
+    ]);
   });
 
   it('has no entry for a barcode the store lacks, beside a hit', async () => {
@@ -272,16 +272,16 @@ describe('getByCodes', () => {
   it('finds a code given with fewer or more leading zeros than the store keeps, keyed as given', async () => {
     const docs = await getByCodes(store, ['030000010402', '30000010402', '0000001723380']);
     expect([...docs.keys()]).toEqual(['030000010402', '30000010402', '0000001723380']);
-    expect(docs.get('030000010402')?.doc.code).toBe('0030000010402');
-    expect(docs.get('30000010402')?.doc.code).toBe('0030000010402');
+    expect(docs.get('030000010402')?.code).toBe('0030000010402');
+    expect(docs.get('30000010402')?.code).toBe('0030000010402');
     // A 13-digit code starting 00000 is the EAN-8 it pads.
-    expect(docs.get('0000001723380')?.doc.code).toBe('01723380');
+    expect(docs.get('0000001723380')?.code).toBe('01723380');
   });
 
   it('finds an ordinary padded code one digit short of a GS1 candidate (#128)', async () => {
     await write([{ code: '13017620422000' }]);
     const docs = await getByCodes(store, ['013017620422000']);
-    expect(docs.get('013017620422000')?.doc.code).toBe('13017620422000');
+    expect(docs.get('013017620422000')?.code).toBe('13017620422000');
   });
 
   it('defers GS1 candidates to live lookup despite a colliding stored code (#128)', async () => {
@@ -303,7 +303,7 @@ describe('getByCodes', () => {
       '9999999999994',
     ]);
     expect([...docs.keys()]).toEqual(['01723380']);
-    expect(docs.get('01723380')?.doc.code).toBe('01723380');
+    expect(docs.get('01723380')?.code).toBe('01723380');
   });
 
   it('returns an empty map for no barcodes', async () => {
@@ -637,6 +637,41 @@ describe('searchByTags on the live fixtures', () => {
   });
 });
 
+describe('best-first score order', () => {
+  it.each([
+    ['nutriscore_score', ['4003', '4001', '4004', '4002', '4005']],
+    ['ecoscore_score', ['4002', '4001', '4003', '4004', '4005']],
+  ] as const)(
+    'pages %s through ties and missing values with and without indexes',
+    async (sortBy, expected) => {
+      const tags = { countries_tags: ['en:france'] };
+      await write([
+        line('4005', tags),
+        line('4004', { ...tags, nutriscore_score: 0, environmental_score_score: -2 }),
+        line('4002', {
+          ...tags,
+          nutriscore_score: 3,
+          environmental_score_score: 94,
+          environmental_score_data: { scores: { world: 4, fr: 94 } },
+        }),
+        line('4003', { ...tags, nutriscore_score: -9, environmental_score_score: 80 }),
+        line('4001', { ...tags, nutriscore_score: 0, environmental_score_score: 80 }),
+      ]);
+      for (const indexed of [false, true]) {
+        if (indexed) await ensureSortIndexes(await store.raw());
+        for (const include of [[], [{ facet: 'countries', value: 'en:france' }]] as const) {
+          const pages = await Promise.all(
+            [1, 2, 3, 4].map((page) => search([...include], { sortBy, page, pageSize: 2 })),
+          );
+          expect(pages.flatMap((page) => page.codes)).toEqual(expected);
+          expect(pages.map((page) => page.total)).toEqual([5, 5, 5, 5]);
+          expect(pages[3]?.codes).toEqual([]);
+        }
+      }
+    },
+  );
+});
+
 describe('searchByTags order and paging', () => {
   const sortland: MirrorTagFilter[] = [{ facet: 'countries', value: 'en:sortland' }];
 
@@ -789,15 +824,15 @@ describe('record dates from the row’s columns (#96)', () => {
   it('gives a barcode lookup each date its row’s column holds, under the v2 field name', async () => {
     const docs = await getByCodes(store, ['3000000000001', '3000000000002', '3000000000003']);
 
-    expect(docs.get('3000000000001')?.doc).toMatchObject({
+    expect(docs.get('3000000000001')).toMatchObject({
       created_t: 1_415_566_933,
       last_modified_t: 1_689_265_890,
     });
-    expect(docs.get('3000000000002')?.doc).toMatchObject({ created_t: 1_532_452_519 });
+    expect(docs.get('3000000000002')).toMatchObject({ created_t: 1_532_452_519 });
     // A null column is a date the record lacks: no key, never 0.
-    expect(docs.get('3000000000002')?.doc).not.toHaveProperty('last_modified_t');
-    expect(docs.get('3000000000003')?.doc).not.toHaveProperty('created_t');
-    expect(docs.get('3000000000003')?.doc).not.toHaveProperty('last_modified_t');
+    expect(docs.get('3000000000002')).not.toHaveProperty('last_modified_t');
+    expect(docs.get('3000000000003')).not.toHaveProperty('created_t');
+    expect(docs.get('3000000000003')).not.toHaveProperty('last_modified_t');
   });
 
   it('dates a row of any record version alike', async () => {
@@ -806,13 +841,10 @@ describe('record dates from the row’s columns (#96)', () => {
     const docs = await getByCodes(store, ['3000000000001', '3000000000002']);
 
     expect(docs.get('3000000000001')).toMatchObject({
-      recordVersion: 1,
-      doc: { created_t: 1_415_566_933, last_modified_t: 1_689_265_890 },
+      created_t: 1_415_566_933,
+      last_modified_t: 1_689_265_890,
     });
-    expect(docs.get('3000000000002')).toMatchObject({
-      recordVersion: 2,
-      doc: { created_t: 1_532_452_519 },
-    });
+    expect(docs.get('3000000000002')).toMatchObject({ created_t: 1_532_452_519 });
   });
 
   it('gives every document on a tag search page its row’s dates, the cut from either end alike', async () => {
@@ -1740,7 +1772,7 @@ describe('text, nutrient, and states search (#97, #106)', () => {
       codes: at(37, 29, 25, 17, 13, 5, 1),
       total: 7,
     });
-    for (const sortBy of SORT_COLUMNS) {
+    for (const sortBy of SEARCH_SORTS) {
       // No line carries the other sort keys, so those orders fall back to the code.
       await expect(find({ ...search, sortBy, pageSize: 2, page: 2 })).resolves.toEqual({
         codes: sortBy === 'popularity_key' ? at(25, 17) : at(13, 17),

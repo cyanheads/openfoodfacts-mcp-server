@@ -10,8 +10,7 @@
  * file refused before it opens anything, a run whose lease another run reclaimed writing nothing
  * over that run's completed state, the record version a load records when it was resumed under
  * a newer builder (cursors written before they carried one included), and text search through a
- * reload and a delta: the version-5 gate before, during, and after a reload, the searches it keeps
- * serving, and the names index and `product_search` following a delta's name and nutrient changes.
+ * reload and a delta, including name and nutrient changes to the index and `product_search`.
  * @module tests/services/mirror/mirror-sync.test
  */
 
@@ -43,10 +42,6 @@ import { type MirrorTagSearch, searchByTags } from '@/services/mirror/mirror-que
 import {
   decodeCheckpoint,
   encodeCheckpoint,
-  indexesBrandKeys,
-  indexesGreenScore,
-  indexesNamesAndOrigins,
-  indexesTextSearch,
   isMirrorReady,
   mirrorAsOf,
   NUTRIENT_COLUMNS,
@@ -101,6 +96,8 @@ function fakeBuilder(version = 1, onBuild?: (code: string) => void): MirrorBuild
       return {
         code: line.code,
         popularityKey: line.t ?? null,
+        nutriscoreScoreOpposite: null,
+        ecoscoreScoreFr: null,
         uniqueScansN: null,
         createdT: null,
         lastModifiedT: line.t ?? null,
@@ -2483,26 +2480,22 @@ describe('the record version a full load records (#98)', () => {
     expect(readMirrorLoad(await probe.raw())).toMatchObject({ recordVersion: 2 });
   });
 
-  it('reloads a store whose last load was built at 3 for the production builder, and only then indexes brand keys', async () => {
+  it('reloads a store whose last load was built at 3 for the production builder', async () => {
     host.exportBody = jsonl(products(100));
     await sync('init', fakeBuilder(3));
-    expect(await indexesBrandKeys(probe)).toBe(false);
-    expect(await indexesGreenScore(probe)).toBe(true);
+    expect(await isMirrorReady(probe)).toBe(true);
     host.requests = [];
 
     const report = await sync('refresh', fakeBuilder(MIRROR_RECORD_VERSION));
 
-    expect(MIRROR_RECORD_VERSION).toBe(8);
+    expect(MIRROR_RECORD_VERSION).toBe(9);
     expect(report.fullLoad).toMatchObject({ reason: 'record_version', generation: 2 });
     // A record-version reload runs whatever the export: it sends no ETag check.
     expect(host.requests.filter((r) => r.method === 'HEAD')).toEqual([]);
-    expect(await versions()).toEqual({ 8: 100 });
-    expect(readMirrorLoad(await probe.raw())).toMatchObject({ recordVersion: 8 });
-    expect(await indexesBrandKeys(probe)).toBe(true);
-    expect(await indexesGreenScore(probe)).toBe(true);
+    expect(await versions()).toEqual({ 9: 100 });
+    expect(readMirrorLoad(await probe.raw())).toMatchObject({ recordVersion: 9 });
     // The same reload fills the names index and product_search, builds the nutrient indexes, and
     // leaves an index that passes FTS5's own check.
-    expect(await indexesTextSearch(probe)).toBe(true);
     const handle = await probe.raw();
     handle.exec("INSERT INTO products_fts_v6(products_fts_v6, rank) VALUES ('integrity-check', 1)");
     expect(
@@ -2555,7 +2548,7 @@ describe('text search through a reload and a delta (#97)', () => {
       .get()?.bytes;
   }
 
-  describe('the gate across a full reload', () => {
+  describe('queries across a full reload', () => {
     /**
      * 4,500 products over ingest pages of 2,000, 2,000, and 500, popularity rising with the index:
      * the even ones named for cookies, the odd ones for sauce, and each storing `i % 10` g of sugars.
@@ -2589,26 +2582,24 @@ describe('text search through a reload and a delta (#97)', () => {
     const EXPECTED = SEARCHES.map(([, answer]) => answer);
     const answers = () => Promise.all(SEARCHES.map(([search]) => find(search)));
 
-    it('keeps names and origins gated through a mixed 5/6 load and the interrupted full rewrite', async () => {
+    it('serves a mixed 5/6 load through the interrupted full rewrite', async () => {
       host.exportBody = jsonl(LINES);
       await interruptedIngest('init', 'P02500', 5);
       await sync('init', fakeBuilder(6));
       const handle = await probe.raw();
       expect(readMirrorLoad(handle)).toMatchObject({ recordVersion: 5 });
-      expect(await indexesNamesAndOrigins(probe)).toBe(false);
-      expect(await indexesTextSearch(probe)).toBe(true);
+      expect(await isMirrorReady(probe)).toBe(true);
       handle.exec(
         "INSERT INTO products_fts_v6(products_fts_v6, rank) VALUES ('integrity-check', 1)",
       );
       await interruptedIngest('refresh', 'P02500', 6);
       expect(await stampedCount(2)).toBe(2000);
-      expect(await indexesNamesAndOrigins(probe)).toBe(false);
-      expect(await indexesTextSearch(probe)).toBe(true);
+      expect(await isMirrorReady(probe)).toBe(true);
       handle.exec(
         "INSERT INTO products_fts_v6(products_fts_v6, rank) VALUES ('integrity-check', 1)",
       );
       await sync('refresh', fakeBuilder(6));
-      expect(await indexesNamesAndOrigins(probe)).toBe(true);
+      expect(readMirrorLoad(handle)).toMatchObject({ recordVersion: 6 });
       expect(await answers()).toEqual(EXPECTED);
       handle.exec(
         "INSERT INTO products_fts_v6(products_fts_v6, rank) VALUES ('integrity-check', 1)",
@@ -2620,8 +2611,7 @@ describe('text search through a reload and a delta (#97)', () => {
       await sync('init', fakeBuilder(6));
       const handle = await probe.raw();
       const bytes = await namesIndexBytes();
-      expect(await indexesTextSearch(probe)).toBe(true);
-      expect(await indexesNamesAndOrigins(probe)).toBe(true);
+      expect(await isMirrorReady(probe)).toBe(true);
       expect(await answers()).toEqual(EXPECTED);
 
       // The same export republished: the last load is 30 days old and the ETag has changed.
@@ -2634,8 +2624,7 @@ describe('text search through a reload and a delta (#97)', () => {
       expect(await stampedCount(2)).toBe(2_000);
       expect(await stampedCount(1)).toBe(2_500);
       expect(readMirrorLoad(handle)).toMatchObject({ generation: 1, recordVersion: 6 });
-      expect(await indexesTextSearch(probe)).toBe(true);
-      expect(await indexesNamesAndOrigins(probe)).toBe(true);
+      expect(await isMirrorReady(probe)).toBe(true);
       expect(await answers()).toEqual(EXPECTED);
       expect(await namesIndexBytes()).toBe(bytes);
 
@@ -2647,8 +2636,7 @@ describe('text search through a reload and a delta (#97)', () => {
         recordVersion: 6,
         etag: '"e2"',
       });
-      expect(await indexesTextSearch(probe)).toBe(true);
-      expect(await indexesNamesAndOrigins(probe)).toBe(true);
+      expect(await isMirrorReady(probe)).toBe(true);
       expect(await answers()).toEqual(EXPECTED);
       // A reload over unchanged names leaves the segments the first load's optimize merged.
       expect(await namesIndexBytes()).toBe(bytes);
@@ -2657,10 +2645,10 @@ describe('text search through a reload and a delta (#97)', () => {
       );
     });
 
-    it('reads false on a version-4 store through its 4 → 5 reload, until that load completes', async () => {
+    it('stays ready through a version 4 → 5 reload and records its version on completion', async () => {
       host.exportBody = jsonl(LINES);
       await sync('init', fakeBuilder(4));
-      expect(await indexesTextSearch(probe)).toBe(false);
+      expect(await isMirrorReady(probe)).toBe(true);
 
       await interruptedIngest('refresh', 'P02500', 5);
 
@@ -2673,12 +2661,12 @@ describe('text search through a reload and a delta (#97)', () => {
         recordVersion: 5,
       });
       expect(readMirrorLoad(handle)).toMatchObject({ generation: 1, recordVersion: 4 });
-      expect(await indexesTextSearch(probe)).toBe(false);
+      expect(await isMirrorReady(probe)).toBe(true);
 
       const report = await sync('refresh', fakeBuilder(5));
 
       expect(report.fullLoad).toMatchObject({ reason: 'resume', generation: 2 });
-      expect(await indexesTextSearch(probe)).toBe(true);
+      expect(readMirrorLoad(handle)).toMatchObject({ generation: 2, recordVersion: 5 });
       expect(await answers()).toEqual(EXPECTED);
     });
   });
@@ -2708,7 +2696,6 @@ describe('text search through a reload and a delta (#97)', () => {
       line('10000003', 'Jus orange', 9, M),
     ]);
     await sync('init', builder);
-    expect(await indexesTextSearch(probe)).toBe(true);
     const handle = await probe.raw();
 
     /** Products storing exactly `value` g of sugars, through a pair of bounds, matching `text` too. */

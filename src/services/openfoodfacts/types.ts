@@ -53,6 +53,8 @@ export type RawProduct = {
   /** Product-level vegan, vegetarian, and palm-oil verdicts Open Food Facts computes itself. */
   ingredients_analysis_tags?: string[];
   nutriscore_grade?: string;
+  nutriscore_version?: string;
+  nutriscore_2021_tags?: string[];
   /** Nutri-Score points behind `nutriscore_grade`; lower is better. */
   nutriscore_score?: number;
   /** Scoring flags and component lists, or an ineligibility reason. */
@@ -61,6 +63,7 @@ export type RawProduct = {
   /** Group numbers map to the contributing [source, tag] pairs. An empty object means none. */
   nova_groups_markers?: Record<string, [string, string][]>;
   ecoscore_grade?: string;
+  ecoscore_data?: Record<string, unknown>;
   /** Green-Score points behind `ecoscore_grade` (the world score); higher means lower impact. */
   ecoscore_score?: number;
   /**
@@ -84,6 +87,8 @@ export type RawProduct = {
   categories_tags?: string[];
   labels_tags?: string[];
   packaging_tags?: string[];
+  packagings?: unknown[];
+  packagings_complete?: number | string | boolean;
   origins_tags?: string[];
   stores_tags?: string[];
   emb_codes_tags?: string[];
@@ -129,10 +134,13 @@ export const PRODUCT_FIELD_NAMES = [
   'nutriscore_grade',
   'nutriscore_score',
   'nutriscore_data',
+  'nutriscore_version',
+  'nutriscore_2021_tags',
   'nova_group',
   'nova_groups_markers',
   'ecoscore_grade',
   'ecoscore_score',
+  'ecoscore_data',
   'nutrient_levels',
   'nutriments',
   'serving_size',
@@ -141,6 +149,8 @@ export const PRODUCT_FIELD_NAMES = [
   'categories_tags',
   'labels_tags',
   'packaging_tags',
+  'packagings',
+  'packagings_complete',
   'origins_tags',
   'stores_tags',
   'emb_codes_tags',
@@ -252,11 +262,8 @@ export type RawTextSearchFacet = {
 };
 
 /**
- * A product hit from search.openfoodfacts.org (search-a-licious 2.x). Two summary fields go by other
- * names than on a v2 read: `categories` holds the category tag IDs a v2 read calls
- * `categories_tags`, and `environmental_score_grade` the Green-Score grade it calls
- * `ecoscore_grade`, spelled the same (`a-plus`, `a`, …). A requested field the index does not know
- * is left out of every hit without an error.
+ * A search-a-licious hit. Categories and Green-Score have different field names than on v2.
+ * Its Green-Score grade and points are for France. World v2 reads localize both.
  */
 export type RawTextSearchHit = {
   code?: string;
@@ -273,8 +280,10 @@ export type RawTextSearchHit = {
   /** A number, or on some records a numeric string, as on `RawProduct`. */
   completeness?: number | string;
   nutriscore_grade?: string;
+  nutriscore_score?: number;
   nova_group?: number;
   environmental_score_grade?: string;
+  environmental_score_score?: number;
   categories?: string[];
   allergens?: string[];
   traces?: string[];
@@ -491,6 +500,16 @@ export type NutrientFilter = {
  */
 export type TagValue = string | string[];
 
+/** Public sort keys. The upstream spellings and directions differ for score sorts. */
+export const SEARCH_SORTS = [
+  'last_modified_t',
+  'unique_scans_n',
+  'created_t',
+  'popularity_key',
+  'nutriscore_score',
+  'ecoscore_score',
+] as const;
+
 /**
  * Search parameters shared by both search backends. A `query`, a nutrient constraint, an ingredient
  * filter, `facet_filter`, or `facets` (with or without tag filters) routes to search.openfoodfacts.org, where any
@@ -521,12 +540,14 @@ export type SearchParams = {
    */
   ingredients_tag?: string | TagValue[];
   /**
-   * Allergen and trace tags a product must not carry. Sent only as confirmed canonical IDs: an
+   * Tags a product must not carry. Sent only as confirmed canonical IDs: an
    * exclusion value neither backend recognizes excludes nothing, so the tool refuses one rather
    * than passing it here.
    */
   exclude_allergens?: string[];
   exclude_traces?: string[];
+  exclude_ingredients?: string[];
+  exclude_additives?: string[];
   /**
    * One additive tag (`en:e330`). The tag path sends it as `additives_tags`; the text path as an
    * exact `additives` clause, which search-a-licious 2.x indexes (live 2026-11-24:
@@ -538,9 +559,7 @@ export type SearchParams = {
   /** One NOVA group, or several matching any of them. */
   nova_group?: string | string[];
   /**
-   * One Green-Score grade, or several matching any of them. A tag-only search matches the grade
-   * Open Food Facts files for France (`environmental_score_tags`), while a row's `ecoscore_grade` is
-   * the world grade, so a row can show a different letter than the one it matched.
+   * Match any of these French grades. Live and mirror rows show world grades, which can differ.
    */
   ecoscore_grade?: string | string[];
   countries_tag?: TagValue;
@@ -566,12 +585,10 @@ export type SearchParams = {
   /** One exact text-index key. Never canonicalized or expanded to synonyms. */
   facet_filter?: { facet: (typeof TAG_FACETS)[number]; value: string };
   /**
-   * Sort order, applied on both paths. /api/v2/search reads the bare value as descending;
-   * search-a-licious needs an explicit `-` prefix for the same order, which the text path adds.
-   * Absent, every path orders by `popularity_key`, except that the text index ranks a search
-   * carrying `query` by relevance.
+   * Nutri-Score ascending, other keys descending. Green-Score orders by France's points.
+   * Default to popularity except for text-index queries, which rank by relevance.
    */
-  sort_by?: 'last_modified_t' | 'unique_scans_n' | 'created_t' | 'popularity_key';
+  sort_by?: (typeof SEARCH_SORTS)[number];
   page?: number;
   page_size?: number;
 };

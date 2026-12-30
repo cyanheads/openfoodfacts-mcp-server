@@ -1,6 +1,6 @@
 # openfoodfacts-mcp-server - Directory Structure
 
-Generated on: 2026-12-29 17:47:34
+Generated on: 2026-12-30 03:44:42
 
 ```text
 openfoodfacts-mcp-server/
@@ -165,9 +165,11 @@ openfoodfacts-mcp-server/
 │   │       │   ├── get-product.tool.ts
 │   │       │   ├── index.ts
 │   │       │   └── search-products.tool.ts
+│   │       ├── barcode-check-digit.ts
 │   │       ├── barcode-groups.ts
 │   │       ├── count-limit.ts
 │   │       ├── nutriscore-components.ts
+│   │       ├── product-details.ts
 │   │       ├── read-source.ts
 │   │       ├── record-metadata.ts
 │   │       └── search-facets.ts
@@ -190,6 +192,7 @@ openfoodfacts-mcp-server/
 │   │   │   ├── search-names.ts
 │   │   │   └── snowball-stemmers-js.d.ts
 │   │   ├── openfoodfacts/
+│   │   │   ├── green-score.ts
 │   │   │   ├── nutrition-sets.ts
 │   │   │   ├── openfoodfacts-service.ts
 │   │   │   ├── packager-code.ts
@@ -269,6 +272,8 @@ openfoodfacts-mcp-server/
 │   │   ├── as-sold-captures.ts
 │   │   ├── barcode-cases.ts
 │   │   ├── canonical-tag-ids.ts
+│   │   ├── product-details.json
+│   │   ├── product-details.ts
 │   │   └── upstream-envelopes.ts
 │   ├── mcp-server/
 │   │   └── tools/
@@ -305,6 +310,7 @@ openfoodfacts-mcp-server/
 │   │   │   └── openprices-service.test.ts
 │   │   └── taxonomy/
 │   │       ├── brand-keys.test.ts
+│   │       ├── name-spellings.test.ts
 │   │       ├── tag-operators.test.ts
 │   │       └── taxonomy-service.test.ts
 │   ├── tools/

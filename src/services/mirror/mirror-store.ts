@@ -6,7 +6,7 @@
  *
  * | Object | Shape | Maintained by |
  * |---|---|---|
- * | `products` | `code TEXT PRIMARY KEY` (normalized barcode); `popularity_key`, `unique_scans_n`, `created_t`, `last_modified_t` INTEGER (the `sort_by` keys, null when the record lacks one; the two dates are also the only place reads take a record's dates from, since `doc` never holds them); `generation` INTEGER (full load that last stamped the row); `record_version` INTEGER (`MIRROR_RECORD_VERSION` the row was built with); `tag_ids` TEXT (sorted JSON array of `tags.id`); `doc` TEXT (the builder's projected v2 JSON); `names` TEXT (legacy, cleared on rewrite), `name_terms` TEXT (language-tagged terms, null for none); one REAL per `NUTRIENT_COLUMNS` entry (the per-100 value a nutrient constraint compares, null for none) | the framework's per-page upsert and tombstone delete |
+ * | `products` | `code TEXT PRIMARY KEY` (normalized barcode); `popularity_key`, `unique_scans_n`, `created_t`, `last_modified_t`, `nutriscore_score_opposite`, `ecoscore_score_fr` INTEGER (the `sort_by` keys, null when the record lacks one; the two dates are also the only place reads take a record's dates from, since `doc` never holds them); `generation` INTEGER (full load that last stamped the row); `record_version` INTEGER (`MIRROR_RECORD_VERSION` the row was built with); `tag_ids` TEXT (sorted JSON array of `tags.id`); `doc` TEXT (the builder's projected v2 JSON); `names` TEXT (legacy, cleared on rewrite), `name_terms` TEXT (language-tagged terms, null for none); one REAL per `NUTRIENT_COLUMNS` entry (the per-100 value a nutrient constraint compares, null for none) | the framework's per-page upsert and tombstone delete |
  * | `products_fts_v6` (`NAMES_FTS`) | FTS5 external-content index over non-null `products.name_terms`, rowid = `products.rowid`, tokenizer `ascii` | triggers on insert, term change and delete, `optimizeNamesIndex` after a full load |
  * | `product_search` | `rid INTEGER PRIMARY KEY` (= `products.rowid`), `code` TEXT, one REAL per `NUTRIENT_COLUMNS` entry: a match's code and nutrient values without its product row | triggers on `products` insert, nutrient change (or a row it lacks), and delete |
  * | `product_search_<nutrient>`, one per `NUTRIENT_COLUMNS` entry | partial index `(<nutrient>) WHERE <nutrient> IS NOT NULL` on `product_search` | `ensureNutrientIndexes` in the sync process, then SQLite with `product_search` |
@@ -16,13 +16,14 @@
  * | `mirror_sync_lock` | one row while a sync runs: holder token, `pid`, `host`, `acquired_at`, `heartbeat_at` (epoch ms) | `mirror-lock.ts` |
  * | `mirror_sync_state`, `schema_version` | the framework's sync state and schema stamp | the framework |
  * | `products_<column>_sort`, one per `SORT_COLUMNS` entry | index `(<column> DESC, code)`: every product in a tag search's order for that sort key | `ensureSortIndexes` in the sync process, then SQLite with `products` |
- * | `products_code_sort_keys` (`SORT_KEYS_INDEX`) | index `(code, popularity_key, unique_scans_n, created_t, last_modified_t)`: a code's sort keys without its product row | the same |
+ * | `products_code_sort_keys` (`SORT_KEYS_INDEX`) | index `(code, …SORT_COLUMNS)`: a code's sort keys without its product row | the same |
  *
  * Migration 1 creates the tag tables and triggers, load record and sync lock. Migration 2 adds
  * `etag` and `skipped_lines` to `mirror_load`. Migration 3 adds the legacy `names` and nutrient
  * columns and maintains `product_search` with triggers. Migration 4 adds `name_terms` and an
  * empty names index. As the ingester rewrites each row, the new triggers index its terms and
  * any legacy triggers remove the old postings when `names` is cleared.
+ * Migration 5 adds the two score keys and retires the covering index that lacks them.
  *
  * Building indexes over existing rows at open would block readers for minutes. The sync process
  * builds the sort and nutrient indexes after the full load's sweep, one sorted pass each, while
@@ -51,16 +52,9 @@ import {
   NUTRIENT_FIELDS,
 } from '@/services/openfoodfacts/types.js';
 import { type MirrorLockHolder, readMirrorLock } from './mirror-lock.js';
-import {
-  BRAND_KEY_RECORD_VERSION,
-  GREEN_SCORE_RECORD_VERSION,
-  NAMES_AND_ORIGINS_RECORD_VERSION,
-  STORE_AND_PACKAGER_RECORD_VERSION,
-  TEXT_SEARCH_RECORD_VERSION,
-} from './record-builder.js';
 
 /** Schema version the store's migrations reach. */
-const STORE_SCHEMA_VERSION = 4;
+const STORE_SCHEMA_VERSION = 5;
 
 /** The `products` and `product_search` column of each `nutrient_filters` nutrient. */
 export const NUTRIENT_COLUMNS: readonly IndexedNutrientKey[] =
@@ -155,6 +149,8 @@ export const SORT_COLUMNS = [
   'unique_scans_n',
   'created_t',
   'last_modified_t',
+  'nutriscore_score_opposite',
+  'ecoscore_score_fr',
 ] as const;
 
 /** A `products` column a sort index orders. */
@@ -252,6 +248,8 @@ export function openMirrorStore(path: string, busyTimeoutMs?: number): MirrorSto
       names: 'TEXT',
       ...Object.fromEntries(NUTRIENT_COLUMNS.map((column) => [column, 'REAL' as const])),
       name_terms: 'TEXT',
+      nutriscore_score_opposite: 'INTEGER',
+      ecoscore_score_fr: 'INTEGER',
     },
     version: STORE_SCHEMA_VERSION,
     migrations: [
@@ -302,6 +300,23 @@ export function openMirrorStore(path: string, busyTimeoutMs?: number): MirrorSto
             handle.exec('ALTER TABLE products ADD COLUMN name_terms TEXT');
           }
           for (const statement of NAMES_DDL) handle.exec(statement);
+        },
+      },
+      {
+        version: 5,
+        up(handle) {
+          // The reload supplies both keys. Leave index builds to the sync process.
+          if (
+            !handle
+              .prepare(
+                "SELECT 1 FROM pragma_table_info('products') WHERE name = 'ecoscore_score_fr'",
+              )
+              .get()
+          ) {
+            handle.exec('ALTER TABLE products ADD COLUMN nutriscore_score_opposite INTEGER');
+            handle.exec('ALTER TABLE products ADD COLUMN ecoscore_score_fr INTEGER');
+            handle.exec(`DROP INDEX IF EXISTS ${SORT_KEYS_INDEX}`);
+          }
         },
       },
     ],
@@ -453,48 +468,6 @@ export function readMirrorLoad(handle: SqliteHandle): MirrorLoad | undefined {
     ...(row.etag !== null && { etag: row.etag }),
     skippedLines: row.skipped_lines,
   };
-}
-
-/**
- * Whether the store serves a search filtering on Green-Score: its last completed full load was
- * built at `GREEN_SCORE_RECORD_VERSION` or later. Until such a load completes some rows lack their
- * Green-Score tag (every row of an older load, and the rows a reload part-way through has not
- * rewritten yet), so a search on it would miss products.
- */
-export async function indexesGreenScore(store: MirrorStore): Promise<boolean> {
-  const load = readMirrorLoad(await store.raw());
-  return load !== undefined && load.recordVersion >= GREEN_SCORE_RECORD_VERSION;
-}
-
-/**
- * Whether the store serves a search filtering on a brand: its last completed full load was built
- * at `BRAND_KEY_RECORD_VERSION` or later. Until such a load completes some rows hold a typed brand
- * under its stored spelling rather than its key (every row of an older load, and the rows a reload
- * part-way through has not rewritten yet), so a search by brand key would miss products.
- */
-export async function indexesBrandKeys(store: MirrorStore): Promise<boolean> {
-  const load = readMirrorLoad(await store.raw());
-  return load !== undefined && load.recordVersion >= BRAND_KEY_RECORD_VERSION;
-}
-
-/**
- * Nutrient constraints and the states facet need only the v5 product_search and tag data.
- */
-export async function indexesTextSearch(store: MirrorStore): Promise<boolean> {
-  const load = readMirrorLoad(await store.raw());
-  return load !== undefined && load.recordVersion >= TEXT_SEARCH_RECORD_VERSION;
-}
-
-/** Names and origin postings are complete only after every row has been built with v6 or later. */
-export async function indexesNamesAndOrigins(store: MirrorStore): Promise<boolean> {
-  const load = readMirrorLoad(await store.raw());
-  return load !== undefined && load.recordVersion >= NAMES_AND_ORIGINS_RECORD_VERSION;
-}
-
-/** A mixed reload still lacks store and packager postings for some products. */
-export async function indexesStoresAndPackagers(store: MirrorStore): Promise<boolean> {
-  const load = readMirrorLoad(await store.raw());
-  return load !== undefined && load.recordVersion >= STORE_AND_PACKAGER_RECORD_VERSION;
 }
 
 /** What `mirror:status` and `mirror:verify` print. */

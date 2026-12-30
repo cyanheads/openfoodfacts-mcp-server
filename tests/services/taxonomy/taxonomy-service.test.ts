@@ -171,7 +171,7 @@ describe('TaxonomyService.canonicalizeTag', () => {
         reason: 'no_match',
       });
       // The empty answer is a miss once the vocabulary answers its known term.
-      expect(sentTerms()).toEqual(['shellfish', 'kiwi']);
+      expect(sentTerms()).toEqual(['shellfish', 'kiwi', 'shellfish']);
     });
   });
 
@@ -483,7 +483,7 @@ describe('TaxonomyService.canonicalizeTag', () => {
         reason: 'no_match',
       });
       // The second request is the known-present check, not a singular.
-      expect(sentTerms()).toEqual(['oats', 'inulin']);
+      expect(sentTerms()).toEqual(['oats', 'inulin', 'oats']);
     });
 
     it('checks no offline sample, so a value the allergen sample holds is still looked up', async () => {
@@ -669,6 +669,36 @@ describe('TaxonomyService.canonicalizeTag', () => {
   });
 
   describe('cache', () => {
+    describe('translated names that share a slug but differ in punctuation', () => {
+      beforeEach(() => {
+        global.fetch = vi.fn(async (input: unknown) => {
+          const params = new URL(String(input)).searchParams;
+          const options = asksKnownTerm(input)
+            ? [{ id: 'en:kiwi', text: 'kiwi' }]
+            : params.has('langs')
+              ? [{ id: 'en:milk', text: 'lait' }]
+              : [];
+          return mockResponse({ took: 1, timed_out: false, options });
+        });
+      });
+
+      const confirmed = { value: 'en:milk', resolution: 'vocabulary' };
+      const unconfirmed = { value: 'en:lait', resolution: 'normalized', reason: 'no_match' };
+      it.each(['lait!', 'lait\u0000', 'lait.'])('keeps %s separate from lait', async (other) => {
+        const lookup = (name: string) => taxonomy.canonicalizeTag('allergens', name, ctx);
+        expect(await lookup(other)).toEqual(unconfirmed);
+        expect(await lookup('lait')).toEqual(confirmed);
+        taxonomy = makeTaxonomy();
+        expect(await lookup('lait')).toEqual(confirmed);
+        expect(await lookup(other)).toEqual(unconfirmed);
+        taxonomy = makeTaxonomy();
+        expect(await Promise.all([lookup(other), lookup('lait')])).toEqual([
+          unconfirmed,
+          confirmed,
+        ]);
+      });
+    });
+
     it('answers a repeated value from the cache, case-insensitively', async () => {
       stubOptions([{ id: 'en:united-states', text: 'US' }]);
 
@@ -684,7 +714,7 @@ describe('TaxonomyService.canonicalizeTag', () => {
       await taxonomy.canonicalizeTag('countries', 'Never Land', ctx);
 
       // The lookup and its known-present check, and nothing for the repeat.
-      expect(sentTerms()).toEqual(['Never Land', 'kenya']);
+      expect(sentTerms()).toEqual(['Never Land', 'kenya', 'Never Land']);
     });
 
     it('shares one lookup between concurrent calls for the same value', async () => {
@@ -725,8 +755,15 @@ describe('TaxonomyService.canonicalizeTag', () => {
       await taxonomy.canonicalizeTag('labels', 'Never Land', ctx);
 
       // Each facet checks its own vocabulary too.
-      expect(sentTerms()).toEqual(['Never Land', 'kenya', 'Never Land', 'demeter']);
-      expect(lookupUrl(2).searchParams.get('taxonomy_names')).toBe('labels');
+      expect(sentTerms()).toEqual([
+        'Never Land',
+        'kenya',
+        'Never Land',
+        'Never Land',
+        'demeter',
+        'Never Land',
+      ]);
+      expect(lookupUrl(3).searchParams.get('taxonomy_names')).toBe('labels');
     });
 
     /**
@@ -743,10 +780,10 @@ describe('TaxonomyService.canonicalizeTag', () => {
       beforeEach(() => stubOptions([{ id: 'el:σαλατες', text: 'Salads' }]));
 
       it.each([
-        ['A then B', [allCaps, typed], [confirmed, unconfirmed], ['ΣΑΛΑΤΕΣ', 'σαλατεσ']],
-        ['B then A', [typed, allCaps], [unconfirmed, confirmed], ['σαλατεσ', 'ΣΑΛΑΤΕΣ']],
+        ['A then B', [allCaps, typed], [confirmed, unconfirmed], ['ΣΑΛΑΤΕΣ', 'σαλατεσ', 'σαλατεσ']],
+        ['B then A', [typed, allCaps], [unconfirmed, confirmed], ['σαλατεσ', 'σαλατεσ', 'ΣΑΛΑΤΕΣ']],
         ['A alone', [allCaps], [confirmed], ['ΣΑΛΑΤΕΣ']],
-        ['B alone', [typed], [unconfirmed], ['σαλατεσ']],
+        ['B alone', [typed], [unconfirmed], ['σαλατεσ', 'σαλατεσ']],
       ])(
         '%s: each value gets its own answer from its own lookup',
         async (_order, values, expected, terms) => {
@@ -767,7 +804,7 @@ describe('TaxonomyService.canonicalizeTag', () => {
         ]);
 
         expect(results).toEqual([confirmed, unconfirmed]);
-        expect(global.fetch).toHaveBeenCalledTimes(2);
+        expect(global.fetch).toHaveBeenCalledTimes(3);
       });
 
       it('still shares one lookup between two values whose IDs match', async () => {
@@ -792,14 +829,14 @@ describe('TaxonomyService.canonicalizeTag', () => {
     it('stays bounded, evicting the oldest entry first', async () => {
       taxonomy = makeTaxonomy(10_000);
       for (let i = 0; i <= 500; i++) await taxonomy.canonicalizeTag('countries', `place ${i}`, ctx);
-      // 501 lookups, and one known-present check whose verdict stands for the rest.
-      expect(global.fetch).toHaveBeenCalledTimes(502);
+      // 501 English misses and multilingual retries, and one known-present check.
+      expect(global.fetch).toHaveBeenCalledTimes(1003);
 
       // The newest entry is still cached; the first one was evicted and is looked up again.
       await taxonomy.canonicalizeTag('countries', 'place 500', ctx);
-      expect(global.fetch).toHaveBeenCalledTimes(502);
+      expect(global.fetch).toHaveBeenCalledTimes(1003);
       await taxonomy.canonicalizeTag('countries', 'place 0', ctx);
-      expect(global.fetch).toHaveBeenCalledTimes(503);
+      expect(global.fetch).toHaveBeenCalledTimes(1005);
     });
   });
 });
@@ -1582,8 +1619,8 @@ describe('TaxonomyService — the known-present check after an empty answer (#10
       const names = vi
         .mocked(global.fetch)
         .mock.calls.map(([url]) => new URL(String(url)).searchParams.get('taxonomy_names'));
-      expect(names).toEqual([facet, facet]);
-      expect(sentTerms()).toEqual(['zzqx', known]);
+      expect(names).toEqual([facet, facet, facet]);
+      expect(sentTerms()).toEqual(['zzqx', known, 'zzqx']);
     },
   );
 
@@ -1643,11 +1680,20 @@ describe('TaxonomyService — the known-present check after an empty answer (#10
     await expect(taxonomy.canonicalizeTag('countries', 'Atlantis', ctx)).resolves.toEqual(
       noMatch('en:atlantis'),
     );
-    expect(sentTerms()).toEqual(['Never Land', 'kenya', 'Atlantis']);
+    expect(sentTerms()).toEqual(['Never Land', 'kenya', 'Never Land', 'Atlantis', 'Atlantis']);
 
     await vi.advanceTimersByTimeAsync(1);
     await taxonomy.canonicalizeTag('countries', 'El Dorado', ctx);
-    expect(sentTerms()).toEqual(['Never Land', 'kenya', 'Atlantis', 'El Dorado', 'kenya']);
+    expect(sentTerms()).toEqual([
+      'Never Land',
+      'kenya',
+      'Never Land',
+      'Atlantis',
+      'Atlantis',
+      'El Dorado',
+      'kenya',
+      'El Dorado',
+    ]);
   });
 
   it('takes an answer with suggestions as the verdict, until it expires', async () => {
@@ -1671,13 +1717,13 @@ describe('TaxonomyService — the known-present check after an empty answer (#10
     await expect(taxonomy.canonicalizeTag('countries', 'Never Land', ctx)).resolves.toEqual(
       noMatch('en:never-land'),
     );
-    expect(sentTerms()).toEqual(['US', 'Never Land']);
+    expect(sentTerms()).toEqual(['US', 'Never Land', 'Never Land']);
 
     await vi.advanceTimersByTimeAsync(VERDICT_TTL_MS);
     await expect(taxonomy.canonicalizeTag('countries', 'Atlantis', ctx)).resolves.toEqual(
       unavailable('en:atlantis'),
     );
-    expect(sentTerms()).toEqual(['US', 'Never Land', 'Atlantis', 'kenya']);
+    expect(sentTerms()).toEqual(['US', 'Never Land', 'Never Land', 'Atlantis', 'kenya']);
   });
 
   it('leaves the value lookup_failed / budget_spent when the budget refuses the check, caching nothing', async () => {
@@ -1723,7 +1769,7 @@ describe('TaxonomyService — the known-present check after an empty answer (#10
     await vi.waitFor(() => expect(checksSent()).toBe(2));
     answerCheck();
     await expect(next).resolves.toEqual(noMatch('en:never-land'));
-    expect(sentTerms()).toEqual(['Never Land', 'kenya', 'Never Land', 'kenya']);
+    expect(sentTerms()).toEqual(['Never Land', 'kenya', 'Never Land', 'kenya', 'Never Land']);
   });
 
   it('shares one check between concurrent empty lookups on one facet', async () => {
@@ -2561,7 +2607,7 @@ describe('a value as /api/v2/search reads it (#126)', () => {
    * dropped, split, negated, or cut. The values are random runs of the characters that parser
    * reads, those that look like them, and letters of several scripts.
    */
-  it('reads every ID a value is sent under as one clause', () => {
+  describe('reads every ID a value is sent under as one clause', () => {
     const PIECES = [
       ...'-,|<>!:. aenxb1½%"&’',
       '🍫',
@@ -2586,30 +2632,39 @@ describe('a value as /api/v2/search reads it (#126)', () => {
       state = (state * 48271) % 2147483647;
       return state % bound;
     };
-    const unspaced = (text: string) => text.replace(/[\s\u0085]/g, '');
-    const mangled: string[] = [];
-    let sent = 0;
-    for (let i = 0; i < 40_000; i++) {
-      const value = Array.from({ length: 1 + next(8) }, () => PIECES[next(PIECES.length)])
-        .join('')
-        .trim();
-      const sendable = [
-        ...(namesTag(value) && !readTagOperators(value) ? [taxonomyLiveIds(value)] : []),
-        ...(namesBrand(value) ? [brandLiveIds(value)] : []),
-      ];
-      for (const ids of sendable) {
-        sent++;
-        const clauses = productOpenerClauses(ids.join('|'));
-        const whole =
-          clauses.length === 1 &&
-          clauses[0]?.negated === false &&
-          clauses[0].anyOf.length === ids.length &&
-          unspaced(clauses[0].anyOf.join('|')) === unspaced(ids.join('|')).replace(/"/g, '&quot;');
-        if (!whole) mangled.push(`${JSON.stringify(value)} -> ${ids.join('|')}`);
+    // Draw once in seed order so a partition keeps the same cases regardless of test scheduling.
+    const groups = Array.from({ length: 10 }, (_, index) => ({
+      index,
+      values: Array.from({ length: 4_000 }, () =>
+        Array.from({ length: 1 + next(8) }, () => PIECES[next(PIECES.length)])
+          .join('')
+          .trim(),
+      ),
+    }));
+    it.each(groups)('preserves each alternative in group $index', ({ values }) => {
+      const unspaced = (text: string) => text.replace(/[\s\u0085]/g, '');
+      const mangled: string[] = [];
+      let sent = 0;
+      for (const value of values) {
+        const sendable = [
+          ...(namesTag(value) && !readTagOperators(value) ? [taxonomyLiveIds(value)] : []),
+          ...(namesBrand(value) ? [brandLiveIds(value)] : []),
+        ];
+        for (const ids of sendable) {
+          sent++;
+          const clauses = productOpenerClauses(ids.join('|'));
+          const whole =
+            clauses.length === 1 &&
+            clauses[0]?.negated === false &&
+            clauses[0].anyOf.length === ids.length &&
+            unspaced(clauses[0].anyOf.join('|')) ===
+              unspaced(ids.join('|')).replace(/"/g, '&quot;');
+          if (!whole) mangled.push(`${JSON.stringify(value)} -> ${ids.join('|')}`);
+        }
       }
-    }
-    expect(mangled).toEqual([]);
-    expect(sent).toBeGreaterThan(40_000);
+      expect(mangled).toEqual([]);
+      expect(sent).toBeGreaterThan(values.length);
+    });
   });
 });
 

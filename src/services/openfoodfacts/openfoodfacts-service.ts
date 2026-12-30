@@ -28,23 +28,14 @@ import {
   type MirrorTagSearch,
   searchByTags,
 } from '@/services/mirror/mirror-queries.js';
-import {
-  getMirrorStore,
-  indexesBrandKeys,
-  indexesGreenScore,
-  indexesNamesAndOrigins,
-  indexesStoresAndPackagers,
-  indexesTextSearch,
-  isMirrorReady,
-  mirrorAsOf,
-} from '@/services/mirror/mirror-store.js';
+import { getMirrorStore, isMirrorReady, mirrorAsOf } from '@/services/mirror/mirror-store.js';
 import {
   type MirrorTextMatch,
   mirrorTextMatch,
   optionalOnTextIndex,
   queryWords,
 } from '@/services/mirror/mirror-text-query.js';
-import { fieldsNewerThan, INGREDIENTS_COMPLETED_STATE } from '@/services/mirror/record-builder.js';
+import { INGREDIENTS_COMPLETED_STATE } from '@/services/mirror/record-builder.js';
 import { apostropheSpellings, storeSpellings } from '@/services/taxonomy/name-spellings.js';
 import { untilCancelled } from '@/utils/until-cancelled.js';
 import {
@@ -516,30 +507,10 @@ export type StoredAsSoldRead = AsSoldSelection | { status: 'unread'; error: McpE
 export type ReadSource = { source: 'off_api' } | { source: 'off_mirror'; mirrorAsOf: string };
 
 /**
- * Requested fields a mirror row predates, which a read answered from that row lacks: the live read
- * that tries them first either failed with `error` or found no product under the barcode, or, for
- * a read that serves such a row as it is (`PredatedFields` `serve_row`), was `skipped`.
- */
-export type UnreadFields = { fields: readonly string[] } & (
-  | { outcome: 'failed'; error: McpError }
-  | { outcome: 'not_found'; productType?: SisterProductError['productType'] }
-  | { outcome: 'skipped' }
-);
-
-/**
- * What a product read does with requested fields the mirror row it finds predates. `read_live`
- * reads the product live for them, and serves the row without them only when that read fails or
- * finds nothing. `serve_row` serves the row without them and sends nothing, for a read that must
- * not spend a request on fields the copy will hold once a reload rewrites the row.
- */
-export type PredatedFields = 'read_live' | 'serve_row';
-
-/**
  * A found product and where it was read. `product` holds only the v2 fields the read asked for,
  * as the live API returns them. A mirror read also carries `storedSets`, the record's stored
  * nutrition sets from the same stored revision as `product` (`undefined` when it stores none),
- * which `readStoredAsSold` selects the as-sold figures from without a request, and `unread` when
- * its row predates requested fields the read did not supply.
+ * which `readStoredAsSold` selects the as-sold figures from without a request.
  */
 export type ProductRead =
   | { source: 'off_api'; product: RawProduct }
@@ -548,14 +519,7 @@ export type ProductRead =
       mirrorAsOf: string;
       product: RawProduct;
       storedSets: readonly NutritionInputSet[] | undefined;
-      unread?: UnreadFields;
     };
-
-/** A product the mirror holds, and which requested fields its row predates (none to serve it as is). */
-type MirroredProduct = {
-  read: Extract<ProductRead, { source: 'off_mirror' }>;
-  predates: string[];
-};
 
 /**
  * A search as the search tool hands it over. `tags_confirmed` marks a search by tag filters alone
@@ -565,11 +529,8 @@ type MirroredProduct = {
  * under (`mirrorHeldBrand`), any of which matches; exclusions are confirmed before they are sent at
  * all; `nutrition_grade`, `nova_group`, `ecoscore_grade`, and `ingredients_analysis_tag` are closed
  * vocabularies the tool's input schema enforces. Only such a search is served from the mirror,
- * which matches stored tags exactly, one carrying `ecoscore_grade` only once the mirror indexes
- * Green-Score (`mirrorIndexesGreenScore`), one carrying `brands_tag` only once it keys every brand
- * (`mirrorIndexesBrandKeys`), and one carrying `ingredients_entered` only once it indexes the
- * ingredients-completed state (`mirrorIndexesIngredientsState`). Without it a search by tag
- * filters alone reads `/api/v2/search`, which canonicalizes what it is given. A search carrying
+ * which matches stored tags exactly. An unconfirmed search by tag filters alone reads
+ * `/api/v2/search`, which canonicalizes what it is given. A search carrying
  * `query` or `nutrient_filters` marked the same way is served from the mirror when the store can
  * answer it (see `searchProducts`), and from the text index otherwise; its `brands_tag` then goes
  * in the text index's form, and `mirror_brands_tag` carries the keys the mirror holds the brand
@@ -602,9 +563,8 @@ type TextIndexDate =
  * A live 503 on results returns `use_text_index` so the caller can prepare text clauses. Other
  * searches are served, or refused with nothing sent and no search run, naming the bound
  * the page passed. `live_max_page`: a `tags_confirmed` search the mirror could not serve after all
- * (not ready, not yet indexing a Green-Score or ingredients-completed filter it carries, or a store
- * error) asks for a page past `TAG_SEARCH_MAX_PAGE`, which the live API refuses; the search tool
- * lets such a page through its own check only when the mirror is ready and every value confirmed.
+ * (not ready or a store error) asks for a page past `TAG_SEARCH_MAX_PAGE`. The live API refuses
+ * that page. The tool allows it only when the mirror is ready and every value confirmed.
  * `mirror_window`: the mirror is ready to serve the search, and its
  * `page * page_size` exceeds `MIRROR_SEARCH_RESULT_WINDOW`. `text_window`: the text index would
  * serve the search, and its `page * page_size` exceeds `TEXT_SEARCH_RESULT_WINDOW`, which it
@@ -807,8 +767,7 @@ const PRODUCT_FIELDS = PRODUCT_FIELD_NAMES.join(',');
 /**
  * The fields a mirror read answers a product read with: every field `PRODUCT_FIELDS` requests, the
  * doc's and the dates its row's columns hold, and no other. A field read naming anything else is
- * read live, and so, first, is one naming a field the row's record version predates
- * (`fieldsNewerThan`, which no date is), unless it serves such a row as it is (`serve_row`).
+ * read live.
  */
 const MIRROR_PRODUCT_FIELDS: ReadonlySet<string> = new Set(PRODUCT_FIELD_NAMES);
 
@@ -823,8 +782,10 @@ const SEARCH_FIELDS = [
   'brands',
   'quantity',
   'nutriscore_grade',
+  'nutriscore_score',
   'nova_group',
   'ecoscore_grade',
+  'ecoscore_score',
   'categories_tags',
   'completeness',
   'obsolete',
@@ -850,27 +811,25 @@ function searchFields(params: SearchParams) {
     : SEARCH_FIELDS;
 }
 
-/**
- * `SEARCH_FIELDS` as the text index names them, in the same order: `categories` for
- * `categories_tags` and `environmental_score_grade` for `ecoscore_grade`. The index leaves a field
- * it does not know out of every hit without an error, so asking under the v2 names returns rows
- * missing both. `searchProductsByText` maps each hit back to the row keys.
- */
-const TEXT_SEARCH_RESULT_FIELDS = [
-  'code',
-  'product_name',
-  'brands',
-  'quantity',
-  'nutriscore_grade',
-  'nova_group',
-  'environmental_score_grade',
-  'categories',
-  'completeness',
-  'obsolete',
-  'obsolete_since_date',
-  'last_modified_t',
-  'created_t',
-];
+/** search-a-licious silently omits fields requested under their v2 names. */
+const TEXT_SEARCH_RESULT_FIELDS = SEARCH_FIELDS.map((field) => {
+  switch (field) {
+    case 'categories_tags':
+      return 'categories';
+    case 'ecoscore_grade':
+      return 'environmental_score_grade';
+    case 'ecoscore_score':
+      return 'environmental_score_score';
+    default:
+      return field;
+  }
+});
+
+/** Product Opener already orders Nutri-Score best first. The index needs a bare field for ascending. */
+function sortField(key: NonNullable<SearchParams['sort_by']>, backend: 'live' | 'index'): string {
+  const name = key === 'ecoscore_score' ? 'environmental_score_score' : key;
+  return backend === 'index' && key !== 'nutriscore_score' ? `-${name}` : name;
+}
 
 /**
  * Text search endpoint — search.openfoodfacts.org runs search-a-licious 2.x over Elasticsearch and
@@ -1079,6 +1038,10 @@ export function buildTextSearchQuery(params: SearchParams): string {
     clauses.push(`-allergens:${quotedTerm(allergen)}`);
   }
   for (const trace of params.exclude_traces ?? []) clauses.push(`-traces:${quotedTerm(trace)}`);
+  for (const ingredient of params.exclude_ingredients ?? [])
+    clauses.push(`-ingredients_tags:${quotedTerm(ingredient)}`);
+  for (const additive of params.exclude_additives ?? [])
+    clauses.push(`-additives:${quotedTerm(additive)}`);
   clauses.push(...(params.nutrient_filters ?? []).map(nutrientClause));
   // A second clause makes a lone symbol or a query of optional words match the whole index.
   const words = params.query ? queryWords(params.query) : [];
@@ -1171,6 +1134,7 @@ function mirrorTagSearch(params: ProductSearch, text?: MirrorTextMatch): MirrorT
     exclude: [
       ...(params.exclude_allergens ?? []).map((value) => ({ facet: 'allergens' as const, value })),
       ...(params.exclude_traces ?? []).map((value) => ({ facet: 'traces' as const, value })),
+      ...(params.exclude_additives ?? []).map((value) => ({ facet: 'additives' as const, value })),
     ],
     page: params.page ?? 1,
     pageSize: params.page_size ?? 20,
@@ -1431,79 +1395,15 @@ export class OpenFoodFactsService {
    * answers false without building a store. A store error is logged and reads as not ready. The
    * caller's cancellation is rethrown.
    */
-  mirrorReady(ctx: Context): Promise<boolean> {
-    return this.mirrorHolds('readiness check', async () => true, ctx);
-  }
-
-  /**
-   * Whether the mirror is ready and `holds` over its store: the answer of a check that is false
-   * with no mirror, a store not ready, or a store error (logged). The caller's cancellation is
-   * rethrown.
-   */
-  private async mirrorHolds(
-    operation: string,
-    holds: (store: MirrorStore) => Promise<boolean>,
-    ctx: Context,
-  ): Promise<boolean> {
-    const held = await this.readMirror(
-      operation,
-      async (store) => ((await holds(store)) ? true : undefined),
-      ctx,
-    );
-    return held !== undefined;
-  }
-
-  /**
-   * Whether the local mirror is ready and serves a Green-Score filter: its last completed full load
-   * was built at a record version carrying the facet (`indexesGreenScore`). Until then some rows
-   * lack their Green-Score tag, so the search tool reads a tag-only search carrying
-   * `ecoscore_grade` live. False with no mirror, a store not ready, or a store error (logged); the
-   * caller's cancellation is rethrown.
-   */
-  mirrorIndexesGreenScore(ctx: Context): Promise<boolean> {
-    return this.mirrorHolds('Green-Score check', indexesGreenScore, ctx);
-  }
-
-  /**
-   * Whether the local mirror is ready and serves a brand filter: its last completed full load was
-   * built at a record version that keys every brand (`indexesBrandKeys`). Until then some rows hold
-   * a brand under the spelling their record carries rather than its key, so a brand matched there
-   * would count part of its products, and the search tool reads a tag-only search carrying
-   * `brands_tag` live. False with no mirror, a store not ready, or a store error (logged); the
-   * caller's cancellation is rethrown.
-   */
-  mirrorIndexesBrandKeys(ctx: Context): Promise<boolean> {
-    return this.mirrorHolds('brand-key check', indexesBrandKeys, ctx);
-  }
-
-  /**
-   * Whether the local mirror is ready and serves an `ingredients_entered` filter: its last
-   * completed full load was built at a record version indexing the ingredients-completed state
-   * (`indexesTextSearch`). Until then some rows lack the state, so the search tool reads a search
-   * carrying the filter as with no mirror. False with no mirror, a store not ready, or a store
-   * error (logged); the caller's cancellation is rethrown.
-   */
-  mirrorIndexesIngredientsState(ctx: Context): Promise<boolean> {
-    return this.mirrorHolds('ingredients-state check', indexesTextSearch, ctx);
-  }
-
-  /** Both filters require postings for every product. */
-  mirrorIndexesStoresAndPackagers(ctx: Context): Promise<boolean> {
-    return this.mirrorHolds('store and packager check', indexesStoresAndPackagers, ctx);
-  }
-
-  /** Origins and language-specific names must cover the entire loaded export. */
-  mirrorIndexesNamesAndOrigins(ctx: Context): Promise<boolean> {
-    return this.mirrorHolds('names and origins check', indexesNamesAndOrigins, ctx);
+  async mirrorReady(ctx: Context): Promise<boolean> {
+    return (await this.readMirror('readiness check', async () => true, ctx)) !== undefined;
   }
 
   /**
    * The ones of a brand's `keys` (`brandKeys`, in order) that some product the ready mirror holds
    * carries, which a search by tag filters alone then sends to it as one any-of filter: a brand is
    * held when any of its keys is. `undefined` when none is held, with no mirror, a store not ready,
-   * or a store error (logged), so the search reads live. Ask only once `mirrorIndexesBrandKeys`
-   * holds, since before it a key's postings are part of its brand's. The caller's cancellation is
-   * rethrown.
+   * or a store error (logged), so the search reads live. The caller's cancellation is rethrown.
    */
   async mirrorHeldBrand(
     keys: readonly string[],
@@ -1522,161 +1422,79 @@ export class OpenFoodFactsService {
 
   /**
    * Fetch a product by barcode: from the mirror when it is ready and holds the barcode, sending no
-   * request and spending no budget slot, otherwise live (see `readLiveOver` for a row that
-   * predates requested fields).
+   * request and spending no budget slot, otherwise live.
    * Returns `null` when status:0 (barcode not found in any contributor record).
    * The caller is responsible for surfacing the not-found condition via ctx.fail.
    */
-  async getProduct(barcode: string, ctx: Context): Promise<ProductRead | null> {
-    const mirrored = await this.readProductFromMirror(barcode, MIRROR_PRODUCT_FIELDS, ctx);
-    if (mirrored?.predates.length === 0) return mirrored.read;
-    return this.readLiveOver(mirrored, ctx, () =>
-      retryRead(
-        ({ signal }) => {
-          this.productLimiter.check('product');
-          const url = `${this.baseUrl}/api/v2/product/${encodeURIComponent(barcode)}.json?fields=${PRODUCT_FIELDS}`;
-          ctx.log.debug('Fetching product', { barcode });
-          return this.fetchProduct(url, barcode, ctx, signal);
-        },
-        {
-          operation: `OFF:getProduct:${barcode}`,
-          baseDelayMs: 500,
-          deadlineMs: READ_RETRY_DEADLINE_MS,
-          data: { barcode },
-        },
-        ctx,
-      ),
-    );
+  getProduct(barcode: string, ctx: Context): Promise<ProductRead | null> {
+    return this.getProductFields(barcode, PRODUCT_FIELDS, ctx);
   }
 
   /**
-   * Fetch a product by barcode with a specific field subset.
-   * Used when the caller only needs a subset of fields (e.g., off_compare_products). Served from the
-   * mirror as `getProduct` is, when every field is one the mirror holds. A row that predates
-   * requested fields is read live for them (`read_live`, as `getProduct` reads it), or served as it
-   * is with `unread` naming them `skipped` (`serve_row`), sending nothing.
+   * Read fields the mirror projects from the stored row, including during a reload.
+   * Any field outside the projection requires a live read.
    */
   async getProductFields(
     barcode: string,
     fields: string,
     ctx: Context,
-    predated: PredatedFields = 'read_live',
   ): Promise<ProductRead | null> {
-    const requested = new Set(fields.split(','));
-    const mirrored = [...requested].every((field) => MIRROR_PRODUCT_FIELDS.has(field))
-      ? await this.readProductFromMirror(barcode, requested, ctx)
-      : undefined;
-    if (mirrored?.predates.length === 0) return mirrored.read;
-    if (mirrored && predated === 'serve_row') {
-      return { ...mirrored.read, unread: { fields: mirrored.predates, outcome: 'skipped' } };
+    const full = fields === PRODUCT_FIELDS;
+    const requested = full ? MIRROR_PRODUCT_FIELDS : new Set(fields.split(','));
+    if (full || requested.isSubsetOf(MIRROR_PRODUCT_FIELDS)) {
+      const mirrored = await this.readProductFromMirror(barcode, requested, ctx);
+      if (mirrored) return mirrored;
     }
-    return this.readLiveOver(mirrored, ctx, () =>
-      retryRead(
-        ({ signal }) => {
-          this.productLimiter.check('product');
-          const url = `${this.baseUrl}/api/v2/product/${encodeURIComponent(barcode)}.json?fields=${fields}`;
-          ctx.log.debug('Fetching product fields', { barcode, fields });
-          return this.fetchProduct(url, barcode, ctx, signal);
-        },
-        {
-          operation: `OFF:getProductFields:${barcode}`,
-          baseDelayMs: 500,
-          deadlineMs: READ_RETRY_DEADLINE_MS,
-          data: { barcode },
-        },
-        ctx,
-      ),
+    const product = await retryRead(
+      ({ signal }) => {
+        this.productLimiter.check('product');
+        const url = `${this.baseUrl}/api/v2/product/${encodeURIComponent(barcode)}.json?fields=${fields}`;
+        ctx.log.debug('Fetching product', { barcode, fields });
+        return this.fetchProduct(url, barcode, ctx, signal);
+      },
+      {
+        operation: `OFF:${full ? 'getProduct' : 'getProductFields'}:${barcode}`,
+        baseDelayMs: 500,
+        deadlineMs: READ_RETRY_DEADLINE_MS,
+        data: { barcode },
+      },
+      ctx,
     );
+    return product && { source: 'off_api', product };
   }
 
   /**
-   * A product read live, falling back to `mirrored` when the mirror holds the barcode in a row that
-   * predates requested fields: the live read supplies those fields, and should it fail or find no
-   * product, the row answers without them, with `unread` saying which and why. A live failure
-   * there is never the call's failure, since the mirror can answer it, as it did before the row's
-   * record version fell behind the builder. The caller's cancellation is rethrown, and so is
-   * anything that is not a declared failure, since that is a bug rather than an upstream answer.
-   */
-  private async readLiveOver(
-    mirrored: MirroredProduct | undefined,
-    ctx: Context,
-    live: () => Promise<RawProduct | null>,
-  ): Promise<ProductRead | null> {
-    if (mirrored === undefined) {
-      const product = await live();
-      return product && { source: 'off_api', product };
-    }
-    const fields = mirrored.predates;
-    let product: RawProduct | null;
-    try {
-      product = await live();
-    } catch (error) {
-      if (ctx.signal.aborted || !(error instanceof McpError)) throw error;
-      if (error instanceof SisterProductError) {
-        return {
-          ...mirrored.read,
-          unread: { fields, outcome: 'not_found', productType: error.productType },
-        };
-      }
-      ctx.log.warning('Live read for fields the mirror row predates failed — serving the row', {
-        fields,
-        reason: error.data?.reason,
-      });
-      return { ...mirrored.read, unread: { fields, outcome: 'failed', error } };
-    }
-    if (product) return { source: 'off_api', product };
-    ctx.log.warning('Live read for fields the mirror row predates found nothing — serving it', {
-      fields,
-    });
-    return { ...mirrored.read, unread: { fields, outcome: 'not_found' } };
-  }
-
-  /**
-   * One product from the mirror, cut to `fields`, with the record's stored nutrition sets and the
-   * requested fields its row predates — built at a record version before they were projected —
-   * or `undefined` to read it live: no mirror, a barcode it lacks, a GS1 candidate that needs
-   * Product Opener's interpretation, or a store error. The version
-   * is checked per read, so a reload rewriting rows to a newer version leaves reads that name only
-   * older fields on the mirror throughout. The barcode is looked up as Product Opener normalizes
-   * it, so `030000010402` finds `0030000010402`. A record whose stored nutrition sets are not a
+   * Read a projection and the stored nutrition sets from the same revision. Defer to the
+   * live API on misses, ambiguous GS1 candidates or store errors. Barcode normalization lets
+   * `030000010402` find `0030000010402`. A record whose stored nutrition sets are not a
    * list is a store error too, so its product and its as-sold figures are both read live.
    */
   private async readProductFromMirror(
     barcode: string,
     fields: ReadonlySet<string>,
     ctx: Context,
-  ): Promise<MirroredProduct | undefined> {
+  ): Promise<ProductRead | undefined> {
     const served = await this.readMirror(
       'product read',
       async (store) => {
-        const stored = (await getByCodes(store, [barcode])).get(barcode);
-        if (stored === undefined) return;
-        const { doc } = stored;
+        const doc = (await getByCodes(store, [barcode])).get(barcode);
+        if (doc === undefined) return;
         const storedSets = readInputSets({ input_sets: doc._input_sets });
         if (storedSets === 'malformed') {
           throw new Error('The stored nutrition sets of this record are not a list.');
         }
-        return { doc, storedSets, predates: fieldsNewerThan(stored.recordVersion, fields) };
+        return { doc, storedSets };
       },
       ctx,
     );
     if (!served) return;
-    const { doc, storedSets, predates } = served.value;
-    ctx.log.debug(
-      predates.length === 0
-        ? 'Product served from the mirror'
-        : 'Mirror row predates a requested field',
-      { barcode, ...(predates.length > 0 && { predates }) },
-    );
+    const { doc, storedSets } = served.value;
+    ctx.log.debug('Product served from the mirror', { barcode });
     return {
-      read: {
-        source: 'off_mirror',
-        mirrorAsOf: served.mirrorAsOf,
-        // A builder projection of the live v2 read's fields: the shape fetchProduct hands on.
-        product: projectDoc(doc, fields) as RawProduct,
-        storedSets,
-      },
-      predates,
+      source: 'off_mirror',
+      mirrorAsOf: served.mirrorAsOf,
+      product: projectDoc(doc, fields) as RawProduct,
+      storedSets,
     };
   }
 
@@ -1904,7 +1722,7 @@ export class OpenFoodFactsService {
    * Returns pagination envelope + product summary rows.
    *
    * Routing:
-   * - `ingredients_tag` present: search.openfoodfacts.org (search-a-licious 2.x), with or without
+   * - `ingredients_tag` or `exclude_ingredients` present: search.openfoodfacts.org (search-a-licious 2.x), with or without
    *   free text, whatever `tags_confirmed` says. The mirror indexes no ingredients, and
    *   /api/v2/search, which filters on them, serves a tag-only search through `TAG_SEARCH_MAX_PAGE`
    *   only.
@@ -1912,8 +1730,7 @@ export class OpenFoodFactsService {
    *   Neither /api/v2/search nor the mirror counts matches by grade or tag.
    * - `facet_filter` present: only the text index can match its own stored keys verbatim.
    * - `query`, `nutrient_filters`, or both, every tag value confirmed (`tags_confirmed`): the local
-   *   mirror, when its last full load indexed all requested fields and it reads the query as 2.x
-   *   would (`mirrorQueryMatch`) — the query's
+   *   mirror, when ready and able to read the query as 2.x would (`mirrorQueryMatch`) — the query’s
    *   words matched against the names it indexes, each nutrient bound compared as given against the
    *   stored value, tag filters as on a search by tag filters alone, an exact total, and the
    *   mirror's default order with no `sort_by`. Such an answer sends no request, spends no budget
@@ -1934,10 +1751,7 @@ export class OpenFoodFactsService {
    *   ready — filters ANDed, a grade input's values as any of them, exclusions as absence, an exact
    *   total, and pages through its first `MIRROR_SEARCH_RESULT_WINDOW` results, a page past them the
    *   `page_out_of_range` outcome with no search run (on a search the mirror serves for its query or
-   *   nutrients too). A search carrying `ecoscore_grade` counts the mirror ready only once its last
-   *   full load indexed Green-Score, one carrying `brands_tag` only once its last full load keyed
-   *   every brand, and one carrying `ingredients_entered` only once its last full load indexed the
-   *   ingredients-completed state. With no ready mirror, or on a store error (logged), it reads
+   *   nutrients too). With no ready mirror, or on a store error (logged), it reads
    *   /api/v2/search as below, except that a page past `TAG_SEARCH_MAX_PAGE` is that outcome, with
    *   nothing sent.
    * - Tag filters only: /api/v2/search (structured facet filtering).
@@ -1956,7 +1770,10 @@ export class OpenFoodFactsService {
     // Only the text index answers these. `ingredients_tag` is a string or an array; either one empty
     // is no filter.
     const indexOnly = Boolean(
-      params.ingredients_tag?.length || params.facets?.length || params.facet_filter,
+      params.ingredients_tag?.length ||
+        params.exclude_ingredients?.length ||
+        params.facets?.length ||
+        params.facet_filter,
     );
     if (params.query || params.nutrient_filters?.length || indexOnly) {
       if (params.tags_confirmed) {
@@ -1992,11 +1809,7 @@ export class OpenFoodFactsService {
    * The store counts every match, so the total is exact on every page, a page past the last
    * included. A page past `MIRROR_SEARCH_RESULT_WINDOW` is refused once the mirror is known to
    * serve the search, before the store runs it; with no ready mirror it is `undefined`, so the other
-   * path's own bound applies. A search filtering on Green-Score, on a brand, or on the
-   * ingredients-completed state, or carrying a query or nutrient constraints, treats a mirror whose
-   * last full load predates the facet, brand keys, the state, or the names and nutrient values, as
-   * not ready, in both places: rows built before then lack them (rows built before brand keys hold
-   * a brand under the spelling their record carries, so its key matches part of its products).
+   * path's own bound applies.
    */
   private async searchProductsOnMirror(
     params: ProductSearch,
@@ -2005,26 +1818,15 @@ export class OpenFoodFactsService {
     const text = params.query ? mirrorQueryMatch(params.query) : undefined;
     if (params.query && text === undefined) return;
     const search = mirrorTagSearch(params, text);
-    const greenScore = search.include.some(({ facet }) => facet === 'environmental_score');
-    const brand = search.include.some(({ facet }) => facet === 'brands');
     const textual = search.text !== undefined || search.nutrients !== undefined;
-    // Nutrients and the states facet predate the language-specific names and origins index.
-    const ingredientsState = search.include.some(({ facet }) => facet === 'states');
-    /** Whether the store's last full load indexes each facet the search needs a record version for. */
-    const indexes = async (store: MirrorStore) =>
-      (!greenScore || (await indexesGreenScore(store))) &&
-      (!brand || (await indexesBrandKeys(store))) &&
-      (!(params.store || params.packager_code) || (await indexesStoresAndPackagers(store))) &&
-      (!(search.text || params.origins_tag?.length) || (await indexesNamesAndOrigins(store))) &&
-      (!(search.nutrients || ingredientsState) || (await indexesTextSearch(store)));
     if (search.page * search.pageSize > MIRROR_SEARCH_RESULT_WINDOW) {
-      return (await this.mirrorHolds('readiness check', indexes, ctx))
+      return (await this.mirrorReady(ctx))
         ? { status: 'page_out_of_range', bound: 'mirror_window' }
         : undefined;
     }
     const served = await this.readMirror(
       textual ? 'text search' : 'tag search',
-      async (store) => ((await indexes(store)) ? searchByTags(store, search) : undefined),
+      (store) => searchByTags(store, search),
       ctx,
     );
     if (!served) return;
@@ -2118,7 +1920,7 @@ export class OpenFoodFactsService {
    * stays out of URLs. The GET form takes the same parameters and answers identically (live: the
    * same hits for the same `sort_by`, `page`, `page_size`, and `fields`).
    *
-   * Hits name two fields differently from the rows (`TEXT_SEARCH_RESULT_FIELDS`), and carry brand
+   * Hits name three fields differently from the rows (`TEXT_SEARCH_RESULT_FIELDS`), and carry brand
    * tag IDs, which each row shows as text (`brandsText`).
    *
    * The answer carries `textIndexAsOf` when the service holds the index's date or reads it beside
@@ -2156,10 +1958,7 @@ export class OpenFoodFactsService {
           ],
           page,
           page_size: pageSize,
-          // search-a-licious sorts on a bare field name ascending and on a `-` prefix descending,
-          // and rejects an unknown field with HTTP 422. /api/v2/search reads the same bare value
-          // as descending, so the prefix keeps one enum value meaning one thing on both paths.
-          ...(sortBy && { sort_by: `-${sortBy}` }),
+          ...(sortBy && { sort_by: sortField(sortBy, 'index') }),
           ...(facets.length > 0 && { facets: facets.map(facetField) }),
         };
 
@@ -2224,10 +2023,14 @@ export class OpenFoodFactsService {
             ...(hit.product_name !== undefined && { product_name: hit.product_name }),
             ...(brands !== undefined && { brands }),
             ...(hit.quantity !== undefined && { quantity: hit.quantity }),
+            ...(hit.nutriscore_score !== undefined && { nutriscore_score: hit.nutriscore_score }),
             ...(hit.nutriscore_grade !== undefined && { nutriscore_grade: hit.nutriscore_grade }),
             ...(hit.nova_group !== undefined && { nova_group: hit.nova_group }),
             ...(hit.environmental_score_grade !== undefined && {
               ecoscore_grade: hit.environmental_score_grade,
+            }),
+            ...(hit.environmental_score_score !== undefined && {
+              ecoscore_score: hit.environmental_score_score,
             }),
             ...(hit.categories !== undefined && { categories_tags: hit.categories }),
             ...(allergies && hit.allergens && { allergens_tags: hit.allergens }),
@@ -2425,6 +2228,42 @@ export class OpenFoodFactsService {
     );
   }
 
+  /** Request just the page's direct relationships and recorded additive metadata, keyed by ID. */
+  async taxonomyDetails(
+    facet: string,
+    ids: string[],
+    ctx: Context,
+  ): Promise<Record<string, unknown>> {
+    const lookup = { taxonomy_name: facet };
+    const url = new URL(`${this.baseUrl}/api/v2/taxonomy`);
+    url.searchParams.set('tagtype', facet);
+    url.searchParams.set('tags', ids.join(','));
+    url.searchParams.set(
+      'fields',
+      facet === 'additives'
+        ? 'name,parents,children,additives_classes,efsa_evaluation,efsa_evaluation_overexposure_risk'
+        : 'name,parents,children',
+    );
+    return await retryRead(
+      async ({ signal }) => {
+        this.taxonomyLimiter.check('taxonomy');
+        const data = await parseJsonBody<unknown>(
+          await this.fetchSearch(url.toString(), ctx, signal, 'OFF:taxonomyDetails', lookup),
+          lookup,
+        );
+        if (!isRecord(data)) throw malformedEnvelope('taxonomy details', 'a tag map', lookup);
+        return data;
+      },
+      {
+        operation: `OFF:taxonomyDetails:${facet}`,
+        baseDelayMs: 500,
+        deadlineMs: TAXONOMY_RETRY_DEADLINE_MS,
+        data: lookup,
+      },
+      ctx,
+    );
+  }
+
   /**
    * Resolve a term against a live Open Food Facts taxonomy through the search-a-licious
    * autocomplete endpoint, returning its suggestions in upstream order. Ranking, filtering, and
@@ -2446,6 +2285,7 @@ export class OpenFoodFactsService {
     term: string,
     ctx: Context,
     deadlineMs = TAXONOMY_RETRY_DEADLINE_MS,
+    multilingual = false,
   ): Promise<{ id: string; name: string; text?: string }[]> {
     const lookup = { taxonomy_name: taxonomyName, term };
     return await retryRead(
@@ -2454,6 +2294,7 @@ export class OpenFoodFactsService {
         const url = new URL(`${TEXT_SEARCH_BASE_URL}/autocomplete`);
         url.searchParams.set('q', term);
         url.searchParams.set('taxonomy_names', taxonomyName);
+        if (multilingual) url.searchParams.set('langs', TEXT_SEARCH_LANGS.join(','));
         url.searchParams.set('size', String(MAX_AUTOCOMPLETE_SIZE));
 
         ctx.log.debug('Resolving taxonomy term', { taxonomyName, term });
@@ -2528,7 +2369,7 @@ export class OpenFoodFactsService {
     if (params.ingredients_analysis_tag) {
       url.searchParams.set('ingredients_analysis_tags', params.ingredients_analysis_tag);
     }
-    if (params.additives_tag) url.searchParams.set('additives_tags', params.additives_tag);
+    setTags('additives_tags', tagList([params.additives_tag], params.exclude_additives));
     // Score filters use the *_tags param keys — the bare nutrition_grades / nova_groups keys are
     // silently ignored by /api/v2/search and return unfiltered rows. Values pass through bare:
     // nutrition_grades_tags accepts only the plain grade letter ("a", not "en:a").
@@ -2541,7 +2382,7 @@ export class OpenFoodFactsService {
     setTags('countries_tags', anyOf(params.countries_tag));
     if (params.ingredients_entered)
       url.searchParams.set('states_tags', INGREDIENTS_COMPLETED_STATE);
-    if (params.sort_by) url.searchParams.set('sort_by', params.sort_by);
+    if (params.sort_by) url.searchParams.set('sort_by', sortField(params.sort_by, 'live'));
     url.searchParams.set('page', String(params.page ?? 1));
     url.searchParams.set('page_size', String(params.page_size ?? 20));
     return url.toString();

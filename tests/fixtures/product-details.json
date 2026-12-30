@@ -1,0 +1,609 @@
+{
+  "0011126007200": {
+    "nutriscore_2021_tags": ["unknown"],
+    "nutriscore_version": "2023",
+    "packagings": []
+  },
+  "0008112100298": {
+    "nutriscore_2021_tags": ["d"],
+    "nutriscore_version": "2023",
+    "packagings": [],
+    "ecoscore_data": {
+      "status": "known",
+      "scores": {
+        "fr": 52
+      },
+      "agribalyse": {
+        "co2_total": 2.275404761,
+        "code": "17400",
+        "name_en": "Sesame oil",
+        "score": 72,
+        "version": "3.1.1"
+      },
+      "adjustments": {
+        "origins_of_ingredients": {
+          "value": -5,
+          "warning": "origins_are_100_percent_unknown"
+        },
+        "packaging": {
+          "value": -15,
+          "warning": "packaging_data_missing"
+        },
+        "production_system": {
+          "value": 0,
+          "warning": "no_label"
+        },
+        "threatened_species": {}
+      }
+    }
+  },
+  "0011110135056": {
+    "nutriscore_2021_tags": ["e"],
+    "nutriscore_version": "2023",
+    "packagings": [],
+    "packagings_complete": 0
+  },
+  "0006423460193": {
+    "nutriscore_2021_tags": ["e"],
+    "nutriscore_version": "2023",
+    "packagings": [],
+    "packagings_complete": 0
+  },
+  "3175681026650": {
+    "ecoscore_tags": ["unknown"],
+    "nutriscore_2021_tags": ["unknown"],
+    "nutriscore_version": "2021",
+    "packagings": []
+  },
+  "0008295661098": {
+    "nutriscore_2021_tags": ["c"],
+    "nutriscore_version": "2023",
+    "packagings": []
+  },
+  "0000111301201": {
+    "nutriscore_2021_tags": ["e"],
+    "nutriscore_version": "2023",
+    "packagings": []
+  },
+  "0000460938714": {
+    "nutriscore_2021_tags": ["not-applicable"],
+    "nutriscore_version": "2023",
+    "packagings": [
+      {
+        "food_contact": 1,
+        "shape": "en:bucket"
+      }
+    ]
+  },
+  "0016000490949": {
+    "nutriscore_2021_tags": ["b"],
+    "nutriscore_version": "2023",
+    "packagings": [
+      {
+        "food_contact": 1,
+        "shape": "en:box"
+      }
+    ],
+    "packagings_complete": 0
+  },
+  "0011110427052": {
+    "nutriscore_2021_tags": ["b"],
+    "nutriscore_version": "2023",
+    "packagings": []
+  },
+  "0000790310013": {
+    "nutriscore_2021_tags": ["d"],
+    "nutriscore_version": "2023",
+    "packagings": [
+      {
+        "food_contact": 1,
+        "material": "en:plastic"
+      }
+    ],
+    "ecoscore_data": {
+      "status": "known",
+      "scores": {
+        "fr": 73
+      },
+      "agribalyse": {
+        "co2_total": 1.41,
+        "code": "31003",
+        "name_en": "Candies, all types",
+        "score": 88,
+        "version": "3.2"
+      },
+      "adjustments": {
+        "origins_of_ingredients": {
+          "value": -5,
+          "warning": "origins_are_100_percent_unknown"
+        },
+        "packaging": {
+          "value": -10,
+          "warning": "unspecified_shape"
+        },
+        "production_system": {
+          "value": 0,
+          "warning": "no_label"
+        },
+        "threatened_species": {}
+      }
+    }
+  },
+  "0070177248499": {
+    "nutriscore_2021_tags": ["b"],
+    "nutriscore_version": "2023",
+    "packagings": [
+      {
+        "food_contact": 1,
+        "shape": "en:box"
+      }
+    ],
+    "ecoscore_data": {
+      "status": "known",
+      "scores": {
+        "fr": 85
+      },
+      "agribalyse": {
+        "co2_total": 0.0436,
+        "code": "18020",
+        "name_en": "Tea, brewed, without sugar",
+        "score": 100,
+        "version": "3.2"
+      },
+      "adjustments": {
+        "origins_of_ingredients": {
+          "value": -5,
+          "warning": "origins_are_100_percent_unknown"
+        },
+        "packaging": {
+          "value": -10,
+          "warning": "unspecified_material"
+        },
+        "production_system": {
+          "value": 0,
+          "warning": "no_label"
+        },
+        "threatened_species": {}
+      }
+    }
+  },
+  "0039047145764": {
+    "nutriscore_2021_tags": ["unknown"],
+    "nutriscore_version": "2023",
+    "packagings": [],
+    "ecoscore_data": {
+      "status": "known",
+      "scores": {
+        "fr": 64
+      },
+      "agribalyse": {
+        "co2_total": 2.21,
+        "code": "23853",
+        "name_en": "Wafer biscuit, crunchy (thin or dry), plain or with sugar, prepacked",
+        "score": 84,
+        "version": "3.2"
+      },
+      "adjustments": {
+        "origins_of_ingredients": {
+          "value": -5,
+          "warning": "origins_are_100_percent_unknown"
+        },
+        "packaging": {
+          "value": -15,
+          "warning": "packaging_data_missing"
+        },
+        "production_system": {
+          "value": 0,
+          "warning": "no_label"
+        },
+        "threatened_species": {
+          "warning": "ingredients_missing"
+        }
+      }
+    }
+  },
+  "0008346800025": {
+    "nutriscore_2021_tags": ["e"],
+    "nutriscore_version": "2023",
+    "packagings": []
+  },
+  "0030000010402": {
+    "nutriscore_2021_tags": ["a"],
+    "nutriscore_version": "2023",
+    "packagings": [
+      {
+        "material": "en:recycled-paper",
+        "number_of_units": 1,
+        "quantity_per_unit": "1.19 kg",
+        "quantity_per_unit_unit": "kg",
+        "quantity_per_unit_value": 1.19,
+        "shape": "en:canister"
+      },
+      {
+        "material": "en:plastic",
+        "number_of_units": 1,
+        "quantity_per_unit": "1.19 kg",
+        "quantity_per_unit_unit": "kg",
+        "quantity_per_unit_value": 1.19,
+        "shape": "en:lid"
+      },
+      {
+        "material": "en:plastic",
+        "number_of_units": 1,
+        "quantity_per_unit": "1.19 kg",
+        "quantity_per_unit_unit": "kg",
+        "quantity_per_unit_value": 1.19,
+        "shape": "en:wrapper"
+      }
+    ],
+    "packagings_complete": 0,
+    "ecoscore_data": {
+      "status": "known",
+      "scores": {
+        "fr": 65
+      },
+      "agribalyse": {
+        "co2_total": 1.22,
+        "code": "9311",
+        "name_en": "Oatmeal flakes",
+        "score": 82,
+        "version": "3.2"
+      },
+      "adjustments": {
+        "origins_of_ingredients": {
+          "value": -5,
+          "warning": "origins_are_100_percent_unknown"
+        },
+        "packaging": {
+          "value": -12,
+          "warning": "unscored_shape"
+        },
+        "production_system": {
+          "value": 0,
+          "warning": "no_label"
+        },
+        "threatened_species": {}
+      }
+    }
+  },
+  "0016000289994": {
+    "nutriscore_2021_tags": ["e"],
+    "nutriscore_version": "2023",
+    "packagings": [
+      {
+        "food_contact": 1,
+        "material": "en:plastic"
+      }
+    ],
+    "packagings_complete": 0
+  },
+  "0029444423725": {
+    "nutriscore_2021_tags": ["unknown"],
+    "nutriscore_version": "2023",
+    "packagings": [],
+    "ecoscore_data": {
+      "status": "known",
+      "scores": {
+        "fr": 78
+      },
+      "agribalyse": {
+        "co2_total": 0.497,
+        "code": "53502",
+        "name_en": "Yam or Indian potato, peeled, raw",
+        "score": 98,
+        "version": "3.2"
+      },
+      "adjustments": {
+        "origins_of_ingredients": {
+          "value": -5,
+          "warning": "origins_are_100_percent_unknown"
+        },
+        "packaging": {
+          "value": -15,
+          "warning": "packaging_data_missing"
+        },
+        "production_system": {
+          "value": 0,
+          "warning": "no_label"
+        },
+        "threatened_species": {}
+      }
+    }
+  },
+  "0075779920002": {
+    "nutriscore_2021_tags": ["unknown"],
+    "nutriscore_version": "2023",
+    "packagings": [
+      {
+        "food_contact": 1,
+        "material": "en:plastic",
+        "shape": "en:box"
+      }
+    ],
+    "ecoscore_data": {
+      "status": "known",
+      "scores": {
+        "fr": 56
+      },
+      "agribalyse": {
+        "co2_total": 1.1069963326,
+        "code": "31017",
+        "name_en": "Sugar, brown",
+        "score": 65,
+        "version": "3.1.1"
+      },
+      "adjustments": {
+        "origins_of_ingredients": {
+          "value": 1
+        },
+        "packaging": {
+          "value": -10
+        },
+        "production_system": {
+          "value": 0,
+          "warning": "no_label"
+        },
+        "threatened_species": {}
+      }
+    }
+  },
+  "0008017310112": {
+    "nutriscore_2021_tags": ["not-applicable"],
+    "nutriscore_version": "2023",
+    "packagings": [
+      {
+        "food_contact": 1,
+        "material": "en:plastic",
+        "shape": "en:bottle"
+      }
+    ],
+    "packagings_complete": 0,
+    "ecoscore_data": {
+      "status": "known",
+      "scores": {
+        "fr": 81
+      },
+      "agribalyse": {
+        "co2_total": 0.96,
+        "code": "11018",
+        "name_en": "Vinegar",
+        "score": 96,
+        "version": "3.2"
+      },
+      "adjustments": {
+        "origins_of_ingredients": {
+          "value": -5,
+          "warning": "origins_are_100_percent_unknown"
+        },
+        "packaging": {
+          "value": -10
+        },
+        "production_system": {
+          "value": 0,
+          "warning": "no_label"
+        },
+        "threatened_species": {}
+      }
+    }
+  },
+  "0009300000482": {
+    "nutriscore_2021_tags": ["d"],
+    "nutriscore_version": "2023",
+    "packagings": []
+  },
+  "01723380": {
+    "nutriscore_2021_tags": ["unknown"],
+    "nutriscore_version": "2023",
+    "packagings": [
+      {
+        "food_contact": 1,
+        "material": "en:ldpe-4-low-density-polyethylene",
+        "shape": "en:film"
+      },
+      {
+        "food_contact": 1,
+        "material": "en:pet-1-polyethylene-terephthalate",
+        "shape": "en:tray"
+      }
+    ],
+    "packagings_complete": 0,
+    "ecoscore_data": {
+      "status": "known",
+      "scores": {
+        "fr": 46
+      },
+      "agribalyse": {
+        "co2_total": 4.56,
+        "code": "36300",
+        "name_en": "Turkey, meat and skin, raw",
+        "score": 39,
+        "version": "3.2"
+      },
+      "adjustments": {
+        "origins_of_ingredients": {
+          "value": 5
+        },
+        "packaging": {
+          "value": -9
+        },
+        "production_system": {
+          "value": 0,
+          "warning": "no_label"
+        },
+        "threatened_species": {}
+      }
+    }
+  },
+  "7613035530799": {
+    "nutriscore_2021_tags": ["e"],
+    "nutriscore_version": "2023",
+    "packagings": [
+      {
+        "material": "en:hdpe-2-high-density-polyethylene",
+        "shape": "en:seal"
+      },
+      {
+        "material": "en:pp-5-polypropylene",
+        "shape": "en:box"
+      },
+      {
+        "shape": "en:teaspoon"
+      }
+    ],
+    "packagings_complete": 1,
+    "ecoscore_data": {
+      "status": "known",
+      "scores": {
+        "fr": 105
+      },
+      "agribalyse": {
+        "co2_total": 1.4,
+        "code": "18104",
+        "name_en": "Instant cocoa or chocolate beverage, with sugar, ready-to-drink (reconstituted with standard semi-skimmed milk)",
+        "score": 95,
+        "version": "3.2"
+      },
+      "adjustments": {
+        "origins_of_ingredients": {
+          "value": 0
+        },
+        "packaging": {
+          "value": -15,
+          "warning": "unspecified_material"
+        },
+        "production_system": {
+          "value": 10
+        },
+        "threatened_species": {}
+      }
+    }
+  },
+  "0009800007639": {
+    "nutriscore_2021_tags": ["unknown"],
+    "nutriscore_version": "2023",
+    "packagings": [],
+    "ecoscore_data": {
+      "status": "known",
+      "scores": {
+        "fr": 42
+      },
+      "agribalyse": {
+        "co2_total": 1.722810514,
+        "code": "31003",
+        "name_en": "Candies, all types",
+        "score": 62,
+        "version": "3.1.1"
+      },
+      "adjustments": {
+        "origins_of_ingredients": {
+          "value": -5,
+          "warning": "origins_are_100_percent_unknown"
+        },
+        "packaging": {
+          "value": -15,
+          "warning": "packaging_data_missing"
+        },
+        "production_system": {
+          "value": 0,
+          "warning": "no_label"
+        },
+        "threatened_species": {}
+      }
+    }
+  },
+  "0000790200123": {
+    "ecoscore_tags": ["unknown"],
+    "nutriscore_2021_tags": ["c"],
+    "nutriscore_version": "2023",
+    "packagings": []
+  },
+  "0044276023004": {
+    "nutriscore_2021_tags": ["d"],
+    "nutriscore_version": "2023",
+    "packagings": []
+  },
+  "0025000054167": {
+    "ecoscore_tags": ["c"],
+    "nutriscore_2021_tags": ["unknown"],
+    "nutriscore_version": "2021",
+    "packagings": [
+      {
+        "material": "en:plastic",
+        "shape": "en:bottle"
+      }
+    ],
+    "packagings_complete": 0,
+    "ecoscore_data": {
+      "status": "known",
+      "scores": {
+        "fr": 48
+      },
+      "agribalyse": {
+        "co2_total": 1.072206051,
+        "code": "2011",
+        "name_en": "Mixed fruits juice, orange based, multivitamin",
+        "score": 63,
+        "version": "3.1.1"
+      },
+      "adjustments": {
+        "origins_of_ingredients": {
+          "value": -5,
+          "warning": "origins_are_100_percent_unknown"
+        },
+        "packaging": {
+          "value": -10
+        },
+        "production_system": {
+          "value": 0,
+          "warning": "no_label"
+        },
+        "threatened_species": {}
+      }
+    }
+  },
+  "0008295661012": {
+    "ecoscore_tags": ["a"],
+    "nutriscore_2021_tags": ["not-applicable"],
+    "nutriscore_version": "2021",
+    "packagings": [],
+    "ecoscore_data": {
+      "status": "known",
+      "scores": {
+        "fr": 86
+      },
+      "agribalyse": {
+        "co2_total": 1.18364977,
+        "code": "11091",
+        "name_en": "Vinegar, balsamic",
+        "score": 91,
+        "version": "3.1.1"
+      },
+      "adjustments": {
+        "origins_of_ingredients": {
+          "value": 2
+        },
+        "packaging": {
+          "value": -15,
+          "warning": "packaging_data_missing"
+        },
+        "production_system": {
+          "value": 0,
+          "warning": "no_label"
+        },
+        "threatened_species": {}
+      }
+    }
+  },
+  "0000651041025": {
+    "nutriscore_2021_tags": ["a"],
+    "nutriscore_version": "2023",
+    "packagings": []
+  },
+  "0799475327049": {
+    "ecoscore_tags": ["unknown"],
+    "nutriscore_2021_tags": ["c"],
+    "nutriscore_version": "2023",
+    "packagings": [],
+    "packagings_complete": 0
+  }
+}

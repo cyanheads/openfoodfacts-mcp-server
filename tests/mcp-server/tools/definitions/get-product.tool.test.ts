@@ -192,11 +192,17 @@ describe('off_get_product', () => {
       fields: ['nutriscore_grade'],
     });
     expect(mockGetProductFields.mock.calls[0]?.[1]).toBe(
-      'nutriscore_grade,obsolete,obsolete_since_date',
+      'nutriscore_grade,nutriscore_version,nutriscore_2021_tags,obsolete,obsolete_since_date',
     );
     expect(result.structuredContent).toEqual({
       barcode: '3560070910366',
-      requested_fields: ['nutriscore_grade', 'taken_off_market', 'taken_off_market_since'],
+      requested_fields: [
+        'nutriscore_grade',
+        'nutriscore_version',
+        'nutriscore_grade_2021',
+        'taken_off_market',
+        'taken_off_market_since',
+      ],
       source: 'off_api',
       product: { nutriscore_grade: 'b' },
     });
@@ -239,7 +245,7 @@ describe('off_get_product', () => {
         ],
       });
       expect(mockGetProductFields.mock.calls[0]?.[1]).toBe(
-        'nutriscore_data,data_quality_tags,nova_groups_markers,nutriscore_score,nutriscore_grade,data_quality_errors_tags,data_quality_warnings_tags,nova_group,obsolete,obsolete_since_date',
+        'nutriscore_data,data_quality_tags,nova_groups_markers,nutriscore_score,nutriscore_grade,data_quality_errors_tags,data_quality_warnings_tags,nova_group,nutriscore_version,nutriscore_2021_tags,obsolete,obsolete_since_date',
       );
       expect(result.structuredContent).toEqual({
         barcode,
@@ -253,6 +259,8 @@ describe('off_get_product', () => {
           'data_quality_errors_tags',
           'data_quality_warnings_tags',
           'nova_group',
+          'nutriscore_version',
+          'nutriscore_grade_2021',
           'taken_off_market',
           'taken_off_market_since',
         ],
@@ -389,6 +397,36 @@ describe('off_get_product', () => {
   });
 
   // ── error contract assertions ──────────────────────────────────────────────
+
+  it.each(['987654321984', '3 017620 422004', '98765432198412'])(
+    'suggests rereading all digits only after a miss for %s',
+    async (barcode) => {
+      mockGetProduct.mockResolvedValueOnce(null);
+      const result = await runToolContract(offGetProductTool, { barcode });
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          data: {
+            reason: 'not_found',
+            check_digit_valid: false,
+            recovery: { hint: expect.stringMatching(/^Reread/) },
+          },
+        },
+      });
+      expect(contractText(result)).toContain('GS1 check digit');
+      expect(contractText(result)).not.toContain('3017620422003');
+    },
+  );
+
+  it.each(['987654321982', '9876543219848', '98765432198415', '12345678', '987654321984123'])(
+    'leaves valid check digits and other lengths alone for %s',
+    async (barcode) => {
+      mockGetProduct.mockResolvedValueOnce(null);
+      const result = await runToolContract(offGetProductTool, { barcode });
+      expect(result.structuredContent).toMatchObject({ error: { data: { reason: 'not_found' } } });
+      expect(result.structuredContent).not.toHaveProperty('error.data.check_digit_valid');
+      expect(contractText(result)).not.toContain('GS1 check digit');
+    },
+  );
 
   it('throws ctx.fail("not_found") with the declared reason for status:0 barcodes', async () => {
     // Design: status:0 response from OFF API (HTTP 200, body {status:0}) → not a throw at HTTP
@@ -528,7 +566,7 @@ describe('off_get_product', () => {
     expect(mockGetProductFields).toHaveBeenCalledOnce();
     expect(mockGetProduct).not.toHaveBeenCalled();
     expect(mockGetProductFields.mock.calls[0]?.[1]).toBe(
-      'product_name,nutriscore_grade,obsolete,obsolete_since_date',
+      'product_name,nutriscore_grade,nutriscore_version,nutriscore_2021_tags,obsolete,obsolete_since_date',
     );
   });
 
@@ -643,7 +681,7 @@ describe('off_get_product', () => {
     expect(mockGetProductFields).toHaveBeenCalledOnce();
     expect(mockGetProductFields.mock.calls[0]?.[0]).toBe('1234567890123');
     expect(mockGetProductFields.mock.calls[0]?.[1]).toBe(
-      'nutriscore_grade,nova_group,obsolete,obsolete_since_date',
+      'nutriscore_grade,nova_group,nutriscore_version,nutriscore_2021_tags,obsolete,obsolete_since_date',
     );
     expect(mockGetProduct).not.toHaveBeenCalled();
   });
@@ -690,6 +728,8 @@ describe('off_get_product', () => {
       'product_name',
       'brands',
       'nutriscore_grade',
+      'nutriscore_version',
+      'nutriscore_grade_2021',
       'taken_off_market',
       'taken_off_market_since',
     ]);
@@ -2469,14 +2509,12 @@ describe('off_get_product', () => {
       expect(contractText(result).split('\n')).toContain('**Main language:** en');
     });
 
-    it('describes ingredients_text as the main-language text and mirror_fields_unread without naming only two fields', () => {
+    it('describes ingredients_text as the main-language text', () => {
       const product = (z.toJSONSchema(offGetProductTool.output) as SchemaNode).properties?.product
         ?.properties;
       expect(product?.ingredients_text?.description).toContain('main language, the one lang names');
       expect(product?.ingredients_text?.description).not.toContain('source language');
-      expect(offGetProductTool.output.shape.mirror_fields_unread.description ?? '').not.toContain(
-        'generic_name',
-      );
+      expect(offGetProductTool.output.shape).not.toHaveProperty('mirror_fields_unread');
     });
   });
 
@@ -2934,6 +2972,195 @@ describe('off_get_product', () => {
 
   // ── #93: the points behind the Nutri-Score and Green-Score grades ─────────
 
+  it('preserves packaging parts around a malformed entry and keeps false flags', async () => {
+    mockGetProduct.mockResolvedValue(
+      liveRead({
+        packagings: [
+          { shape: 'en:jar' },
+          null,
+          {
+            material: 'en:plastic',
+            number_of_units: '6',
+            weight_specified: 11,
+            weight_measured: '10.25',
+            quantity_per_unit: '25 cl',
+            recycling: 'en:recycle',
+            food_contact: 0,
+          },
+        ],
+        packagings_complete: 0,
+      }),
+    );
+    const result = await runToolContract(offGetProductTool, { barcode: '3017620422003' });
+    expect(result.structuredContent).toHaveProperty('product', {
+      packaging_components: [
+        { shape: 'en:jar' },
+        {
+          material: 'en:plastic',
+          number_of_units: 6,
+          weight_specified_g: 11,
+          weight_measured_g: 10.25,
+          quantity_per_unit: '25 cl',
+          recycling: 'en:recycle',
+          food_contact: false,
+        },
+      ],
+      packaging_complete: false,
+    });
+    for (const value of [
+      'en:jar',
+      'en:plastic',
+      'number_of_units: 6',
+      'weight_measured_g: 10.25',
+      'weight_specified_g: 11',
+      '25 cl',
+      'en:recycle',
+      'food_contact: false',
+      'marked complete:** false',
+    ])
+      expect(contractText(result)).toContain(value);
+  });
+
+  it('requests product details together without duplicate dependencies', async () => {
+    mockGetProductFields.mockResolvedValue(
+      liveRead({
+        ecoscore_grade: 'c',
+        ecoscore_score: 54,
+        ecoscore_data: {
+          status: 'known',
+          scores: { fr: 67 },
+          agribalyse: {
+            code: '31032',
+            name_en: 'Spread',
+            score: 42,
+            version: '3.2',
+            co2_total: 9.11,
+          },
+          adjustments: {
+            production_system: { value: 15 },
+            origins_of_ingredients: { value: 15, values: { world: 0 } },
+            threatened_species: { warning: 'ingredients_missing', value: null },
+            packaging: { value: -3 },
+          },
+        },
+        nutriscore_grade: 'c',
+        nutriscore_version: '2023',
+        nutriscore_2021_tags: ['b'],
+        packagings: [],
+        packagings_complete: 1,
+      }),
+    );
+    const fields = [
+      'ecoscore_components',
+      'nutriscore_grade',
+      'packaging_components',
+      'packaging_complete',
+      'ecoscore_grade',
+    ] as const;
+    const result = await runToolContract(offGetProductTool, {
+      barcode: '3263852237216',
+      fields: [...fields, 'ecoscore_components'],
+    });
+    expect(mockGetProductFields.mock.calls[0]?.[1]).toBe(
+      'ecoscore_data,nutriscore_grade,packagings,packagings_complete,ecoscore_grade,ecoscore_score,nutriscore_version,nutriscore_2021_tags,obsolete,obsolete_since_date',
+    );
+    expect(result.structuredContent).toHaveProperty('requested_fields', [
+      ...fields,
+      'ecoscore_score',
+      'nutriscore_version',
+      'nutriscore_grade_2021',
+      'taken_off_market',
+      'taken_off_market_since',
+    ]);
+    expect(result.structuredContent).toHaveProperty('product', {
+      ecoscore_grade: 'c',
+      ecoscore_score: 54,
+      ecoscore_components: {
+        category_basis: {
+          name: 'Spread',
+          agribalyse_code: '31032',
+          score: 42,
+          version: '3.2',
+          co2_total: 9.11,
+        },
+        adjustments: {
+          production_system: { value: 15 },
+          origins_of_ingredients: { value: 0 },
+          threatened_species: { warning: 'ingredients_missing' },
+          packaging: { value: -3 },
+        },
+        score_france: 67,
+      },
+      nutriscore_grade: 'c',
+      nutriscore_version: '2023',
+      nutriscore_grade_2021: 'b',
+      packaging_components: [],
+      packaging_complete: true,
+    });
+    for (const value of [
+      'Spread',
+      '31032',
+      '3.2',
+      '9.11 kg CO₂e per kg',
+      'ingredients_missing',
+      'value: 0',
+      'France score: 67',
+      'c (54)',
+      'formula: 2023',
+      '2021 formula: b',
+      'No parts entered',
+      'marked complete:** true',
+    ])
+      expect(contractText(result)).toContain(value);
+  });
+
+  it.each([['unknown'], ['not-applicable'], ['a'], [], ['c', 'b']].map((tags) => ({ tags })))(
+    'keeps a single reported legacy grade or status independently ($tags)',
+    async ({ tags }) => {
+      mockGetProductFields.mockResolvedValue(liveRead({ nutriscore_2021_tags: tags }));
+      const result = await runToolContract(offGetProductTool, {
+        barcode: '1234',
+        fields: ['nutriscore_grade_2021'],
+      });
+      expect(mockGetProductFields.mock.calls[0]?.[1]).toBe(
+        'nutriscore_2021_tags,obsolete,obsolete_since_date',
+      );
+      expect(result.structuredContent).toHaveProperty(
+        'product',
+        tags.length === 1 ? { nutriscore_grade_2021: tags[0] } : {},
+      );
+      expect(contractText(result).includes('2021 formula:')).toBe(tags.length === 1);
+    },
+  );
+
+  it.each([
+    { ecoscore_score: 7, ecoscore_data: { status: 'unknown' } },
+    { ecoscore_data: { status: 'known' } },
+  ])('omits adjustments without a known reported score %o', async (record) => {
+    mockGetProduct.mockResolvedValue(
+      liveRead({
+        ...record,
+        ecoscore_data: { ...record.ecoscore_data, adjustments: { packaging: { value: 0 } } },
+      }),
+    );
+    const result = await runToolContract(offGetProductTool, { barcode: '5449000000996' });
+    expect(result.structuredContent).not.toHaveProperty('product.ecoscore_components');
+    expect(contractText(result)).not.toContain('Green-Score components');
+  });
+
+  it('keeps packaging tag reads independent of score and part data', async () => {
+    mockGetProductFields.mockResolvedValue(liveRead({ packaging_tags: ['en:glass'] }));
+    const result = await runToolContract(offGetProductTool, {
+      barcode: '1234',
+      fields: ['packaging_tags'],
+    });
+    expect(mockGetProductFields.mock.calls[0]?.[1]).toBe(
+      'packaging_tags,obsolete,obsolete_since_date',
+    );
+    expect(result.structuredContent).toHaveProperty('product', { packaging_tags: ['en:glass'] });
+    expect(contractText(result)).toContain('en:glass');
+  });
+
   describe('Nutri-Score and Green-Score points (#93)', () => {
     /** The `**Scores:**` line of a run's text. */
     function scoresLine(result: { content?: { type: string; text?: string }[] }) {
@@ -3029,16 +3256,19 @@ describe('off_get_product', () => {
           fields: [field],
         });
 
+        const context =
+          field === 'nutriscore_score' ? ['nutriscore_version', 'nutriscore_grade_2021'] : [];
         expect(mockGetProductFields.mock.calls[0]?.[1]).toBe(
-          `${field},${grade},obsolete,obsolete_since_date`,
+          field === 'nutriscore_score'
+            ? 'nutriscore_score,nutriscore_grade,nutriscore_version,nutriscore_2021_tags,obsolete,obsolete_since_date'
+            : 'ecoscore_score,ecoscore_grade,obsolete,obsolete_since_date',
         );
+        const expected = [field, grade, ...context, 'taken_off_market', 'taken_off_market_since'];
         expect(result.structuredContent).toMatchObject({
           product: record,
-          requested_fields: [field, grade, 'taken_off_market', 'taken_off_market_since'],
+          requested_fields: expected,
         });
-        expect(contractText(result)).toContain(
-          `**Requested fields:** ${field}, ${grade}, taken_off_market, taken_off_market_since —`,
-        );
+        expect(contractText(result)).toContain(`**Requested fields:** ${expected.join(', ')} —`);
         expect(scoresLine(result)).toBe(`**Scores:** ${shown}`);
       },
     );
@@ -3074,7 +3304,6 @@ describe('off_get_product', () => {
       expect(product.ecoscore_score.description).toContain('100');
       for (const field of [product.nutriscore_score, product.ecoscore_score]) {
         expect(field.description).toMatch(/never derived from/);
-        expect(field.description).toContain('mirror_fields_unread');
       }
       expect(offGetProductTool.description).toMatch(/points/);
     });
@@ -3552,7 +3781,6 @@ describe('off_get_product', () => {
         expect(description).toContain(modifier);
       }
       expect(description).toContain('per-100 and per-serving');
-      expect(description).toContain('mirror_fields_unread');
     });
   });
 
@@ -4590,10 +4818,13 @@ describe('off_get_product', () => {
         'nutriscore_grade',
         'nutriscore_score',
         'nutriscore_components',
+        'nutriscore_version',
+        'nutriscore_grade_2021',
         'nova_group',
         'nova_markers',
         'ecoscore_grade',
         'ecoscore_score',
+        'ecoscore_components',
         'nutrient_levels',
         'nutriments',
         'serving_size',
@@ -4602,6 +4833,8 @@ describe('off_get_product', () => {
         'categories_tags',
         'labels_tags',
         'packaging_tags',
+        'packaging_components',
+        'packaging_complete',
         'origins_tags',
         'stores_tags',
         'emb_codes_tags',

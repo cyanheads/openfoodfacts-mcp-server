@@ -148,9 +148,7 @@ RUN echo '{"compilerOptions":{"baseUrl":".","paths":{"@/*":["./dist/*"]}}}' > ts
 RUN mkdir -p /var/log/openfoodfacts-mcp-server && chown -R bun:bun /var/log/openfoodfacts-mcp-server
 
 # Writable home for the export mirror (OFF_MIRROR_PATH, e.g. .mirror/openfoodfacts.sqlite),
-# owned by the runtime user so a volume mounted over it is writable. A full init of the
-# 4.9M-product export peaks at about 27 GB there while the export download sits beside the
-# store, and leaves a store of about 14.3 GB.
+# owned by the runtime user. Allow space for the compressed export beside the store during a reload.
 RUN mkdir -p /usr/src/app/.mirror && chown -R bun:bun /usr/src/app/.mirror
 
 # Switch to the non-root user

@@ -6,6 +6,7 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { markdownImage } from '@cyanheads/mcp-ts-core/utils';
+import { hasCheckDigitMismatch } from '@/mcp-server/tools/barcode-check-digit.js';
 import {
   figureText,
   GREEN_SCORE_POINTS_DESCRIPTION,
@@ -15,7 +16,6 @@ import {
   type StoredAsSold,
   settleStoredAsSold,
   storedAsSoldSchema,
-  unreadBesideStoredSet,
 } from '@/mcp-server/tools/definitions/compare-products.tool.js';
 import {
   nutriscoreComponents,
@@ -23,12 +23,17 @@ import {
   readNutriscoreComponents,
 } from '@/mcp-server/tools/nutriscore-components.js';
 import {
+  detailFields,
+  greenScoreLines,
+  packagingLines,
+  productDetails,
+} from '@/mcp-server/tools/product-details.js';
+import {
   isRenamed,
   mirrorCopyNote,
   mirrorSnapshotTrailer,
   RENAMED_FIELDS,
   sourceLine,
-  unreadFieldsNote,
 } from '@/mcp-server/tools/read-source.js';
 import {
   completenessLabel,
@@ -66,16 +71,18 @@ import { mdCodeFence, mdInline } from '@/utils/markdown.js';
  * about a parsed quantity it was not asked for. `nutrient_levels` needs `nutriments`, whose
  * preparation state is the levels' basis. Ingredients text needs `lang`, the language it is
  * written in or keyed against. A score's points need its grade: points read alone print beside
- * `N/A`, which a grade the record holds would contradict. `expandFields` is not transitive, so each
- * entry lists its whole set.
+ * `N/A`, which a grade the record holds would contradict. Walking the expanding set also
+ * resolves indirect dependencies once, including cycles between serving fields.
  */
 const FIELD_DEPENDENCIES: Record<string, readonly string[]> = {
   data_quality_tags: ['data_quality_errors_tags', 'data_quality_warnings_tags'],
+  ecoscore_components: ['ecoscore_score', 'ecoscore_grade'],
   ecoscore_score: ['ecoscore_grade'],
   ingredients_text: ['lang'],
   ingredients_text_languages: ['lang'],
   nova_markers: ['nova_group'],
   nutriscore_components: ['nutriscore_score', 'nutriscore_grade'],
+  nutriscore_grade: ['nutriscore_version', 'nutriscore_grade_2021'],
   nutriscore_score: ['nutriscore_grade'],
   nutriments: ['serving_size', 'serving_quantity', 'serving_quantity_unit'],
   nutrient_levels: ['nutriments', 'serving_size', 'serving_quantity', 'serving_quantity_unit'],
@@ -89,7 +96,7 @@ const FIELD_DEPENDENCIES: Record<string, readonly string[]> = {
  */
 function expandFields(fields: readonly string[]): string[] {
   const expanded = new Set(fields);
-  for (const field of fields) {
+  for (const field of expanded) {
     for (const dependency of FIELD_DEPENDENCIES[field] ?? []) expanded.add(dependency);
   }
   expanded.add('taken_off_market');
@@ -531,7 +538,7 @@ function servingSizeLine(
 export const offGetProductTool = tool('off_get_product', {
   title: 'Get Food Product by Barcode',
   description:
-    'Fetch a packaged food product by barcode (4–40 digits: EAN-13, EAN-8, UPC, and the shorter and longer codes Open Food Facts also holds) from Open Food Facts. Returns name and generic name, brand, quantity, ingredients (raw text and parsed list with parsed and estimated percentages), declared allergens, trace allergens the label warns about, additives, the vegan/vegetarian/palm-oil analysis, computed scores (Nutri-Score a–e and Green-Score, each with the points behind its grade, and NOVA 1–4 with its markers), the fat, saturated fat, sugars, and salt levels Open Food Facts computes, nutrition per serving and per 100 g, or per 100 ml for liquids, categories, labels, packaging, origins, countries of sale, image URLs, data completeness, quality errors and warnings, Nutri-Score components, and when the record was last modified and created. The ingredients text is in the record\'s main language and can be a contributor\'s translation. Open Food Facts is a crowd-sourced database — a missing contributor field means "not yet entered by contributors," not that the attribute is absent from the actual product. Nutrition is the exception: Open Food Facts returns one preparation state per read, so a read of prepared figures (_prepared keys) omits as-sold figures the record can still hold; one more product read then fetches the as-sold set the record stores into the as-sold fields, and nutriments.stored_as_sold says how it went. Computed scores carry regional formula caveats and are indicators, not absolute rankings; Nutri-Score points rank products of one kind only. Data is under ODbL 1.0 — cite Open Food Facts in downstream use.',
+    'Fetch a packaged food product by barcode (4–40 digits: EAN-13, EAN-8, UPC, and the shorter and longer codes Open Food Facts also holds) from Open Food Facts. Returns name and generic name, brand, quantity, ingredients (raw text and parsed list with parsed and estimated percentages), declared allergens, trace allergens the label warns about, additives, the vegan/vegetarian/palm-oil analysis, computed scores (Nutri-Score a–e and Green-Score, each with the points behind its grade, and NOVA 1–4 with its markers), the fat, saturated fat, sugars, and salt levels Open Food Facts computes, nutrition per serving and per 100 g, or per 100 ml for liquids, categories, labels, packaging parts and weights, origins, countries of sale, image URLs, data completeness, quality errors and warnings, Nutri-Score formula and 2021 grade, Nutri-Score and Green-Score components, and when the record was last modified and created. The ingredients text is in the record\'s main language and can be a contributor\'s translation. Open Food Facts is a crowd-sourced database — a missing contributor field means "not yet entered by contributors," not that the attribute is absent from the actual product. Nutrition is the exception: Open Food Facts returns one preparation state per read, so a read of prepared figures (_prepared keys) omits as-sold figures the record can still hold; one more product read then fetches the as-sold set the record stores into the as-sold fields, and nutriments.stored_as_sold says how it went. Computed scores carry regional formula caveats and are indicators, not absolute rankings; Nutri-Score points rank products of one kind only. Data is under ODbL 1.0 — cite Open Food Facts in downstream use.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
   input: z.object({
@@ -546,7 +553,7 @@ export const offGetProductTool = tool('off_get_product', {
       .array(z.enum(FIELD_OPTIONS))
       .optional()
       .describe(
-        'Subset of fields to return, to cut payload; omitting it returns all standard fields. A field arrives with what it depends on: nutriments brings serving_size, serving_quantity, and serving_quantity_unit; serving_quantity and serving_quantity_unit each bring the other plus serving_size; nutrient_levels brings nutriments and the same serving fields; ingredients_text and ingredients_text_languages bring lang; nova_markers brings nova_group; nutriscore_score brings nutriscore_grade and ecoscore_score brings ecoscore_grade. nutriscore_components brings nutriscore_score and nutriscore_grade. data_quality_tags brings data_quality_errors_tags and data_quality_warnings_tags. Every subset includes taken_off_market and taken_off_market_since. requested_fields echoes the full set fetched.',
+        'Subset of fields to return, to cut payload; omitting it returns all standard fields. A field arrives with what it depends on: nutriments brings serving_size, serving_quantity, and serving_quantity_unit; serving_quantity and serving_quantity_unit each bring the other plus serving_size; nutrient_levels brings nutriments and the same serving fields; ingredients_text and ingredients_text_languages bring lang; nova_markers brings nova_group; nutriscore_score brings nutriscore_grade and ecoscore_score brings ecoscore_grade. nutriscore_components brings nutriscore_score and nutriscore_grade. nutriscore_grade always includes nutriscore_version and nutriscore_grade_2021. ecoscore_components brings ecoscore_score and ecoscore_grade. data_quality_tags brings data_quality_errors_tags and data_quality_warnings_tags. Every subset includes taken_off_market and taken_off_market_since. requested_fields echoes the full set fetched.',
       ),
   }),
 
@@ -639,6 +646,7 @@ export const offGetProductTool = tool('off_get_product', {
           .describe(
             'Product-level vegan, vegetarian, and palm-oil verdicts Open Food Facts computes from the parsed ingredients (e.g. "en:non-vegan", "en:palm-oil-free"); "maybe-" and "-status-unknown" values mean the ingredients could not settle it.',
           ),
+        ...detailFields,
         nutriscore_grade: z
           .string()
           .optional()
@@ -797,7 +805,9 @@ export const offGetProductTool = tool('off_get_product', {
         packaging_tags: z
           .array(z.string())
           .optional()
-          .describe('Packaging material tag IDs (e.g. "en:cardboard"). Often absent.'),
+          .describe(
+            'Packaging tags (e.g. "en:cardboard"). These can disagree with packaging_components.',
+          ),
         origins_tags: z
           .array(z.string())
           .optional()
@@ -889,12 +899,6 @@ export const offGetProductTool = tool('off_get_product', {
       .describe(
         'ISO 8601 time up to which the local copy reflects every product contributed or edited on Open Food Facts. Present only when source is "off_mirror".',
       ),
-    mirror_fields_unread: z
-      .string()
-      .optional()
-      .describe(
-        'Present when source is "off_mirror", the local copy predates some requested fields, and the live read for them failed or found no product; names those fields, which are not read rather than not entered.',
-      ),
   }),
 
   enrichment: {
@@ -914,7 +918,7 @@ export const offGetProductTool = tool('off_get_product', {
     {
       reason: 'not_found',
       code: JsonRpcErrorCode.NotFound,
-      when: 'No food record for this barcode (HTTP 404 or status 0). When a sister database holds it, product_type and the hint identify it.',
+      when: 'No food record for this barcode (HTTP 404 or status 0). When a sister database holds it, product_type and the hint identify it. On an ordinary miss, check_digit_valid is false for a 12–14 digit GS1 mismatch.',
       severity: 'notice',
       recovery:
         'Try off_search_products with the product name or brand to find the correct barcode, or check that the barcode digits are correct.',
@@ -970,6 +974,12 @@ export const offGetProductTool = tool('off_get_product', {
     if (!read) {
       throw ctx.fail('not_found', `Barcode ${input.barcode} not found in Open Food Facts`, {
         barcode: input.barcode,
+        ...(hasCheckDigitMismatch(input.barcode) && {
+          check_digit_valid: false,
+          recovery: {
+            hint: 'Reread all the digits on the package. The GS1 check digit does not match, and the mistake could be anywhere. You can also search by name or brand with off_search_products.',
+          },
+        }),
       });
     }
     const { product } = read;
@@ -1017,13 +1027,6 @@ export const offGetProductTool = tool('off_get_product', {
       ),
       source: read.source,
       ...(read.source === 'off_mirror' && { mirror_as_of: read.mirrorAsOf }),
-      ...(read.source === 'off_mirror' &&
-        read.unread && {
-          mirror_fields_unread: unreadFieldsNote(
-            unreadBesideStoredSet(read.unread, settled?.stored_as_sold),
-            read.mirrorAsOf,
-          ),
-        }),
     };
   },
 
@@ -1066,12 +1069,16 @@ export const offGetProductTool = tool('off_get_product', {
     if (p.nutriscore_grade !== undefined || p.nutriscore_score !== undefined) {
       scores.push(`Nutri-Score: ${gradeWithPoints(p.nutriscore_grade, p.nutriscore_score)}`);
     }
+    if (p.nutriscore_version) scores.push(`Nutri-Score formula: ${mdInline(p.nutriscore_version)}`);
+    if (p.nutriscore_grade_2021)
+      scores.push(`Nutri-Score under the 2021 formula: ${mdInline(p.nutriscore_grade_2021)}`);
     if (p.nova_group !== undefined) scores.push(`NOVA: ${p.nova_group}`);
     if (p.ecoscore_grade !== undefined || p.ecoscore_score !== undefined) {
       scores.push(`Green-Score: ${gradeWithPoints(p.ecoscore_grade, p.ecoscore_score)}`);
     }
     if (scores.length > 0) lines.push(`**Scores:** ${scores.join(' | ')}`);
     if (p.nutriscore_components) lines.push(...nutriscoreLines(p.nutriscore_components));
+    if (p.ecoscore_components) lines.push(...greenScoreLines(p.ecoscore_components));
     if (p.nova_markers) {
       lines.push(p.nova_markers.length ? '**NOVA markers:**' : '**NOVA markers:** No markers');
       for (const { group, source, tag } of p.nova_markers) {
@@ -1304,6 +1311,7 @@ export const offGetProductTool = tool('off_get_product', {
     if (p.packaging_tags && p.packaging_tags.length > 0) {
       lines.push(`**Packaging:** ${tagList(p.packaging_tags)}`);
     }
+    lines.push(...packagingLines(p));
     if (p.stores_tags)
       lines.push(`**Stores (undated reports):** ${tagList(p.stores_tags) || 'Not entered'}`);
     if (p.emb_codes_tags)
@@ -1332,17 +1340,9 @@ export const offGetProductTool = tool('off_get_product', {
       lines.push(`\n**Data completeness:** ${completenessLabel(p.completeness)}`);
     }
 
-    // The as-sold fields of a prepared-only read whose stored set went unread, and the fields a
-    // mirror row predates whose live read failed, are missing because of the read, which the
-    // statements above say, so the footer's claim narrows to the rest. A read stored set, or a
-    // record that stores none, leaves "not yet entered" true of every gap.
-    const unread =
-      p.nutriments?.stored_as_sold?.status === 'unread' ||
-      result.mirror_fields_unread !== undefined;
+    // An unread as-sold set can still hold figures the product read omitted.
+    const unread = p.nutriments?.stored_as_sold?.status === 'unread';
     lines.push(`\n${sourceLine(result.source, result.mirror_as_of)}`);
-    if (result.mirror_fields_unread !== undefined) {
-      lines.push(`**Unread fields:** ${mdInline(result.mirror_fields_unread)}`);
-    }
     lines.push(
       `*Data: Open Food Facts (ODbL 1.0) — crowd-sourced. ${unread ? 'Other missing' : 'Missing'} fields = not yet entered.*`,
     );
@@ -1358,48 +1358,49 @@ const novaMarkerGroups = z.partialRecord(
 );
 
 /** The normalized `product` payload. Mirrors the `product` field of the output schema. */
-type ProductOutput = ReturnType<typeof withdrawal> & {
-  product_name?: string;
-  generic_name?: string;
-  brands?: string;
-  quantity?: string;
-  lang?: string;
-  ingredients_text?: string;
-  ingredients_text_languages?: Record<string, string>;
-  ingredients?: IngredientOutput[];
-  allergens_tags?: string[];
-  traces_tags?: string[];
-  additives_tags?: string[];
-  ingredients_analysis_tags?: string[];
-  nutriscore_grade?: string;
-  nutriscore_score?: number;
-  nutriscore_components?: z.infer<typeof nutriscoreComponents>;
-  nova_group?: number;
-  nova_markers?: { group: number; source: string; tag: string }[];
-  ecoscore_grade?: string;
-  ecoscore_score?: number;
-  nutrient_levels?: NutrientLevels;
-  nutriments?: NormalizedNutriments;
-  serving_size?: string;
-  serving_quantity?: number;
-  serving_quantity_unit?: string;
-  categories_tags?: string[];
-  labels_tags?: string[];
-  packaging_tags?: string[];
-  origins_tags?: string[];
-  stores_tags?: string[];
-  emb_codes_tags?: string[];
-  countries_tags?: string[];
-  image_url?: string;
-  image_ingredients_url?: string;
-  image_nutrition_url?: string;
-  completeness?: number;
-  data_quality_tags?: string[];
-  data_quality_errors_tags?: string[];
-  data_quality_warnings_tags?: string[];
-  last_modified?: string;
-  created?: string;
-};
+type ProductOutput = ReturnType<typeof withdrawal> &
+  ReturnType<typeof productDetails> & {
+    product_name?: string;
+    generic_name?: string;
+    brands?: string;
+    quantity?: string;
+    lang?: string;
+    ingredients_text?: string;
+    ingredients_text_languages?: Record<string, string>;
+    ingredients?: IngredientOutput[];
+    allergens_tags?: string[];
+    traces_tags?: string[];
+    additives_tags?: string[];
+    ingredients_analysis_tags?: string[];
+    nutriscore_grade?: string;
+    nutriscore_score?: number;
+    nutriscore_components?: z.infer<typeof nutriscoreComponents>;
+    nova_group?: number;
+    nova_markers?: { group: number; source: string; tag: string }[];
+    ecoscore_grade?: string;
+    ecoscore_score?: number;
+    nutrient_levels?: NutrientLevels;
+    nutriments?: NormalizedNutriments;
+    serving_size?: string;
+    serving_quantity?: number;
+    serving_quantity_unit?: string;
+    categories_tags?: string[];
+    labels_tags?: string[];
+    packaging_tags?: string[];
+    origins_tags?: string[];
+    stores_tags?: string[];
+    emb_codes_tags?: string[];
+    countries_tags?: string[];
+    image_url?: string;
+    image_ingredients_url?: string;
+    image_nutrition_url?: string;
+    completeness?: number;
+    data_quality_tags?: string[];
+    data_quality_errors_tags?: string[];
+    data_quality_warnings_tags?: string[];
+    last_modified?: string;
+    created?: string;
+  };
 
 /**
  * Coerce the parsed serving quantity to a number. Open Food Facts returns it as a JSON number for
@@ -1442,7 +1443,7 @@ function buildProductOutput(
   requested_fields?: string[];
   product: ProductOutput;
 } {
-  const product: ProductOutput = {};
+  const product: ProductOutput = productDetails(raw);
 
   if (raw.product_name) product.product_name = raw.product_name;
   if (raw.generic_name) product.generic_name = raw.generic_name;

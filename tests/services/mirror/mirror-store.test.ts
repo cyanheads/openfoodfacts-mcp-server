@@ -30,10 +30,6 @@ import {
   encodeCheckpoint,
   ensureNutrientIndexes,
   ensureSortIndexes,
-  indexesBrandKeys,
-  indexesGreenScore,
-  indexesNamesAndOrigins,
-  indexesTextSearch,
   isMirrorReady,
   mirrorAsOf,
   NUTRIENT_COLUMNS,
@@ -270,6 +266,33 @@ describe('sort indexes', () => {
     expect(productIndexes(await store.raw())).toEqual([]);
   });
 
+  it('replaces the old covering index at sync and keeps unscored rows readable before reload', async () => {
+    store = legacyStore(path, 3);
+    await store.applyBatch([row('A', [])], []);
+    const old = await store.raw();
+    old.exec(
+      'CREATE INDEX products_code_sort_keys ON products(code, popularity_key, unique_scans_n, created_t, last_modified_t)',
+    );
+    await store.close();
+
+    store = openMirrorStore(path);
+    const handle = await store.raw();
+    expect(productIndexes(handle)).not.toContain(SORT_KEYS_INDEX);
+    expect(
+      handle
+        .prepare('SELECT code, nutriscore_score_opposite, ecoscore_score_fr FROM products')
+        .all(),
+    ).toEqual([{ code: 'A', nutriscore_score_opposite: null, ecoscore_score_fr: null }]);
+    await ensureSortIndexes(handle);
+    expect(
+      queryPlan(
+        handle,
+        'SELECT nutriscore_score_opposite, ecoscore_score_fr FROM products INDEXED BY products_code_sort_keys WHERE code = ?',
+        ['A'],
+      ),
+    ).toEqual(['SEARCH products USING COVERING INDEX products_code_sort_keys (code=?)']);
+  });
+
   it('are built once each by ensureSortIndexes, which builds only the ones missing', async () => {
     await store.applyBatch([row('A', [1]), row('B', [], { popularity_key: 9 })], []);
     const handle = await store.raw();
@@ -338,69 +361,10 @@ describe('isMirrorReady', () => {
       total: 1,
     });
     expect(await isMirrorReady(store)).toBe(true);
+    await store.writeState({ status: 'in_progress', startedAt: '2026-11-02T00:00:00.000Z' });
+    expect(await isMirrorReady(store)).toBe(true);
     await store.writeState({ status: 'error', error: 'HTTP 503' });
     expect(await isMirrorReady(store)).toBe(true);
-  });
-});
-
-describe('indexesGreenScore', () => {
-  const fullLoad = (recordVersion: number) => ({
-    generation: 1,
-    loadedAt: '2026-11-08T00:00:00.000Z',
-    recordVersion,
-    skippedLines: 0,
-  });
-
-  it('is false before a full load completes, though rows built at version 2 are stored', async () => {
-    await store.applyBatch([row('A', [], { record_version: 2 })], []);
-    expect(await indexesGreenScore(store)).toBe(false);
-  });
-
-  it('is false after a load built at version 1, while a reload has rewritten rows at version 2', async () => {
-    writeMirrorLoad(await store.raw(), fullLoad(1));
-    await store.applyBatch([row('A', [], { record_version: 1 })], []);
-    expect(await indexesGreenScore(store)).toBe(false);
-    await store.applyBatch([row('B', [], { record_version: 2 })], []);
-    expect(await indexesGreenScore(store)).toBe(false);
-  });
-
-  it.each([2, 3])('is true once a full load built at version %i completes', async (version) => {
-    writeMirrorLoad(await store.raw(), fullLoad(version));
-    expect(await indexesGreenScore(store)).toBe(true);
-  });
-});
-
-describe('indexesBrandKeys (#98)', () => {
-  const fullLoad = (recordVersion: number) => ({
-    generation: 1,
-    loadedAt: '2026-11-08T00:00:00.000Z',
-    recordVersion,
-    skippedLines: 0,
-  });
-
-  it('is false before a full load completes, though rows built at version 4 are stored', async () => {
-    await store.applyBatch([row('A', [], { record_version: 4 })], []);
-    expect(await indexesBrandKeys(store)).toBe(false);
-  });
-
-  it('is false after a load built at version 3, while a reload has rewritten rows at version 4', async () => {
-    writeMirrorLoad(await store.raw(), fullLoad(3));
-    await store.applyBatch([row('A', [], { record_version: 3 })], []);
-    expect(await indexesBrandKeys(store)).toBe(false);
-    await store.applyBatch([row('B', [], { record_version: 4 })], []);
-    expect(await indexesBrandKeys(store)).toBe(false);
-  });
-
-  it.each([1, 2, 3])('is false after a full load built at version %i', async (version) => {
-    writeMirrorLoad(await store.raw(), fullLoad(version));
-    expect(await indexesBrandKeys(store)).toBe(false);
-    // The Green-Score gate answers on the same load, from its own version.
-    expect(await indexesGreenScore(store)).toBe(version >= 2);
-  });
-
-  it.each([4, 5])('is true once a full load built at version %i completes', async (version) => {
-    writeMirrorLoad(await store.raw(), fullLoad(version));
-    expect(await indexesBrandKeys(store)).toBe(true);
   });
 });
 
@@ -631,7 +595,7 @@ describe('getMirrorStore', () => {
       (await serving.raw())
         .prepare<{ version: number }>('SELECT version FROM schema_version')
         .get(),
-    ).toEqual({ version: 4 });
+    ).toEqual({ version: 5 });
     await closeMirrorStore();
   });
 
@@ -703,7 +667,7 @@ describe('the names index and product_search (#97)', () => {
 
     store = openMirrorStore(path);
     const handle = await store.raw();
-    expect(handle.prepare('SELECT version FROM schema_version').get()).toEqual({ version: 4 });
+    expect(handle.prepare('SELECT version FROM schema_version').get()).toEqual({ version: 5 });
     // Nothing indexed and no product_search row until the reload rewrites each row.
     expect(matches(handle, 'oat')).toEqual([]);
     expect(handle.prepare('SELECT COUNT(*) AS n FROM product_search').get()).toEqual({ n: 0 });
@@ -744,8 +708,6 @@ describe('the names index and product_search (#97)', () => {
         .get(),
     ).toEqual({ n: 1 });
     expect(matches(handle, 'carrots')).toEqual([]);
-    expect(await indexesNamesAndOrigins(store)).toBe(false);
-    expect(await indexesTextSearch(store)).toBe(true);
     integrity(handle);
     await store.applyBatch(
       [
@@ -766,9 +728,6 @@ describe('the names index and product_search (#97)', () => {
         )
         .get(),
     ).toEqual({ n: 0 });
-    expect(await indexesNamesAndOrigins(store)).toBe(false);
-    writeMirrorLoad(handle, { ...load, recordVersion: 6 });
-    expect(await indexesNamesAndOrigins(store)).toBe(true);
   });
 
   it('leaves the index bytes unchanged on an unchanged rewrite, follows a changed name, and drops a deleted product', async () => {
@@ -805,18 +764,5 @@ describe('the names index and product_search (#97)', () => {
         [3.5],
       ),
     ).toEqual(['SEARCH d USING COVERING INDEX product_search_sugars_100g (sugars_100g>?)']);
-  });
-
-  it('serves nutrients and states only once a full load at record version 5 or later has completed', async () => {
-    expect(await indexesNamesAndOrigins(store)).toBe(false);
-    expect(await indexesTextSearch(store)).toBe(false);
-    const handle = await store.raw();
-    const load = { generation: 1, loadedAt: '2026-11-30T00:00:00.000Z', skippedLines: 0 };
-    writeMirrorLoad(handle, { ...load, recordVersion: 4 });
-    expect(await indexesTextSearch(store)).toBe(false);
-    writeMirrorLoad(handle, { ...load, recordVersion: 5 });
-    expect(await indexesTextSearch(store)).toBe(true);
-    writeMirrorLoad(handle, { ...load, recordVersion: 6 });
-    expect(await indexesTextSearch(store)).toBe(true);
   });
 });

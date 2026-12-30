@@ -595,6 +595,8 @@ function toRows(records: MirrorRecord[], generation: number, options: IngestOpti
     code: record.code,
     popularity_key: record.popularityKey,
     unique_scans_n: record.uniqueScansN,
+    nutriscore_score_opposite: record.nutriscoreScoreOpposite,
+    ecoscore_score_fr: record.ecoscoreScoreFr,
     created_t: record.createdT,
     last_modified_t: record.lastModifiedT,
     generation,

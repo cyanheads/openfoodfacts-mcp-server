@@ -3,8 +3,7 @@
  * @fileoverview mirror:init — full load of the Open Food Facts export into the store at
  * `OFF_MIRROR_PATH`, then the deltas published since. Re-running after an interrupt resumes the
  * download and the ingest where they stopped; running it on a completed store reloads it, deleting
- * products the new export no longer lists. On the 4.9M-product export it peaks at about 27 GB on
- * disk while the download sits beside the store, and leaves a store of about 14.3 GB.
+ * products the new export no longer lists. The download shares the store's volume until ingested.
  * @module scripts/mirror-init
  */
 

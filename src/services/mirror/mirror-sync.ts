@@ -41,7 +41,9 @@ import {
   openMirrorStore,
   readMirrorLoad,
 } from './mirror-store.js';
-import { TEXT_SEARCH_RECORD_VERSION } from './record-builder.js';
+
+/** Older loads lack product_search values. Build the nutrient indexes after the rewrite. */
+const NUTRIENT_RECORD_VERSION = 5;
 
 /**
  * Full loads are repeated this often: deltas select records by `last_modified_t`, so they never
@@ -140,7 +142,7 @@ export async function runMirrorSync(options: MirrorSyncOptions): Promise<MirrorS
        * Nutrient indexes too, but only over a load that filled `product_search`: on an older store
        * they would be maintained through its record-version reload, which builds them as it ends.
        */
-      if (load !== undefined && load.recordVersion >= TEXT_SEARCH_RECORD_VERSION) {
+      if (load !== undefined && load.recordVersion >= NUTRIENT_RECORD_VERSION) {
         const built = await ensureNutrientIndexes(handle);
         if (built.length > 0) options.log.info?.('Built the nutrient indexes.', { indexes: built });
       }

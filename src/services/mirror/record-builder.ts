@@ -25,6 +25,7 @@
  * @module services/mirror/record-builder
  */
 
+import { greenScoreData } from '@/services/openfoodfacts/green-score.js';
 import {
   defaultUnitForNid,
   holdsOnlyPreparedFigures,
@@ -42,62 +43,8 @@ import {
 import { brandKey } from '@/services/taxonomy/brand-keys.js';
 import { searchNames } from './search-names.js';
 
-/** Bumped whenever the projection or tag set changes; the store re-ingests every row stamped with an older version. */
-export const MIRROR_RECORD_VERSION = 8;
-
-/**
- * The record version that added each doc field a version-1 row lacks: 2 added `generic_name` and
- * `nutrient_levels`; 3 added `lang`, `ingredients_text_languages`, `nutriscore_score`,
- * `ecoscore_score`, `image_ingredients_url`, and `image_nutrition_url`; 6 added the NOVA markers.
- * Version 8 added the Nutri-Score breakdown and the two data-quality severity lists.
- * Two fields an older row holds without a part a later version added count from that version:
- * `ingredients`, whose parsed shares came at 6, and `nutriments`, whose modifiers came at 7.
- */
-const FIELD_SINCE: ReadonlyMap<string, number> = new Map([
-  ['generic_name', 2],
-  ['nutrient_levels', 2],
-  ['lang', 3],
-  ['ingredients_text_languages', 3],
-  ['nutriscore_score', 3],
-  ['ecoscore_score', 3],
-  ['image_ingredients_url', 3],
-  ['image_nutrition_url', 3],
-  ['nova_groups_markers', 6],
-  ['ingredients', 6],
-  ['nutriments', 7],
-  ['stores_tags', 8],
-  ['emb_codes_tags', 8],
-  ['nutriscore_data', 8],
-  ['data_quality_errors_tags', 8],
-  ['data_quality_warnings_tags', 8],
-]);
-
-/** What an older row's modifiers are named as when unread: the row keeps its figures. */
-export const UNREAD_MODIFIERS = 'nutriments.modifiers';
-
-/** The part an older row lacks of a field it holds, under the name a caller reads it by. */
-const ADDED_PARTS: ReadonlyMap<string, string> = new Map([
-  ['ingredients', 'ingredients[].percent'],
-  ['nutriments', UNREAD_MODIFIERS],
-]);
-
-/**
- * Which of `fields` a row stamped `recordVersion` lacks, in the order given: each one a later
- * version added, or the part of it one did (`ADDED_PARTS`). A row would answer a read of them with
- * the fields missing, or with an estimate that reads as a plain figure, so that read tries them
- * live until a reload rewrites the row. A field no version added beyond the first, or one the doc
- * never holds, is never listed.
- */
-export function fieldsNewerThan(recordVersion: number, fields: Iterable<string>): string[] {
-  const missing: string[] = [];
-  for (const field of fields) {
-    const since = FIELD_SINCE.get(field);
-    if (since !== undefined && since > recordVersion) {
-      missing.push(ADDED_PARTS.get(field) ?? field);
-    }
-  }
-  return missing;
-}
+/** A change to the projection or tag set requires a full reload. */
+export const MIRROR_RECORD_VERSION = 9;
 
 export interface MirrorRecord {
   /** Barcode normalized as Product Opener's normalize_code_zeroes does. The primary key. */
@@ -107,22 +54,23 @@ export interface MirrorRecord {
    * What GET /api/v2/product/{code}?fields=<every field the service requests> returns under `product`,
    * covering the union of the product-read, compare, and v2-search `fields` lists the service sends.
    * Plus `_input_sets` (the record's nutrition.input_sets, upgraded for pre-1003 records) only when the
-   * projected `nutriments` hold `_prepared` figures and no as-sold one. JSON-serializable. A field
-   * added to or changed after version 1 is in `FIELD_SINCE` with the version that did it.
+   * projected `nutriments` hold `_prepared` figures and no as-sold one. JSON-serializable.
    */
   doc: Record<string, unknown>;
+  /** France's points drive the sort even though the document holds the world score. */
+  ecoscoreScoreFr: number | null;
   lastModifiedT: number | null;
   /**
    * Language-specific terms from the product and generic names, or `null` when there are none.
-   * Searchable after a full load at `NAMES_AND_ORIGINS_RECORD_VERSION`.
    */
   names: string | null;
   /**
    * Each `nutrient_filters` nutrient's per-100 value in the projected `nutriments`, keyed by
-   * `indexedNutrientKey`; `null` where the doc holds no number for it. From
-   * `TEXT_SEARCH_RECORD_VERSION`.
+   * `indexedNutrientKey`; `null` where the doc holds no number for it.
    */
   nutrients: Record<IndexedNutrientKey, number | null>;
+  /** Negated so a descending walk with missing values last ranks lower scores first. */
+  nutriscoreScoreOpposite: number | null;
   popularityKey: number | null;
   /** Indexed tag keys, each built with `mirrorTagKey(facet, storedTag)`. Deduplicated. */
   tags: string[];
@@ -135,11 +83,7 @@ export interface MirrorRecord {
  * the allergen vocabulary) is its own facet, and NOVA, Nutri-Score, and Green-Score are the
  * `nova_groups`, `nutrition_grades`, and `environmental_score` tag fields the tag path filters on.
  * Green-Score reads `environmental_score_tags`, the field `/api/v2/search` filters on, not the
- * `ecoscore_tags` copy an older record may hold alone; rows carry it from
- * `GREEN_SCORE_RECORD_VERSION`. `states` indexes one value of `states_tags`,
- * `INGREDIENTS_COMPLETED_STATE`, from `TEXT_SEARCH_RECORD_VERSION`. Ingredient origins are
- * indexed from `NAMES_AND_ORIGINS_RECORD_VERSION`, stores and packager codes from
- * `STORE_AND_PACKAGER_RECORD_VERSION`.
+ * `ecoscore_tags` copy an older record may hold alone. `states` indexes only `INGREDIENTS_COMPLETED_STATE`.
  */
 export const MIRROR_TAG_FACETS = [
   'categories',
@@ -165,33 +109,6 @@ export const MIRROR_TAG_FACETS = [
  * state, so the rest of a record's states stay out of the index.
  */
 export const INGREDIENTS_COMPLETED_STATE = 'en:ingredients-completed';
-
-/**
- * The record version from which rows carry the `environmental_score` facet. A row built earlier
- * has no Green-Score tag, and only a full load rewrites every row, so a store serves a Green-Score
- * search only once a full load built at this version or later has completed.
- */
-export const GREEN_SCORE_RECORD_VERSION = 2;
-
-/**
- * The record version from which rows key each brand by its slug rather than its stored spelling. A
- * row built earlier holds a brand typed into a schema 1004 record under that typed text, which no
- * brand key matches, so a store serves a brand search only once a full load built at this version
- * or later has completed.
- */
-export const BRAND_KEY_RECORD_VERSION = 4;
-
-/**
- * The first full load that supports nutrient constraints and the `states` facet. These remain
- * usable while a version-5 store replaces its original language-independent name index.
- */
-export const TEXT_SEARCH_RECORD_VERSION = 5;
-
-/** Both language-specific name terms and origin keys require a full load at this version. */
-export const NAMES_AND_ORIGINS_RECORD_VERSION = 6;
-
-/** Both provenance filters need complete postings across the loaded export. */
-export const STORE_AND_PACKAGER_RECORD_VERSION = 8;
 
 const TAG_FACETS: ReadonlySet<string> = new Set(MIRROR_TAG_FACETS);
 
@@ -474,21 +391,25 @@ function v2Tags(p: Raw, field: string, from: number): unknown {
  * localization to the request country: the `ecoscore_grade` and `ecoscore_score` a v2 read returns.
  * The export stores France's score (`01723380`: 46) where a world read localizes to 35.
  */
-function v2Ecoscore(p: Raw, from: number): { grade: unknown; score: unknown } {
+function v2Ecoscore(p: Raw, from: number) {
   // convert_schema_999_to_1000_rename_ecoscore_fields_to_environmental_score: environmental wins.
   const field = (subfield: 'data' | 'grade' | 'score') =>
     from < 1000
       ? (p[`environmental_score_${subfield}`] ?? p[`ecoscore_${subfield}`])
       : p[`environmental_score_${subfield}`];
   const data = field('data');
+  const frenchScore = field('score');
+  const breakdown = isRecord(data) && data.status === 'known' ? greenScoreData(data) : undefined;
   // localize_environmental_score: world.openfoodfacts.org requests carry cc "world".
   if (isRecord(data) && isRecord(data.scores) && defined(data.scores.world)) {
     return {
       grade: isRecord(data.grades) ? data.grades.world : undefined,
       score: data.scores.world,
+      frenchScore,
+      breakdown,
     };
   }
-  return { grade: field('grade'), score: field('score') };
+  return { grade: field('grade'), score: frenchScore, frenchScore, breakdown };
 }
 
 /** Ingredient keys the tools read. */
@@ -1302,11 +1223,16 @@ export function buildMirrorRecord(p: unknown): MirrorRecord | null {
   set('nutriscore_grade', p.nutriscore_grade);
   set('nutriscore_score', withPerlNumbers(p.nutriscore_score));
   set('nutriscore_data', withPerlNumbers(p.nutriscore_data));
+  set('nutriscore_version', p.nutriscore_version);
+  set('nutriscore_2021_tags', p.nutriscore_2021_tags);
   set('nova_group', p.nova_group);
   set('nova_groups_markers', p.nova_groups_markers);
   const ecoscore = v2Ecoscore(p, from);
   set('ecoscore_grade', ecoscore.grade);
   set('ecoscore_score', withPerlNumbers(ecoscore.score));
+  set('ecoscore_data', withPerlNumbers(ecoscore.breakdown));
+  set('packagings', withPerlNumbers(p.packagings));
+  set('packagings_complete', p.packagings_complete);
   // Stored as computed: the v2 read copies it through every schema downgrade unchanged.
   set('nutrient_levels', p.nutrient_levels);
   set('nutriments', nutriments);
@@ -1343,7 +1269,7 @@ export function buildMirrorRecord(p: unknown): MirrorRecord | null {
   set('data_quality_tags', p.data_quality_tags);
   set('data_quality_errors_tags', p.data_quality_errors_tags);
   set('data_quality_warnings_tags', p.data_quality_warnings_tags);
-  // The active export normally omits withdrawn products. Never force an older row live for this mark.
+  // The active export normally omits withdrawn products.
   if (p.obsolete === 'on' || p.obsolete === true) {
     set('obsolete', p.obsolete);
     set('obsolete_since_date', p.obsolete_since_date);
@@ -1364,8 +1290,11 @@ export function buildMirrorRecord(p: unknown): MirrorRecord | null {
     }
   }
 
+  const nutriscore = numberOrNull(p.nutriscore_score);
   return {
     code: normalizeCodeZeroes(code),
+    nutriscoreScoreOpposite: nutriscore === null ? null : -nutriscore,
+    ecoscoreScoreFr: numberOrNull(ecoscore.frenchScore),
     popularityKey: numberOrNull(p.popularity_key),
     uniqueScansN: numberOrNull(p.unique_scans_n),
     createdT: numberOrNull(p.created_t),

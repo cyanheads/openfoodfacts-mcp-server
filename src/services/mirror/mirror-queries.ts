@@ -74,6 +74,8 @@ const SORT_KEY_COLUMNS = {
   unique_scans_n: 'unique_scans_n',
   created_t: 'created_t',
   last_modified_t: 'last_modified_t',
+  nutriscore_score: 'nutriscore_score_opposite',
+  ecoscore_score: 'ecoscore_score_fr',
 } as const satisfies Record<MirrorSortKey, SortColumn>;
 
 /**
@@ -94,10 +96,7 @@ const MATCH_COST = { indexed: 1.5, row: 10 } as const;
  */
 const POSTINGS_PER_SEEK = 5;
 
-/**
- * A search by tag filters, and optionally by a text match and nutrient constraints. A store serves
- * nutrients and states from record version 5, names and origins from version 6, stores and packagers from version 8.
- */
+/** Tag filters, optionally combined with a text match and nutrient constraints. */
 export interface MirrorTagSearch {
   /** Filters a product must match none of. */
   exclude: readonly MirrorTagFilter[];
@@ -123,16 +122,6 @@ export interface MirrorTagPage {
   docs: MirrorDoc[];
   /** Every product the filters match, exact. */
   total: number;
-}
-
-/**
- * A product row as a barcode lookup reads it: its doc, dated from the row (`datedDoc`), and the
- * `MIRROR_RECORD_VERSION` the row was built with, which a reload in progress leaves older on the
- * rows it has not yet rewritten.
- */
-export interface StoredProduct {
-  doc: MirrorDoc;
-  recordVersion: number;
 }
 
 /** A product row's document and date columns, as both reads select them. */
@@ -163,7 +152,7 @@ function datedDoc(row: DatedRow): MirrorDoc {
 export async function getByCodes(
   store: MirrorReader,
   codes: readonly string[],
-): Promise<Map<string, StoredProduct>> {
+): Promise<Map<string, MirrorDoc>> {
   const keys = new Map<string, string>();
   for (const code of codes) {
     const key = barcodeLookupKey(code);
@@ -173,16 +162,13 @@ export async function getByCodes(
   const handle = await store.raw();
   const stored = new Map(
     handle
-      .prepare<DatedRow & { code: string; record_version: number }>(
-        'SELECT code, doc, record_version, created_t, last_modified_t FROM products WHERE code IN (SELECT value FROM json_each(?))',
+      .prepare<DatedRow & { code: string }>(
+        'SELECT code, doc, created_t, last_modified_t FROM products WHERE code IN (SELECT value FROM json_each(?))',
       )
       .all(JSON.stringify([...new Set(keys.values())]))
-      .map((row): [string, StoredProduct] => [
-        row.code,
-        { doc: datedDoc(row), recordVersion: row.record_version },
-      ]),
+      .map((row): [string, MirrorDoc] => [row.code, datedDoc(row)]),
   );
-  const found = new Map<string, StoredProduct>();
+  const found = new Map<string, MirrorDoc>();
   for (const [code, key] of keys) {
     const product = stored.get(key);
     if (product !== undefined) found.set(code, product);
@@ -193,7 +179,7 @@ export async function getByCodes(
 /**
  * Serves one page of a search: products matching every `include` filter (a list: any of its
  * values), no `exclude` filter (a list: none of its values), the `text` match, and every
- * `nutrients` bound, ordered by `sortBy` descending,
+ * `nutrients` bound, ordered by the stored key descending (Nutri-Score is stored negated),
  * products lacking it last as a live search places them, `code` ascending breaking ties.
  * `total` is exact and every page is servable; a page past the last returns no products and the
  * same total. An include none of whose values a stored product carries matches nothing, so the

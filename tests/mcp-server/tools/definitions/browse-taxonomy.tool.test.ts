@@ -151,6 +151,280 @@ describe('off_browse_taxonomy', () => {
     vi.restoreAllMocks();
   });
 
+  it('keeps additive links and classes beside an empty evaluation', async () => {
+    global.fetch = vi.fn(async (input: unknown) =>
+      new URL(String(input)).pathname === '/autocomplete'
+        ? mockResponse({ options: [{ id: 'en:e172', text: 'E172' }] })
+        : mockResponse({
+            'en:e172': {
+              name: { en: 'E172 - Iron oxides and iron hydroxides' },
+              children: ['en:e172i', 'en:e172ii', 'en:e172iii'],
+              additives_classes: { en: 'en:colour' },
+              efsa_evaluation: { en: '' },
+            },
+          }),
+    );
+    const result = await runToolContract(offBrowseTaxonomyTool, {
+      facet: 'additives',
+      search: 'e172',
+      details: true,
+    });
+    expect(result.structuredContent).toMatchObject({
+      tags: [
+        {
+          id: 'en:e172',
+          children: ['en:e172i', 'en:e172ii', 'en:e172iii'],
+          additive_classes: ['en:colour'],
+        },
+      ],
+    });
+    expect(result.structuredContent).not.toHaveProperty('tags.0.efsa_evaluation');
+    const text = contractText(result);
+    expect(text).toContain('en:e172iii');
+    expect(text).toContain('en:colour');
+    expect(text).not.toContain('details unread');
+  });
+
+  it('omits missing English metadata and names malformed details', async () => {
+    const options = ['en:e172i', 'en:e172ii'].map((id) => ({ id, text: id.slice(3) }));
+    global.fetch = vi.fn(async (input: unknown) =>
+      new URL(String(input)).pathname === '/autocomplete'
+        ? mockResponse({ options })
+        : mockResponse({
+            'en:e172i': {
+              name: {},
+              parents: ['en:e172'],
+              additives_classes: { en: '  ' },
+              efsa_evaluation: { fr: 'Évaluation' },
+              efsa_evaluation_overexposure_risk: null,
+            },
+            'en:e172ii': { name: {}, efsa_evaluation: { en: 42 } },
+          }),
+    );
+    const result = await runToolContract(offBrowseTaxonomyTool, {
+      facet: 'additives',
+      search: 'e172i',
+      details: true,
+    });
+    expect(result.structuredContent).toMatchObject({
+      tags: [{ id: 'en:e172i', parents: ['en:e172'] }, { id: 'en:e172ii' }],
+      notice: 'Tag details unread for en:e172ii.',
+    });
+    expect(result.structuredContent).not.toHaveProperty('tags.0.additive_classes');
+    expect(result.structuredContent).not.toHaveProperty('tags.0.efsa_evaluation');
+    expect(contractText(result)).toContain('Tag details unread for en:e172ii.');
+  });
+
+  it('preserves links without an English name and distinguishes an unknown ID', async () => {
+    global.fetch = vi.fn(async (input: unknown) =>
+      new URL(String(input)).pathname === '/autocomplete'
+        ? mockResponse({
+            options: [
+              { id: 'fr:pates-a-tartiner', text: 'Pâte à tartiner' },
+              { id: 'en:corn', text: 'Pâte test' },
+            ],
+          })
+        : mockResponse({
+            'en:corn': {},
+            'fr:pates-a-tartiner': {
+              name: {},
+              parents: ['en:sweet-spreads'],
+              children: ['en:hazelnut-spreads'],
+            },
+          }),
+    );
+    const result = await runToolContract(offBrowseTaxonomyTool, {
+      facet: 'categories',
+      search: 'pâte',
+      details: true,
+    });
+    expect(result.structuredContent).toMatchObject({
+      tags: [
+        {
+          id: 'fr:pates-a-tartiner',
+          parents: ['en:sweet-spreads'],
+          children: ['en:hazelnut-spreads'],
+        },
+        { id: 'en:corn' },
+      ],
+      notice: 'Tag details unread for en:corn.',
+    });
+    for (const value of [
+      'en:sweet-spreads',
+      'en:hazelnut-spreads',
+      'Tag details unread for en:corn.',
+    ])
+      expect(contractText(result)).toContain(value);
+  });
+
+  it('ranks a unique matched synonym first and pages its alternatives without mixing up display names', async () => {
+    global.fetch = vi.fn(async (input: unknown) => {
+      const params = new URL(String(input)).searchParams;
+      return mockResponse({
+        options: params.has('langs')
+          ? [
+              {
+                id: 'en:caramel-spreads',
+                text: 'Pâte à tartiner au caramel',
+                name: 'Caramel spreads',
+              },
+              { id: 'fr:pates-a-tartiner', text: 'Pâte à tartiner', name: '' },
+            ]
+          : asksKnownTerm(input)
+            ? [{ id: 'en:skyrs', text: 'Skyr' }]
+            : [],
+      });
+    });
+    for (const [offset, name] of ['Pâte à tartiner', 'Caramel spreads'].entries()) {
+      const result = await runToolContract(offBrowseTaxonomyTool, {
+        facet: 'categories',
+        search: 'pâte à tartiner',
+        limit: 1,
+        offset,
+      });
+      expect(result.structuredContent).toMatchObject({ matched: 2, tags: [{ name }] });
+      expect(contractText(result)).toContain(name);
+    }
+    expect(fetchedUrl(2).searchParams.get('langs')).toMatch(/^en,fr,/);
+  });
+
+  it('uses unique matching IDs for confirmation and discloses competing translations', async () => {
+    global.fetch = vi.fn(async (input: unknown) => {
+      const params = new URL(String(input)).searchParams;
+      const options = [
+        { id: 'en:potato', text: 'batata' },
+        { id: 'en:sweet-potato', text: 'Batata' },
+      ];
+      return mockResponse({
+        options: params.has('langs')
+          ? [...options, options[0]]
+          : asksKnownTerm(input)
+            ? [{ id: 'en:inulin', text: 'inulin' }]
+            : [],
+      });
+    });
+    expect(await getTaxonomyService().canonicalizeTag('ingredients', 'batata', ctx)).toEqual({
+      value: 'en:batata',
+      resolution: 'normalized',
+      reason: 'no_match',
+      candidates: ['en:potato', 'en:sweet-potato'],
+    });
+    const result = await runToolContract(offBrowseTaxonomyTool, {
+      facet: 'ingredients',
+      search: 'batata',
+      limit: 1,
+    });
+    expect(result.structuredContent).toMatchObject({
+      matched: 2,
+      notice: expect.stringContaining('en:potato, en:sweet-potato'),
+    });
+    expect(contractText(result)).toContain('en:potato, en:sweet-potato');
+  });
+
+  it('adds one detail read per page, preserving offsets, caps and sparse evaluations', async () => {
+    const options = Array.from({ length: 201 }, (_, i) => ({
+      id: `en:zork-${i}`,
+      text: `Zork ${i}`,
+    }));
+    global.fetch = vi.fn(async (input: unknown) => {
+      const url = new URL(String(input));
+      if (url.pathname === '/autocomplete') return mockResponse({ options });
+      const ids = url.searchParams.get('tags')?.split(',') ?? [];
+      return mockResponse(
+        Object.fromEntries(
+          ids.reverse().map((id) => [
+            id,
+            {
+              name: { en: id },
+              additives_classes: { en: 'en:carrier, en:emulsifier' },
+              ...(id === 'en:zork-0' && {
+                efsa_evaluation_overexposure_risk: { en: 'en:high' },
+                efsa_evaluation: { en: 'Title *here*' },
+              }),
+            },
+          ]),
+        ),
+      );
+    });
+    for (const offset of [0, 100, 200, 201]) {
+      const result = await runToolContract(offBrowseTaxonomyTool, {
+        facet: 'additives',
+        search: 'zork',
+        details: true,
+        limit: 101,
+        offset,
+      });
+      expect(result.structuredContent).toMatchObject({
+        matched: 201,
+        notice: expect.stringContaining('served at limit 100'),
+      });
+      if (offset < 200)
+        expect(result.structuredContent).toMatchObject({ next_offset: offset + 100, cap: 100 });
+      else expect(result.structuredContent).not.toHaveProperty('next_offset');
+      const text = contractText(result);
+      if (offset === 201) expect(text).toContain('past the end');
+      else {
+        expect(text).toContain(`en:zork-${offset}`);
+        expect(text).toContain('en:emulsifier');
+      }
+      if (offset === 0) {
+        expect(result.structuredContent).toMatchObject({
+          tags: expect.arrayContaining([
+            {
+              id: 'en:zork-0',
+              name: 'Zork 0',
+              additive_classes: ['en:carrier', 'en:emulsifier'],
+              efsa_overexposure_risk: 'en:high',
+              efsa_evaluation: 'Title *here*',
+            },
+          ]),
+        });
+        expect(text).toContain('en:high');
+        expect(text).toContain('Title \\*here\\*');
+      } else expect(text).not.toContain('en:high');
+    }
+    expect(global.fetch).toHaveBeenCalledTimes(7);
+    expect(fetchedUrl(3).searchParams.get('tags')?.split(',')).toEqual(
+      options.slice(100, 200).map((x) => x.id),
+    );
+  });
+
+  it('keeps the sample when detail reads fail and skips closed facets', async () => {
+    global.fetch = vi.fn(async () => mockResponse({}, 400));
+    const result = await runToolContract(offBrowseTaxonomyTool, {
+      facet: 'categories',
+      limit: 1,
+      details: true,
+    });
+    expect(result.structuredContent).toMatchObject({
+      tags: [{ id: 'en:beverages' }],
+      notice: expect.stringContaining('Tag details unread'),
+    });
+    expect(contractText(result)).toContain('Tag details unread');
+    await runToolContract(offBrowseTaxonomyTool, { facet: 'nova_groups', details: true });
+    expect(global.fetch).toHaveBeenCalledOnce();
+  });
+
+  it('discloses a multilingual lookup refused after an English miss', async () => {
+    config.rateLimitTaxonomy = 2;
+    try {
+      initOpenFoodFactsService();
+      initTaxonomyService();
+      const result = await runToolContract(offBrowseTaxonomyTool, {
+        facet: 'ingredients',
+        search: 'pain',
+      });
+      expect(global.fetch).toHaveBeenCalledTimes(2);
+      expect(contractText(result)).not.toContain('nothing was sent');
+      expect(result.structuredContent).toMatchObject({
+        notice: expect.stringContaining('multilingual'),
+      });
+      expect(result.structuredContent).not.toHaveProperty('matched');
+    } finally {
+      config.rateLimitTaxonomy = 100;
+    }
+  });
+
   it('resolves a prefix only through origins autocomplete, on both surfaces', async () => {
     stubAutocomplete([{ id: 'en:sicily', text: 'Sicily' }]);
     const result = await runToolContract(offBrowseTaxonomyTool, {
@@ -321,7 +595,15 @@ describe('off_browse_taxonomy', () => {
     // tags[].products was described as an approximate product count, yet neither the live
     // suggester, the offline sample, nor the fixed vocabularies carries one.
     const tagShape = offBrowseTaxonomyTool.output.shape.tags.element.shape;
-    expect(Object.keys(tagShape)).toEqual(['id', 'name']);
+    expect(Object.keys(tagShape)).toEqual([
+      'id',
+      'name',
+      'parents',
+      'children',
+      'additive_classes',
+      'efsa_overexposure_risk',
+      'efsa_evaluation',
+    ]);
 
     stubAutocomplete([{ id: 'en:hummus', text: 'Hummus' }]);
     const result = offBrowseTaxonomyTool.output.parse(
@@ -2002,6 +2284,18 @@ describe('off_browse_taxonomy', () => {
       });
       afterEach(() => {
         config.clampLimits = true;
+      });
+
+      it('refuses a detailed page over 100 before lookup', async () => {
+        const result = await runToolContract(offBrowseTaxonomyTool, {
+          facet: 'ingredients',
+          search: 'oil',
+          limit: 101,
+          details: true,
+        });
+        expect(result.isError).toBe(true);
+        expect(contractText(result)).toContain('100 or less');
+        expect(global.fetch).not.toHaveBeenCalled();
       });
 
       it('advertises 2000 as the maximum', () => {

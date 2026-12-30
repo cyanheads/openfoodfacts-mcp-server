@@ -22,6 +22,7 @@ import {
   runToolContract,
 } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { details } from '../../fixtures/product-details.js';
 
 /** `OFF_MIRROR_PATH` as the mocked config reads it: unset unless a mirror test points it at a store. */
 const mirrorConfig = vi.hoisted(() => ({ mirrorPath: undefined as string | undefined }));
@@ -58,14 +59,12 @@ import {
   openMirrorStore,
 } from '@/services/mirror/mirror-store.js';
 import {
-  BRAND_KEY_RECORD_VERSION,
   buildMirrorRecord,
   MIRROR_RECORD_VERSION,
   normalizeCodeZeroes,
 } from '@/services/mirror/record-builder.js';
 import {
   buildTextSearchQuery,
-  getOpenFoodFactsService,
   initOpenFoodFactsService,
   OpenFoodFactsService,
   type ProductRead,
@@ -107,8 +106,10 @@ const SEARCH_FIELD_LIST = [
   'brands',
   'quantity',
   'nutriscore_grade',
+  'nutriscore_score',
   'nova_group',
   'ecoscore_grade',
+  'ecoscore_score',
   'categories_tags',
   'completeness',
   'obsolete',
@@ -134,8 +135,10 @@ const TEXT_FIELD_LIST = [
   'brands',
   'quantity',
   'nutriscore_grade',
+  'nutriscore_score',
   'nova_group',
   'environmental_score_grade',
+  'environmental_score_score',
   'categories',
   'completeness',
   'obsolete',
@@ -910,7 +913,38 @@ describe('OpenFoodFactsService', () => {
       expect(sentRequest().body?.sort_by).toBe('-popularity_key');
     });
 
-    it('sends every sort_by value on the text path, none skipped or special-cased', async () => {
+    it.each([
+      ['nutriscore_score', 'nutriscore_score', 'nutriscore_score'],
+      ['ecoscore_score', 'environmental_score_score', '-environmental_score_score'],
+    ] as const)(
+      'requests best-first %s on the two upstream paths',
+      async (sort_by, live, index) => {
+        const row = { code: '3263852237216', nutriscore_score: -3 };
+        global.fetch = vi.fn().mockResolvedValue(
+          mockResponse({
+            count: 1,
+            page: 1,
+            page_size: 20,
+            page_count: 1,
+            is_count_exact: true,
+            products: [{ ...row, ecoscore_score: 54 }],
+            hits: [{ ...row, environmental_score_score: 67 }],
+          }),
+        );
+        const tags = served(
+          await svc.searchProducts({ categories_tag: 'en:spreads', sort_by }, createMockContext()),
+        );
+        expect(new URL(sentRequest().url).searchParams.get('sort_by')).toBe(live);
+        expect(tags.products).toEqual([{ ...row, ecoscore_score: 54 }]);
+        const text = served(
+          await svc.searchProducts({ query: 'spread', sort_by }, createMockContext()),
+        );
+        expect(sentRequest(1).body?.sort_by).toBe(index);
+        expect(text.products).toEqual([{ ...row, ecoscore_score: 67 }]);
+      },
+    );
+
+    it('sends every scan and date sort with the descending prefix on the text path', async () => {
       const values = ['last_modified_t', 'unique_scans_n', 'created_t', 'popularity_key'] as const;
 
       for (const value of values) {
@@ -5699,10 +5733,11 @@ describe('OpenFoodFactsService', () => {
         expect(error.data?.retryable).toBe(false);
         expect(error.data?.recovery?.hint).toContain('off_browse_taxonomy');
         expect(error.message).toContain('en:nutz');
-        // The empty answer, then the known-present check that settles it as a miss.
+        // The English answer, known-present check, then multilingual fallback.
         expect(requestLog()).toEqual([
           'autocomplete:allergens:nutz',
           'autocomplete:allergens:kiwi',
+          'autocomplete:allergens:nutz',
         ]);
       });
 
@@ -5715,6 +5750,7 @@ describe('OpenFoodFactsService', () => {
         expect(requestLog()).toEqual([
           'autocomplete:allergens:Nutz',
           'autocomplete:allergens:kiwi',
+          'autocomplete:allergens:Nutz',
         ]);
       });
 
@@ -5941,8 +5977,8 @@ describe('OpenFoodFactsService', () => {
             ingredients_tag: 'oats',
           });
 
-          // The lookup and its known-present check, then the search.
-          expect(sentQ(2)).toBe('ingredients_tags:"en:oats" -obsolete:true');
+          // English, known-present check and multilingual fallback precede the search.
+          expect(sentQ(3)).toBe('ingredients_tags:"en:oats" -obsolete:true');
           expect((result.structuredContent as { notice?: string }).notice).toContain(
             'ingredient="oats" was sent as "en:oats" (no matching Open Food Facts tag was found)',
           );
@@ -8228,10 +8264,13 @@ describe('OpenFoodFactsService', () => {
       'nutriscore_grade',
       'nutriscore_score',
       'nutriscore_data',
+      'nutriscore_version',
+      'nutriscore_2021_tags',
       'nova_group',
       'nova_groups_markers',
       'ecoscore_grade',
       'ecoscore_score',
+      'ecoscore_data',
       'nutrient_levels',
       'nutriments',
       'serving_size',
@@ -8240,6 +8279,8 @@ describe('OpenFoodFactsService', () => {
       'categories_tags',
       'labels_tags',
       'packaging_tags',
+      'packagings',
+      'packagings_complete',
       'origins_tags',
       'stores_tags',
       'emb_codes_tags',
@@ -8305,6 +8346,8 @@ describe('OpenFoodFactsService', () => {
               code: record.code,
               popularity_key: record.popularityKey,
               unique_scans_n: record.uniqueScansN,
+              nutriscore_score_opposite: record.nutriscoreScoreOpposite,
+              ecoscore_score_fr: record.ecoscoreScoreFr,
               created_t: record.createdT,
               last_modified_t: record.lastModifiedT,
               generation: 1,
@@ -8362,7 +8405,9 @@ describe('OpenFoodFactsService', () => {
         if (fixture && api === 'v2') {
           const fields = new Set(url.searchParams.get('fields')?.split(','));
           const product = Object.fromEntries(
-            Object.entries(fixture.live.product).filter(([field]) => fields.has(field)),
+            Object.entries({ ...fixture.live.product, ...details[fixture.code] }).filter(
+              ([field]) => fields.has(field),
+            ),
           );
           return mockResponse({ ...fixture.live, product });
         }
@@ -9346,12 +9391,8 @@ describe('OpenFoodFactsService', () => {
         expect(global.fetch).not.toHaveBeenCalled();
       });
 
-      it('finds a brand under the keys off_search_products sends for "Nutella", once a full load keyed brands', async () => {
-        await writeMirror(CORPUS, {
-          sql: [
-            `INSERT INTO mirror_load(id, generation, loaded_at, record_version) VALUES (1, 1, '2026-11-01T06:00:00.000Z', ${BRAND_KEY_RECORD_VERSION})`,
-          ],
-        });
+      it('finds a brand under the keys off_search_products sends for "Nutella"', async () => {
+        await writeMirror(CORPUS);
         const ctx = createMockContext();
         const keys = await svc.mirrorHeldBrand(brandKeys('Nutella'), ctx);
 
@@ -9390,20 +9431,25 @@ describe('OpenFoodFactsService', () => {
           },
         ],
         ['an ingredient filter (#88)', { labels_tag: 'en:organic', ingredients_tag: 'en:oat' }],
-      ])(
-        'reads a search carrying %s from the text index, whatever tags_confirmed says',
-        async (_label, params) => {
-          await writeMirror([mirrorFixture(OATS).line]);
-          global.fetch = vi.fn().mockResolvedValue(mockResponse(TEXT_SEARCH_HITS));
+      ])('routes %s by tag confirmation and what the mirror indexes', async (_label, params) => {
+        await writeMirror([mirrorFixture(OATS).line]);
+        global.fetch = vi.fn().mockImplementation(() => mockResponse(TEXT_SEARCH_HITS));
 
-          const outcome = served(
-            await svc.searchProducts({ ...params, tags_confirmed: true }, createMockContext()),
-          );
-
-          expect(outcome.source).toBe('off_api');
+        const confirmed = served(
+          await svc.searchProducts({ ...params, tags_confirmed: true }, createMockContext()),
+        );
+        if (params.ingredients_tag) {
+          expect(confirmed.source).toBe('off_api');
           expect(sentRequest().url).toBe(TEXT_SEARCH_URL);
-        },
-      );
+        } else {
+          expect(confirmed.source).toBe('off_mirror');
+          expect(global.fetch).not.toHaveBeenCalled();
+        }
+
+        const unconfirmed = served(await svc.searchProducts(params, createMockContext()));
+        expect(unconfirmed.source).toBe('off_api');
+        expect(sentRequest().url).toBe(TEXT_SEARCH_URL);
+      });
 
       /** A store whose first full load has stored rows and is still running. */
       const writeRunningFirstLoad = () =>
@@ -9495,7 +9541,7 @@ describe('OpenFoodFactsService', () => {
       });
     });
 
-    describe('grade filters and the Green-Score gate (#85)', () => {
+    describe('grade filters (#85)', () => {
       /** A synthetic schema 1004 export line with the given grade fields. */
       function gradedLine(code: string, popularity: number, fields: Line): Line {
         return {
@@ -9540,7 +9586,7 @@ describe('OpenFoodFactsService', () => {
       const loadAt = (version: number) =>
         `INSERT INTO mirror_load(id, generation, loaded_at, record_version) VALUES (1, 1, '2026-11-01T06:00:00.000Z', ${version})`;
 
-      /** The stores whose last completed full load does not index Green-Score. */
+      /** A ready store can serve its postings throughout a reload. */
       const OLDER_LOADS: [string, Parameters<typeof writeMirror>[1]][] = [
         ['no full load recorded', {}],
         ['a load built at record version 1', { sql: [loadAt(1)], recordVersion: 1 }],
@@ -9554,27 +9600,6 @@ describe('OpenFoodFactsService', () => {
 
       beforeEach(() => {
         vi.mocked(searchByTags).mockClear();
-      });
-
-      it.each<[string, () => Promise<void>, boolean]>([
-        ['no mirror configured', async () => undefined, false],
-        ...OLDER_LOADS.map(([label, options]): [string, () => Promise<void>, boolean] => [
-          label,
-          () => writeMirror(CORPUS, options),
-          false,
-        ]),
-        [
-          'a version-2 load on a store not ready to serve',
-          () => writeMirror(CORPUS, { sql: [loadAt(2)], firstLoadRunning: true }),
-          false,
-        ],
-        ['a load built at record version 2', () => writeMirror(CORPUS, { sql: [loadAt(2)] }), true],
-        ['a load built at record version 3', () => writeMirror(CORPUS, { sql: [loadAt(3)] }), true],
-      ])('answers mirrorIndexesGreenScore for %s', async (_label, build, expected) => {
-        await build();
-        forbidFetch();
-
-        await expect(svc.mirrorIndexesGreenScore(createMockContext())).resolves.toBe(expected);
       });
 
       it('serves a Green-Score search from a store whose last full load indexed it, by the grade filed for France', async () => {
@@ -9615,46 +9640,19 @@ describe('OpenFoodFactsService', () => {
         expect(nutri.source).toBe('off_mirror');
       });
 
-      it.each(OLDER_LOADS)(
-        'reads a Green-Score search live, running no store search, with %s',
-        async (_label, options) => {
-          await writeMirror(CORPUS, options);
-          global.fetch = vi.fn().mockResolvedValue(mockResponse(TAG_SEARCH_HITS));
-          const ctx = createMockContext();
-
-          const outcome = served(
-            await svc.searchProducts(
-              { ecoscore_grade: ['a', 'a-plus'], page: 3, tags_confirmed: true },
-              ctx,
-            ),
-          );
-
-          expect(outcome.source).toBe('off_api');
-          expect(searchByTags).not.toHaveBeenCalled();
-          expect(global.fetch).toHaveBeenCalledOnce();
-          const url = new URL(sentRequest().url);
-          expect(url.pathname).toBe('/api/v2/search');
-          expect(url.searchParams.get('environmental_score_tags')).toBe('a|a-plus');
-          expect(warnings(ctx)).toEqual([]);
-        },
-      );
-
-      it.each(OLDER_LOADS)(
-        'refuses a Green-Score page past 10, and past the window, by the live bound with %s',
-        async (_label, options) => {
-          await writeMirror(CORPUS, options);
-          forbidFetch();
-          const ctx = createMockContext();
-
-          for (const paging of [{ page: 11 }, { page: 201, page_size: 50 }]) {
-            await expect(
-              svc.searchProducts({ ecoscore_grade: 'a', ...paging, tags_confirmed: true }, ctx),
-            ).resolves.toEqual({ status: 'page_out_of_range', bound: 'live_max_page' });
-          }
-          expect(searchByTags).not.toHaveBeenCalled();
-          expect(warnings(ctx)).toEqual([]);
-        },
-      );
+      it.each(OLDER_LOADS)('uses the stored Green-Score postings with %s', async (_, options) => {
+        await writeMirror(CORPUS, options);
+        forbidFetch();
+        const filter = { ecoscore_grade: 'a', tags_confirmed: true };
+        const ctx = createMockContext();
+        const page = served(await svc.searchProducts({ ...filter, page: 11 }, ctx));
+        expect(page).toMatchObject({ source: 'off_mirror', count: 2, products: [] });
+        await expect(
+          svc.searchProducts({ ...filter, page: 201, page_size: 50 }, ctx),
+        ).resolves.toEqual({ status: 'page_out_of_range', bound: 'mirror_window' });
+        expect(searchByTags).toHaveBeenCalledOnce();
+        expect(global.fetch).not.toHaveBeenCalled();
+      });
 
       it('refuses a Green-Score page past the window by the window once the store indexes it', async () => {
         await writeMirror(CORPUS, { sql: [loadAt(2)] });
@@ -9743,17 +9741,18 @@ describe('OpenFoodFactsService', () => {
         return vi.mocked(searchByTags).mock.calls.map(([, search]) => search);
       }
 
-      it('declines a confirmed origin on a mixed v5 load even when tool preflight passed', async () => {
+      it('serves a confirmed origin during a mixed reload', async () => {
         await writeMirror(CORPUS, { sql: [loadAt(5)], recordVersion: 6 });
         forbidFetch();
         const search = { ...HUMMUS, origins_tag: 'en:italy', page: 11 };
-        expect(await svc.searchProducts(search, createMockContext())).toEqual({
-          status: 'page_out_of_range',
-          bound: 'live_max_page',
+        expect(await svc.searchProducts(search, createMockContext())).toMatchObject({
+          status: 'served',
+          source: 'off_mirror',
+          products: [],
         });
         expect(
           await svc.searchProducts({ ...search, query: 'classic', page: 501 }, createMockContext()),
-        ).toEqual({ status: 'page_out_of_range', bound: 'text_window' });
+        ).toEqual({ status: 'page_out_of_range', bound: 'mirror_window' });
         expect(global.fetch).not.toHaveBeenCalled();
       });
 
@@ -9852,50 +9851,13 @@ describe('OpenFoodFactsService', () => {
         });
       });
 
-      it.each<[string, Parameters<typeof writeMirror>[1], boolean]>([
-        ['no full load recorded', {}, false],
-        ['a load built at record version 4', { sql: [loadAt(4)], recordVersion: 4 }, false],
-        [
-          'a version-4 load whose rows a reload has rewritten part-way at 5',
-          { sql: [loadAt(4)], recordVersion: 5 },
-          false,
-        ],
-        [
-          'a version-5 load on a store not ready to serve',
-          { sql: [loadAt(5)], firstLoadRunning: true },
-          false,
-        ],
-        ['a load built at record version 5', { sql: [loadAt(5)] }, true],
-        [
-          'a version-5 load whose rows a later reload has rewritten part-way',
-          { sql: [loadAt(5)], recordVersion: 4 },
-          true,
-        ],
-      ])('answers mirrorIndexesIngredientsState for %s', async (_label, options, expected) => {
-        await writeMirror(CORPUS, options);
-        forbidFetch();
-
-        await expect(svc.mirrorIndexesIngredientsState(createMockContext())).resolves.toBe(
-          expected,
-        );
-      });
-
-      it('answers mirrorIndexesIngredientsState false with no mirror configured', async () => {
-        forbidFetch();
-
-        await expect(svc.mirrorIndexesIngredientsState(createMockContext())).resolves.toBe(false);
-      });
-
-      describe('on a store whose last full load predates the state', () => {
+      describe('during the first load', () => {
         beforeEach(async () => {
-          await writeMirror(CORPUS, { sql: [loadAt(4)], recordVersion: 4 });
+          await writeMirror(CORPUS, { firstLoadRunning: true });
           vi.mocked(searchByTags).mockClear();
         });
 
-        it('reads the filter live, running no store search, while the same search without it is the store’s', async () => {
-          forbidFetch();
-          const without = served(await svc.searchProducts(HUMMUS, createMockContext()));
-          expect(without.source).toBe('off_mirror');
+        it('reads the filter live without searching the partial store', async () => {
           global.fetch = vi.fn().mockResolvedValue(mockResponse(TAG_SEARCH_HITS));
           vi.mocked(searchByTags).mockClear();
           const ctx = createMockContext();
@@ -10006,6 +9968,10 @@ describe('OpenFoodFactsService', () => {
         const upstream: Record<string, string> = {
           nova_markers: 'nova_groups_markers',
           nutriscore_components: 'nutriscore_data',
+          nutriscore_grade_2021: 'nutriscore_2021_tags',
+          ecoscore_components: 'ecoscore_data',
+          packaging_components: 'packagings',
+          packaging_complete: 'packagings_complete',
           taken_off_market: 'obsolete',
           taken_off_market_since: 'obsolete_since_date',
           last_modified: 'last_modified_t',
@@ -10018,7 +9984,7 @@ describe('OpenFoodFactsService', () => {
         );
       });
 
-      it('reads a full product live from a row built before both fields, and serves a rewritten one', async () => {
+      it('serves both old and rewritten rows during a reload', async () => {
         const oats = mirrorFixture(OATS);
         const other = mirrorFixture(PER_100ML);
         // Mid-reload: the current builder has rewritten one row and not yet the other.
@@ -10034,11 +10000,13 @@ describe('OpenFoodFactsService', () => {
         const stale = await svc.getProduct(OATS, ctx);
         const rewritten = await svc.getProduct(PER_100ML, ctx);
 
-        expect(stale?.source).toBe('off_api');
-        expect(stale?.product).toMatchObject({
-          generic_name: 'Rolled oats',
-          nutrient_levels: { fat: 'moderate', salt: 'low', 'saturated-fat': 'low', sugars: 'low' },
+        expect(stale).toMatchObject({
+          source: 'off_mirror',
+          mirrorAsOf: AS_OF,
+          product: { product_name: 'Old Fashioned Oats' },
         });
+        expect(stale?.product).not.toHaveProperty('generic_name');
+        expect(stale?.product).not.toHaveProperty('nutrient_levels');
         expect(rewritten).toMatchObject({
           source: 'off_mirror',
           mirrorAsOf: AS_OF,
@@ -10052,39 +10020,35 @@ describe('OpenFoodFactsService', () => {
             },
           },
         });
-        expect(requests).toEqual([`/api/v2/product/${OATS}.json`]);
+        expect(requests).toEqual([]);
         expect(warnings(ctx)).toEqual([]);
       });
 
       it.each([
-        ['naming neither field', 'product_name,brands', []],
-        ['naming generic_name', 'product_name,generic_name', [`/api/v2/product/${OATS}.json`]],
-        [
-          'naming nutrient_levels',
-          'nutrient_levels,nutriments,serving_size,serving_quantity,serving_quantity_unit',
-          [`/api/v2/product/${OATS}.json`],
-        ],
-      ])(
-        'serves a subset %s from a row built before both fields only when it names neither',
-        async (_label, fields, livePaths) => {
-          await writeMirror([mirrorFixture(OATS).line], {
-            recordVersion: 1,
-            sql: [VERSION_1_DOC],
-          });
-          const requests = stubLive([mirrorFixture(OATS)]);
+        'product_name,brands',
+        'product_name,generic_name',
+        'nutrient_levels,nutriments,serving_size,serving_quantity,serving_quantity_unit',
+      ])('serves the stored subset of %s without sending a request', async (fields) => {
+        await writeMirror([mirrorFixture(OATS).line], {
+          recordVersion: 1,
+          sql: [VERSION_1_DOC],
+        });
+        const requests = stubLive([mirrorFixture(OATS)]);
 
-          const read = await svc.getProductFields(OATS, fields, createMockContext());
+        const read = await svc.getProductFields(OATS, fields, createMockContext());
 
-          expect(read?.source).toBe(livePaths.length > 0 ? 'off_api' : 'off_mirror');
-          expect(Object.keys(read?.product ?? {}).sort()).toEqual(
-            fields
-              .split(',')
-              .filter((field) => field in mirrorFixture(OATS).live.product)
-              .sort(),
-          );
-          expect(requests).toEqual(livePaths);
-        },
-      );
+        expect(read?.source).toBe('off_mirror');
+        expect(Object.keys(read?.product ?? {}).sort()).toEqual(
+          fields
+            .split(',')
+            .filter(
+              (field) =>
+                !VERSION_1_LACKS.includes(field) && field in mirrorFixture(OATS).live.product,
+            )
+            .sort(),
+        );
+        expect(requests).toEqual([]);
+      });
 
       it('keeps off_compare_products on rows built before both fields, sending nothing', async () => {
         await writeMirror([mirrorFixture(OATS).line, mirrorFixture(PER_100ML).line], {
@@ -10149,65 +10113,6 @@ describe('OpenFoodFactsService', () => {
         },
       );
 
-      /** An off_get_product answer as a row that predates requested fields can leave it. */
-      type Degraded = {
-        product: Record<string, unknown>;
-        requested_fields?: string[];
-        source?: string;
-        mirror_as_of?: string;
-        mirror_snapshot?: string;
-        mirror_fields_unread?: string;
-      };
-
-      /**
-       * The mirror opens on real I/O. Start the virtual retry clock only once fetch starts,
-       * or the whole budget can elapse before the first timer exists.
-       */
-      async function onSteppedTimers<T>(
-        firstRead: Promise<void>,
-        run: () => Promise<T>,
-      ): Promise<T> {
-        vi.useFakeTimers({
-          toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'],
-        });
-        try {
-          let settled = false;
-          const pending = run().finally(() => {
-            settled = true;
-          });
-          await Promise.race([firstRead, pending]);
-          for (let second = 0; second < 120 && !settled; second++) {
-            await vi.advanceTimersByTimeAsync(1_000);
-          }
-          expect(settled, 'Live read exceeded 120 seconds of virtual time').toBe(true);
-          return await pending;
-        } finally {
-          vi.useRealTimers();
-        }
-      }
-
-      /** Answers every v2 read of `code` with `answer`; any other request fails the call. */
-      function stubProductRoute(
-        code: string,
-        answer: (signal: AbortSignal) => Promise<Response>,
-      ): { requests: string[]; firstRead: Promise<void> } {
-        const firstRead = Promise.withResolvers<void>();
-        const requests: string[] = [];
-        global.fetch = vi.fn(async (input: unknown, init?: RequestInit) => {
-          firstRead.resolve();
-          const url = new URL(String(input));
-          requests.push(url.pathname);
-          if (
-            url.hostname !== 'world.openfoodfacts.org' ||
-            url.pathname !== `/api/v2/product/${code}.json`
-          ) {
-            throw new Error(`Unexpected request: ${url.href}`);
-          }
-          return answer(init?.signal as AbortSignal);
-        }) as typeof fetch;
-        return { requests, firstRead: firstRead.promise };
-      }
-
       /** Every text block of a run, joined: format() output plus trailer. */
       function runText(run: ToolRun): string {
         return (run.content as { type: string; text?: string }[])
@@ -10215,523 +10120,114 @@ describe('OpenFoodFactsService', () => {
           .join('\n');
       }
 
-      it('preserves the older row when a sister database now holds it (#138)', async () => {
-        await writeMirror([mirrorFixture(OATS).line], { recordVersion: 7 });
-        stubProductRoute(OATS, async () =>
-          Response.json(
-            { status: 0, status_verbose: 'product found with a different product type: beauty' },
-            { status: 404 },
-          ),
-        );
-        const answer = await runToolContract(offGetProductTool, {
+      it('preserves aggregate tags and points when newer fields are absent', async () => {
+        await writeMirror([mirrorFixture(OATS).line], {
+          recordVersion: 7,
+          sql: [
+            "UPDATE products SET doc = json_remove(doc, '$.stores_tags', '$.emb_codes_tags', '$.nutriscore_data', '$.data_quality_errors_tags', '$.data_quality_warnings_tags')",
+          ],
+        });
+        forbidFetch();
+        const result = await runToolContract(offGetProductTool, {
           barcode: OATS,
-          fields: ['nutriscore_components'],
+          fields: ['nutriscore_components', 'data_quality_tags'],
         });
-        expect(answer.structuredContent).toMatchObject({
+        expect(global.fetch).not.toHaveBeenCalled();
+        expect(result.structuredContent).toMatchObject({
           source: 'off_mirror',
-          mirror_fields_unread: expect.stringContaining('beauty'),
+          product: { nutriscore_score: -8, data_quality_tags: expect.any(Array) },
         });
-        expect(runText(answer)).toContain('beauty');
-      });
-
-      describe('a row built at record version 7 (#139, #143)', () => {
-        it.each([403, 404])('preserves aggregate tags and points on HTTP %i', async (status) => {
-          await writeMirror([mirrorFixture(OATS).line], {
-            recordVersion: 7,
-            sql: [
-              "UPDATE products SET doc = json_remove(doc, '$.stores_tags', '$.emb_codes_tags', '$.nutriscore_data', '$.data_quality_errors_tags', '$.data_quality_warnings_tags')",
-            ],
-          });
-          const { requests } = stubProductRoute(OATS, async () => mockResponse('', status));
-          const result = await runToolContract(offGetProductTool, {
-            barcode: OATS,
-            fields: ['nutriscore_components', 'data_quality_tags'],
-          });
-          expect(requests).toEqual([`/api/v2/product/${OATS}.json`]);
-          const note =
-            'nutriscore_components, data_quality_errors_tags, and data_quality_warnings_tags are absent';
-          expect(result.structuredContent).toMatchObject({
-            source: 'off_mirror',
-            product: { nutriscore_score: -8, data_quality_tags: expect.any(Array) },
-            mirror_fields_unread: expect.stringContaining(note),
-          });
-          expect(result.structuredContent).not.toHaveProperty('product.nutriscore_components');
-          expect(runText(result)).toContain(note);
-        });
+        expect(result.structuredContent).not.toHaveProperty('product.nutriscore_components');
+        expect(result.structuredContent).not.toHaveProperty('mirror_fields_unread');
+        expect(runText(result)).not.toContain('**Unread fields:**');
       });
 
       describe('a row built at record version 5 (#112, #114)', () => {
-        it('serves a group alone locally and reads markers and percentages live together', async () => {
-          const fixture = mirrorFixture(BOTH);
+        it.each([
+          [['ingredients']],
+          [['nova_markers']],
+          [['ingredients', 'nova_markers']],
+          [undefined],
+        ] as const)('keeps stored estimates without a live request for %j', async (fields) => {
+          const ingredients = [
+            { text: 'mix', ingredients: [{ text: 'cocoa', percent_estimate: 7.5 }] },
+          ];
           await writeMirror(
-            [{ ...fixture.line, nova_groups_markers: undefined, ingredients: [] }],
-            {
-              recordVersion: 5,
-            },
-          );
-          const requests = stubLive([fixture]);
-          const group = await runToolContract(offGetProductTool, {
-            barcode: BOTH,
-            fields: ['nova_group'],
-          });
-          expect(group.structuredContent).toMatchObject({
-            source: 'off_mirror',
-            product: { nova_group: 4 },
-          });
-          expect(requests).toEqual([]);
-
-          const result = await runToolContract(offGetProductTool, {
-            barcode: BOTH,
-            fields: ['ingredients', 'nova_markers'],
-          });
-          expect(requests).toEqual([`/api/v2/product/${BOTH}.json`]);
-          expect(result.structuredContent).toMatchObject({
-            source: 'off_api',
-            product: {
-              nova_markers: expect.arrayContaining([
-                { group: 4, source: 'ingredients', tag: 'en:flavouring' },
-              ]),
-              ingredients: expect.arrayContaining([
-                expect.objectContaining({ percent: 30, percent_estimate: 29.5 }),
-              ]),
-            },
-          });
-          expect(runText(result)).toContain('30% (~29.5%)');
-          expect(runText(result)).toContain('Group 4: ingredients — en:flavouring');
-        });
-
-        it.each([
-          [['ingredients'], 404, 'ingredients[].percent is absent'],
-          [['nova_markers'], 403, 'nova_markers is absent'],
-          [
-            ['ingredients', 'nova_markers'],
-            403,
-            'ingredients[].percent and nova_markers are absent',
-          ],
-          [
-            undefined,
-            404,
-            'ingredients[].percent, nutriscore_components, nova_markers, nutriments.modifiers, stores_tags, emb_codes_tags, data_quality_errors_tags, and data_quality_warnings_tags are absent',
-          ],
-        ] as const)(
-          'keeps stored data and identifies only missing parts for %j on HTTP %i',
-          async (fields, status, missing) => {
-            const ingredients = [
-              { text: 'mix', ingredients: [{ text: 'cocoa', percent_estimate: 7.5 }] },
-            ];
-            await writeMirror(
-              [
-                {
-                  ...mirrorFixture(OATS).line,
-                  nova_groups_markers: undefined,
-                  ingredients,
-                  stores_tags: undefined,
-                  emb_codes_tags: undefined,
-                  nutriscore_data: undefined,
-                  data_quality_errors_tags: undefined,
-                  data_quality_warnings_tags: undefined,
-                },
-              ],
-              { recordVersion: 5 },
-            );
-            const { requests } = stubProductRoute(OATS, async () => mockResponse('', status));
-            const result = await runToolContract(offGetProductTool, {
-              barcode: OATS,
-              ...(fields && { fields: [...fields] }),
-            });
-            expect(requests).toEqual([`/api/v2/product/${OATS}.json`]);
-            const { product, source, mirror_fields_unread } = result.structuredContent as Degraded;
-            expect(source).toBe('off_mirror');
-            expect(mirror_fields_unread?.startsWith(missing)).toBe(true);
-            expect(mirror_fields_unread).toContain(
-              status === 404 ? 'found no product' : 'upstream_rejected',
-            );
-            expect(runText(result)).toContain(missing.replace('[]', '\\[\\]'));
-            expect(product).not.toHaveProperty('nova_markers');
-            if (fields?.[0] !== 'nova_markers') {
-              expect(product.ingredients).toEqual(ingredients);
-              expect(runText(result)).toContain('  - cocoa (~7.5%)');
-            } else expect(product).toEqual({ nova_group: 1 });
-          },
-        );
-      });
-
-      describe('a row built at record version 1 whose live read fails or finds nothing', () => {
-        /** A complete store holding `code` as a row built at record version 1. */
-        function writeVersion1Row(code: string): Promise<void> {
-          return writeMirror([mirrorFixture(code).line], {
-            recordVersion: 1,
-            sql: [VERSION_1_DOC],
-          });
-        }
-
-        /**
-         * The product off_get_product answers for `input` when the live read of a version-1 row
-         * succeeds, without the fields the row predates: what the row itself holds.
-         */
-        async function storedProduct(code: string, input: Record<string, unknown>) {
-          stubLive([mirrorFixture(code)]);
-          const live = await runToolContract(offGetProductTool, input as { barcode: string });
-          expect((live.structuredContent as Degraded).source).toBe('off_api');
-          const { product } = live.structuredContent as Degraded;
-          const stored = Object.fromEntries(
-            Object.entries(product).filter(
-              ([field]) =>
-                field !== 'nova_markers' &&
-                field !== 'nutriscore_components' &&
-                !VERSION_1_LACKS.includes(field),
-            ),
-          );
-          return {
-            stored,
-            generic_name: product.generic_name,
-            nutrient_levels: product.nutrient_levels,
-          };
-        }
-
-        const VERSION_1_UNREAD =
-          "generic_name, lang, ingredients_text_languages, ingredients[].percent, nutriscore_score, nutriscore_components, nova_markers, ecoscore_score, nutrient_levels, nutriments.modifiers, stores_tags, emb_codes_tags, image_ingredients_url, image_nutrition_url, data_quality_errors_tags, and data_quality_warnings_tags are absent because they were not read, not because Open Food Facts lacks them: this server's local copy of this product predates them, and the live read for them";
-
-        const FAILURES: [string, (signal: AbortSignal) => Promise<Response>, string][] = [
-          ['HTTP 429', async () => mockResponse('', 429), 'rate_limited'],
-          ['HTTP 400', async () => mockResponse('', 400), 'upstream_rejected'],
-          ['HTTP 403', async () => mockResponse('', 403), 'upstream_rejected'],
-          ['HTTP 501', async () => mockResponse('', 501), 'upstream_rejected'],
-          ['HTTP 500', async () => mockResponse('', 500), 'upstream_error'],
-          ['HTTP 503', async () => mockResponse('', 503), 'upstream_error'],
-          ['HTTP 504', async () => mockResponse('', 504), 'upstream_timeout'],
-          ['HTTP 408', async () => mockResponse('', 408), 'upstream_timeout'],
-          [
-            'a dropped connection',
-            async () => {
-              throw new TypeError('fetch failed');
-            },
-            'upstream_error',
-          ],
-          ['a malformed envelope', async () => mockResponse({ status: 1 }), 'upstream_error'],
-          [
-            'no answer',
-            (signal) =>
-              new Promise<Response>((_resolve, reject) => {
-                signal.addEventListener('abort', () => reject(signal.reason));
-              }),
-            'upstream_timeout',
-          ],
-        ];
-
-        it.each(FAILURES)(
-          'answers a full read from the stored row, every field it predates named unread, when the live read answers %s',
-          async (_label, answer, reason) => {
-            await writeVersion1Row(OATS);
-            const { stored, generic_name } = await storedProduct(OATS, { barcode: OATS });
-            expect(generic_name).toBe('Rolled oats');
-            const { requests, firstRead } = stubProductRoute(OATS, answer);
-
-            const result = await onSteppedTimers(firstRead, () =>
-              runToolContract(offGetProductTool, { barcode: OATS }),
-            );
-
-            expect(result.isError).toBeFalsy();
-            expect(requests.length).toBeGreaterThan(0);
-            const { product, ...rest } = result.structuredContent as Degraded;
-            expect(product).toEqual(stored);
-            expect(rest).toMatchObject({
-              source: 'off_mirror',
-              mirror_as_of: AS_OF,
-              mirror_snapshot: PRODUCT_NOTE,
-            });
-            const note = rest.mirror_fields_unread ?? '';
-            expect(note.startsWith(`${VERSION_1_UNREAD} failed (${reason}: "`)).toBe(true);
-            expect(note.endsWith('"). Retry later to read them.')).toBe(true);
-            const text = runText(result);
-            expect(text).toContain(`**Unread fields:** ${note.replace('[]', '\\[\\]')}`);
-            expect(text).toContain('Other missing fields = not yet entered.');
-            expect(text).not.toMatch(/\*\*Generic name:\*\*|\*\*Nutrient levels/);
-          },
-        );
-
-        it('names the failure an HTTP 503 ended the live read with, on both surfaces', async () => {
-          await writeVersion1Row(OATS);
-          const { firstRead } = stubProductRoute(OATS, async () => mockResponse('', 503));
-
-          const result = await onSteppedTimers(firstRead, () =>
-            runToolContract(offGetProductTool, { barcode: OATS }),
-          );
-
-          const note = `${VERSION_1_UNREAD} failed (upstream_error: "Open Food Facts is unavailable (HTTP 503). (failed after 4 attempts)"). Retry later to read them.`;
-          expect((result.structuredContent as Degraded).mirror_fields_unread).toBe(note);
-          expect(runText(result)).toContain(`**Unread fields:** ${note.replace('[]', '\\[\\]')}`);
-        });
-
-        it.each([
-          ['HTTP 404', async () => mockResponse(PRODUCT_NOT_FOUND_404, 404)],
-          ['status 0', async () => mockResponse({ status: 0, status_verbose: 'not found' })],
-        ])(
-          'answers a full read from the stored row when the live read finds no product (%s)',
-          async (_label, answer) => {
-            await writeVersion1Row(OATS);
-            const { stored } = await storedProduct(OATS, { barcode: OATS });
-            const { requests } = stubProductRoute(OATS, answer);
-
-            const result = await runToolContract(offGetProductTool, { barcode: OATS });
-
-            expect(result.isError).toBeFalsy();
-            expect(requests).toEqual([`/api/v2/product/${OATS}.json`]);
-            const { product, ...rest } = result.structuredContent as Degraded;
-            expect(product).toEqual(stored);
-            const note = `${VERSION_1_UNREAD} found no product under this barcode, which Open Food Facts may have removed at any time since the copy's last full reload (about every 30 days): only a full reload brings a removal, so the copy's edits through ${AS_OF} do not bound it.`;
-            expect(rest).toMatchObject({
-              source: 'off_mirror',
-              mirror_as_of: AS_OF,
-              mirror_fields_unread: note,
-            });
-            expect(runText(result)).toContain(`**Unread fields:** ${note.replace('[]', '\\[\\]')}`);
-          },
-        );
-
-        it('answers from the stored row without a request when the product budget is spent', async () => {
-          await writeVersion1Row(OATS);
-          const { stored } = await storedProduct(OATS, { barcode: OATS });
-          global.fetch = vi.fn(async () => mockResponse({ status: 0 })) as typeof fetch;
-          // The mocked config allows 100 product reads a minute; the stored-product read spent one.
-          for (let i = 0; i < 99; i++) {
-            await getOpenFoodFactsService().getProduct(
-              `9${String(i).padStart(12, '0')}`,
-              createMockContext(),
-            );
-          }
-          vi.mocked(global.fetch).mockClear();
-
-          const result = await runToolContract(offGetProductTool, { barcode: OATS });
-
-          expect(result.isError).toBeFalsy();
-          expect(global.fetch).not.toHaveBeenCalled();
-          const { product, mirror_fields_unread } = result.structuredContent as Degraded;
-          expect(product).toEqual(stored);
-          expect(
-            mirror_fields_unread?.startsWith(
-              `${VERSION_1_UNREAD} failed (rate_limited: "openfoodfacts-mcp-server declined this product request: its own client-side budget of 100 product requests/min is spent, so nothing was sent to Open Food Facts. A slot frees in about `,
-            ),
-          ).toBe(true);
-        });
-
-        it('names nutrient_levels and the modifiers it brings unread for a subset naming it, keeping what it depends on', async () => {
-          await writeVersion1Row(OATS);
-          const input = { barcode: OATS, fields: ['nutrient_levels'] };
-          const { stored, nutrient_levels } = await storedProduct(OATS, input);
-          expect(nutrient_levels).toBeDefined();
-          expect(Object.keys(stored)).toContain('nutriments');
-          const { firstRead } = stubProductRoute(OATS, async () => mockResponse('', 503));
-
-          const result = await onSteppedTimers(firstRead, () =>
-            runToolContract(offGetProductTool, input as { barcode: string }),
-          );
-
-          expect(result.isError).toBeFalsy();
-          const { product, requested_fields, mirror_fields_unread } =
-            result.structuredContent as Degraded;
-          expect(product).toEqual(stored);
-          expect(requested_fields).toEqual([
-            'nutrient_levels',
-            'nutriments',
-            'serving_size',
-            'serving_quantity',
-            'serving_quantity_unit',
-            'taken_off_market',
-            'taken_off_market_since',
-          ]);
-          expect(mirror_fields_unread).toBe(
-            'nutrient_levels and nutriments.modifiers are absent because they were not read, not because Open Food Facts lacks them: this server\'s local copy of this product predates them, and the live read for them failed (upstream_error: "Open Food Facts is unavailable (HTTP 503). (failed after 4 attempts)"). Retry later to read them.',
-          );
-        });
-
-        it('settles a prepared-only stored row from its own stored sets, with no second read', async () => {
-          await writeMirror([mirrorFixture(NESQUIK).line], {
-            recordVersion: 1,
-            sql: [VERSION_1_DOC],
-          });
-          let stepped = false;
-          let steppedBeforeRead: boolean | undefined;
-          const { requests, firstRead } = stubProductRoute(NESQUIK, async () => {
-            steppedBeforeRead ??= stepped;
-            return mockResponse('', 503);
-          });
-
-          const result = await onSteppedTimers(firstRead, async () => {
-            setTimeout(() => {
-              stepped = true;
-            }, 1);
-            // A real store open can finish several event-loop turns after fake timers start.
-            for (let turn = 0; turn < 4; turn++)
-              await new Promise<void>((resolve) => setImmediate(resolve));
-            return runToolContract(offGetProductTool, { barcode: NESQUIK });
-          });
-
-          expect(steppedBeforeRead).toBe(false);
-          expect(result.isError).toBeFalsy();
-          expect(new Set(requests)).toEqual(new Set([`/api/v2/product/${NESQUIK}.json`]));
-          const { product, source } = result.structuredContent as Degraded;
-          expect(source).toBe('off_mirror');
-          expect(product).toMatchObject({
-            nutriments: { energy_kcal_100g: 327, stored_as_sold: { status: 'read' } },
-          });
-        });
-
-        it('ends the call as RequestCancelled when the caller aborts the live read', async () => {
-          await writeVersion1Row(OATS);
-          const controller = new AbortController();
-          global.fetch = vi.fn(
-            (_input: unknown, init?: RequestInit) =>
-              new Promise<Response>((_resolve, reject) => {
-                const signal = init?.signal as AbortSignal;
-                signal.addEventListener('abort', () => reject(signal.reason));
-                controller.abort();
-              }),
-          ) as typeof fetch;
-
-          const result = await runToolContract(
-            offGetProductTool,
-            { barcode: OATS },
-            { context: { signal: controller.signal } },
-          );
-
-          expect(result.isError).toBe(true);
-          const { error } = result.structuredContent as { error: McpErrorish };
-          expect(error.code).toBe(JsonRpcErrorCode.RequestCancelled);
-          expect(result.structuredContent).not.toHaveProperty('product');
-          expect(global.fetch).toHaveBeenCalledOnce();
-        });
-      });
-
-      describe('a row built at record version 2 (#91, #93)', () => {
-        /** The product fields record version 3 added, in the order a full read requests them. */
-        const VERSION_3_FIELDS = [
-          'lang',
-          'ingredients_text_languages',
-          'nutriscore_score',
-          'ecoscore_score',
-          'image_ingredients_url',
-          'image_nutrition_url',
-        ];
-
-        /** A complete store holding OATS as a row built at record version 2. */
-        function writeVersion2Row(): Promise<void> {
-          return writeMirror([mirrorFixture(OATS).line], {
-            recordVersion: 2,
-            sql: [
-              `UPDATE products SET doc = json_remove(doc, '$.nova_groups_markers', '$.stores_tags', '$.emb_codes_tags', '$.nutriscore_data', '$.data_quality_errors_tags', '$.data_quality_warnings_tags', ${VERSION_3_FIELDS.map((field) => `'$.${field}'`).join(', ')})`,
+            [
+              {
+                ...mirrorFixture(OATS).line,
+                nova_groups_markers: undefined,
+                ingredients,
+                stores_tags: undefined,
+                emb_codes_tags: undefined,
+                nutriscore_data: undefined,
+                data_quality_errors_tags: undefined,
+                data_quality_warnings_tags: undefined,
+              },
             ],
-          });
-        }
-
-        const VERSION_2_UNREAD =
-          "lang, ingredients_text_languages, ingredients[].percent, nutriscore_score, nutriscore_components, nova_markers, ecoscore_score, nutriments.modifiers, stores_tags, emb_codes_tags, image_ingredients_url, image_nutrition_url, data_quality_errors_tags, and data_quality_warnings_tags are absent because they were not read, not because Open Food Facts lacks them: this server's local copy of this product predates them, and the live read for them";
-
-        it('reads a full off_get_product live for the missing fields the row predates', async () => {
-          await writeVersion2Row();
-          const requests = stubLive([mirrorFixture(OATS)]);
-
-          const result = await runToolContract(offGetProductTool, { barcode: OATS });
-
-          expect(result.isError).toBeFalsy();
-          expect(requests).toEqual([`/api/v2/product/${OATS}.json`]);
-          const { product, source } = result.structuredContent as Degraded;
-          expect(source).toBe('off_api');
-          expect(product).toMatchObject({
-            generic_name: 'Rolled oats',
-            lang: 'en',
-            ingredients_text_languages: { en: 'whole grain rolled oats' },
-            nutriscore_score: -8,
-            ecoscore_score: 65,
-            image_ingredients_url:
-              'https://images.openfoodfacts.org/images/products/003/000/001/0402/ingredients_en.274.400.jpg',
-            image_nutrition_url:
-              'https://images.openfoodfacts.org/images/products/003/000/001/0402/nutrition_en.273.400.jpg',
-          });
-        });
-
-        it.each<[string, () => Promise<Response>, string]>([
-          [
-            'HTTP 503',
-            async () => mockResponse('', 503),
-            `${VERSION_2_UNREAD} failed (upstream_error: "Open Food Facts is unavailable (HTTP 503). (failed after 4 attempts)"). Retry later to read them.`,
-          ],
-          [
-            'HTTP 404',
-            async () => mockResponse(PRODUCT_NOT_FOUND_404, 404),
-            `${VERSION_2_UNREAD} found no product under this barcode, which Open Food Facts may have removed at any time since the copy's last full reload (about every 30 days): only a full reload brings a removal, so the copy's edits through ${AS_OF} do not bound it.`,
-          ],
-        ])(
-          'answers from the row, the missing fields named unread, when the live read answers %s',
-          async (_label, answer, note) => {
-            await writeVersion2Row();
-            const { requests, firstRead } = stubProductRoute(OATS, answer);
-
-            const result = await onSteppedTimers(firstRead, () =>
-              runToolContract(offGetProductTool, { barcode: OATS }),
-            );
-
-            expect(result.isError).toBeFalsy();
-            expect(requests.length).toBeGreaterThan(0);
-            const { product, ...rest } = result.structuredContent as Degraded;
-            expect(rest).toMatchObject({
-              source: 'off_mirror',
-              mirror_as_of: AS_OF,
-              mirror_fields_unread: note,
-            });
-            expect(product).toMatchObject({
-              generic_name: 'Rolled oats',
-              ingredients_text: 'whole grain rolled oats',
-            });
-            for (const field of VERSION_3_FIELDS) expect(product).not.toHaveProperty(field);
-            const text = runText(result);
-            expect(text).toContain(`**Unread fields:** ${note.replace('[]', '\\[\\]')}`);
-            expect(text).not.toMatch(/\*\*Main language:\*\*|Ingredients photo|Nutrition photo/);
-          },
-        );
-
-        it.each<[string, 'product_name' | 'generic_name']>([
-          ['product_name', 'product_name'],
-          ['generic_name, which record version 2 added', 'generic_name'],
-        ])('serves a subset naming %s from the row, sending nothing', async (_label, field) => {
-          await writeVersion2Row();
+            { recordVersion: 5 },
+          );
           forbidFetch();
-
           const result = await runToolContract(offGetProductTool, {
             barcode: OATS,
-            fields: [field],
+            ...(fields && { fields: [...fields] }),
           });
-
-          expect(result.isError).toBeFalsy();
           expect(global.fetch).not.toHaveBeenCalled();
-          const { product, source, mirror_fields_unread } = result.structuredContent as Degraded;
+          const { product, source } = result.structuredContent as {
+            product: Record<string, unknown>;
+            source: string;
+          };
           expect(source).toBe('off_mirror');
-          expect(product).toEqual({ [field]: mirrorFixture(OATS).live.product[field] });
-          expect(mirror_fields_unread).toBeUndefined();
+          expect(result.structuredContent).not.toHaveProperty('mirror_fields_unread');
+          expect(runText(result)).not.toContain('**Unread fields:**');
+          expect(product).not.toHaveProperty('nova_markers');
+          if (fields?.[0] !== 'nova_markers') {
+            expect(product.ingredients).toEqual(ingredients);
+            expect(runText(result)).toContain('  - cocoa (~7.5%)');
+          } else expect(product).toEqual({ nova_group: 1 });
         });
+      });
 
-        it('reads a subset naming ingredients_text live, for the lang it brings', async () => {
-          await writeVersion2Row();
-          const requests = stubLive([mirrorFixture(OATS)]);
-
-          const result = await runToolContract(offGetProductTool, {
-            barcode: OATS,
-            fields: ['ingredients_text'],
-          });
-
-          expect(requests).toEqual([`/api/v2/product/${OATS}.json`]);
-          expect(result.structuredContent).toEqual({
-            barcode: OATS,
-            product: { lang: 'en', ingredients_text: 'whole grain rolled oats' },
-            requested_fields: [
-              'ingredients_text',
-              'lang',
-              'taken_off_market',
-              'taken_off_market_since',
-            ],
-            source: 'off_api',
-          });
+      it('settles a prepared-only stored row from its own stored sets without a request', async () => {
+        await writeMirror([mirrorFixture(NESQUIK).line], {
+          recordVersion: 1,
+          sql: [VERSION_1_DOC],
         });
+        forbidFetch();
+        const result = await runToolContract(offGetProductTool, { barcode: NESQUIK });
+        expect(result.structuredContent).toMatchObject({
+          source: 'off_mirror',
+          mirror_as_of: AS_OF,
+          product: { nutriments: { energy_kcal_100g: 327, stored_as_sold: { status: 'read' } } },
+        });
+        expect(runText(result)).toContain('327 kcal');
+        expect(runText(result)).toContain(AS_OF);
+        expect(global.fetch).not.toHaveBeenCalled();
+      });
+
+      it('ends the call as RequestCancelled when the caller aborts a live read on a miss', async () => {
+        await writeMirror([mirrorFixture(NESQUIK).line]);
+        const controller = new AbortController();
+        global.fetch = vi.fn(
+          (_input: unknown, init?: RequestInit) =>
+            new Promise<Response>((_resolve, reject) => {
+              const signal = init?.signal as AbortSignal;
+              signal.addEventListener('abort', () => reject(signal.reason));
+              controller.abort();
+            }),
+        ) as typeof fetch;
+
+        const result = await runToolContract(
+          offGetProductTool,
+          { barcode: OATS },
+          { context: { signal: controller.signal } },
+        );
+
+        expect(result.isError).toBe(true);
+        const { error } = result.structuredContent as { error: McpErrorish };
+        expect(error.code).toBe(JsonRpcErrorCode.RequestCancelled);
+        expect(result.structuredContent).not.toHaveProperty('product');
+        expect(global.fetch).toHaveBeenCalledOnce();
       });
     });
 
@@ -10742,42 +10238,11 @@ describe('OpenFoodFactsService', () => {
       /** A doc as a version-1 row holds it: without the fields record version 2 added. */
       const VERSION_1_DOC = `UPDATE products SET doc = json_remove(doc, '$.generic_name', '$.nutrient_levels')`;
 
-      /** The note a comparison row from a row built before the points carries. */
-      const POINTS_UNREAD =
-        "nutriscore_score, ecoscore_score, and nutriments.modifiers are absent because they were not read, not because Open Food Facts lacks them: this server's local copy of this product predates them, and no live read was sent for them; off_get_product reads them for this barcode.";
-
-      it('serves the row with no request, naming the fields it predates as skipped', async () => {
-        await writeMirror([mirrorFixture(OATS).line], { recordVersion: 1, sql: [VERSION_1_DOC] });
-        forbidFetch();
-        const ctx = createMockContext();
-
-        const read = await svc.getProductFields(
-          OATS,
-          'product_name,generic_name',
-          ctx,
-          'serve_row',
-        );
-
-        expect(read).toMatchObject({
-          source: 'off_mirror',
-          mirrorAsOf: AS_OF,
-          unread: { fields: ['generic_name'], outcome: 'skipped' },
-        });
-        expect(read?.product).toEqual({ product_name: 'Old Fashioned Oats' });
-        expect(global.fetch).not.toHaveBeenCalled();
-        expect(warnings(ctx)).toEqual([]);
-      });
-
       it('serves a row holding every requested field as it is, naming nothing unread', async () => {
         await writeMirror([mirrorFixture(OATS).line], { recordVersion: 1, sql: [VERSION_1_DOC] });
         forbidFetch();
 
-        const read = await svc.getProductFields(
-          OATS,
-          'product_name,brands',
-          createMockContext(),
-          'serve_row',
-        );
+        const read = await svc.getProductFields(OATS, 'product_name,brands', createMockContext());
 
         expect(read?.source).toBe('off_mirror');
         expect(read).not.toHaveProperty('unread');
@@ -10788,12 +10253,7 @@ describe('OpenFoodFactsService', () => {
         await writeMirror([mirrorFixture(OATS).line]);
         const requests = stubLive([mirrorFixture(BOTH)]);
 
-        const read = await svc.getProductFields(
-          BOTH,
-          'product_name',
-          createMockContext(),
-          'serve_row',
-        );
+        const read = await svc.getProductFields(BOTH, 'product_name', createMockContext());
 
         expect(read?.source).toBe('off_api');
         expect(requests).toEqual([`/api/v2/product/${BOTH}.json`]);
@@ -10822,25 +10282,25 @@ describe('OpenFoodFactsService', () => {
         expect(requests).toEqual([`/api/v2/product/${LACKED}.json`]);
         const rows = (
           result.structuredContent as {
-            products: { source?: string; mirror_fields_unread?: string }[];
+            products: { source?: string }[];
           }
         ).products;
-        expect(rows.map((row) => [row.source, row.mirror_fields_unread])).toEqual([
-          ['off_mirror', POINTS_UNREAD],
-          ['off_mirror', POINTS_UNREAD],
-          ['off_mirror', undefined],
-          ['off_api', undefined],
+        expect(rows.map((row) => row.source)).toEqual([
+          'off_mirror',
+          'off_mirror',
+          'off_mirror',
+          'off_api',
         ]);
+        for (const row of rows) expect(row).not.toHaveProperty('mirror_fields_unread');
         const text = (result.content as { type: string; text?: string }[])
           .map((block) => block.text ?? '')
           .join('\n');
-        expect(text).toContain(
-          `**Unread fields:**\n- ${OATS}: ${POINTS_UNREAD}\n- ${PER_100ML}: ${POINTS_UNREAD}`,
-        );
+        expect(text).not.toContain('**Unread fields:**');
+        expect(text).toContain(AS_OF);
       });
     });
 
-    describe('the brand check and the brand-key gate (#94, #98)', () => {
+    describe('the brand check (#94, #98)', () => {
       /** A synthetic schema 1004 export line of one product stored under `brandTag`. */
       const branded = (code: string, brandTag: string): Line => ({
         code,
@@ -10872,22 +10332,7 @@ describe('OpenFoodFactsService', () => {
       /** Records a completed full load built at record version `version`. */
       const loadAt = (version: number) =>
         `INSERT INTO mirror_load(id, generation, loaded_at, record_version) VALUES (1, 1, '2026-11-01T06:00:00.000Z', ${version})`;
-      /** A store whose last full load keyed every brand. */
-      const KEYED = { sql: [loadAt(BRAND_KEY_RECORD_VERSION)] };
-      const BEFORE_KEYS = BRAND_KEY_RECORD_VERSION - 1;
-
-      /** The stores whose last completed full load did not key every brand. */
-      const UNKEYED_LOADS: [string, Parameters<typeof writeMirror>[1]][] = [
-        ['no full load recorded', {}],
-        [
-          `a load built at record version ${BEFORE_KEYS}`,
-          { sql: [loadAt(BEFORE_KEYS)], recordVersion: BEFORE_KEYS },
-        ],
-        [
-          `a version-${BEFORE_KEYS} load whose rows a reload has rewritten part-way`,
-          { sql: [loadAt(BEFORE_KEYS)], recordVersion: BRAND_KEY_RECORD_VERSION },
-        ],
-      ];
+      const KEYED = { sql: [loadAt(4)] };
 
       /** The keys of `brand` the store holds, as off_search_products asks for them. */
       const held = (brand: string) => svc.mirrorHeldBrand(brandKeys(brand), createMockContext());
@@ -10916,30 +10361,6 @@ describe('OpenFoodFactsService', () => {
 
         await expect(svc.mirrorHeldBrand(brandKeys(brand), ctx)).resolves.toEqual(keys);
         expect(warnings(ctx)).toEqual([]);
-      });
-
-      it.each<[string, () => Promise<void>, boolean]>([
-        ['no mirror configured', async () => undefined, false],
-        ...UNKEYED_LOADS.map(([label, options]): [string, () => Promise<void>, boolean] => [
-          label,
-          () => writeMirror(BRANDS, options),
-          false,
-        ]),
-        [
-          `a version-${BRAND_KEY_RECORD_VERSION} load on a store not ready to serve`,
-          () => writeMirror(BRANDS, { ...KEYED, firstLoadRunning: true }),
-          false,
-        ],
-        [
-          `a load built at record version ${BRAND_KEY_RECORD_VERSION}`,
-          () => writeMirror(BRANDS, KEYED),
-          true,
-        ],
-      ])('answers mirrorIndexesBrandKeys for %s', async (_label, build, expected) => {
-        await build();
-        forbidFetch();
-
-        await expect(svc.mirrorIndexesBrandKeys(createMockContext())).resolves.toBe(expected);
       });
 
       it.each([['Красный Октябрь'], ['красный-октябрь'], ['Красный октябрь'], ['КРАСНЫЙ ОКТЯБРЬ']])(
@@ -10996,44 +10417,19 @@ describe('OpenFoodFactsService', () => {
         expect(codes(union).sort()).toEqual(['90000010', '90000011']);
       });
 
-      it.each(UNKEYED_LOADS)(
-        'reads a brand search live, running no store search, with %s',
-        async (_label, options) => {
-          await writeMirror(BRANDS, options);
-          global.fetch = vi.fn().mockResolvedValue(mockResponse(TAG_SEARCH_HITS));
-          const ctx = createMockContext();
-
-          const outcome = served(
-            await svc.searchProducts(
-              { brands_tag: ['kellogg-s'], page: 3, tags_confirmed: true },
-              ctx,
-            ),
-          );
-
-          expect(outcome.source).toBe('off_api');
-          expect(searchByTags).not.toHaveBeenCalled();
-          expect(global.fetch).toHaveBeenCalledOnce();
-          expect(new URL(sentRequest().url).pathname).toBe('/api/v2/search');
-          expect(warnings(ctx)).toEqual([]);
-        },
-      );
-
-      it.each(UNKEYED_LOADS)(
-        'refuses a brand page past 10, and past the window, by the live bound with %s',
-        async (_label, options) => {
-          await writeMirror(BRANDS, options);
-          forbidFetch();
-          const ctx = createMockContext();
-
-          for (const paging of [{ page: 11 }, { page: 201, page_size: 50 }]) {
-            await expect(
-              svc.searchProducts({ brands_tag: ['nestle'], ...paging, tags_confirmed: true }, ctx),
-            ).resolves.toEqual({ status: 'page_out_of_range', bound: 'live_max_page' });
-          }
-          expect(searchByTags).not.toHaveBeenCalled();
-          expect(warnings(ctx)).toEqual([]);
-        },
-      );
+      it('uses the brand postings available during a reload', async () => {
+        await writeMirror(BRANDS, { sql: [loadAt(3)], recordVersion: 4 });
+        forbidFetch();
+        expect(await held('Nestlé')).toEqual(['nestle']);
+        const page = served(
+          await svc.searchProducts(
+            { brands_tag: ['nestle'], page: 11, tags_confirmed: true },
+            createMockContext(),
+          ),
+        );
+        expect(page).toMatchObject({ source: 'off_mirror', count: 1, products: [] });
+        expect(global.fetch).not.toHaveBeenCalled();
+      });
 
       it('refuses a brand page past the window by the window once the store keys every brand', async () => {
         await writeMirror(BRANDS, KEYED);
@@ -11048,8 +10444,8 @@ describe('OpenFoodFactsService', () => {
         expect(searchByTags).not.toHaveBeenCalled();
       });
 
-      it('serves a search without a brand from a store whose last load predates brand keys, as before', async () => {
-        await writeMirror(BRANDS, { sql: [loadAt(BEFORE_KEYS)], recordVersion: BEFORE_KEYS });
+      it('serves a search without a brand during a reload', async () => {
+        await writeMirror(BRANDS, { sql: [loadAt(3)], recordVersion: 3 });
         forbidFetch();
 
         await expect(

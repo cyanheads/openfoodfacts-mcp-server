@@ -7,7 +7,7 @@
  * @module services/taxonomy/taxonomy-service
  */
 
-import type { Context } from '@cyanheads/mcp-ts-core';
+import { type Context, z } from '@cyanheads/mcp-ts-core';
 import { McpError } from '@cyanheads/mcp-ts-core/errors';
 import type { OpenFoodFactsService } from '@/services/openfoodfacts/openfoodfacts-service.js';
 import {
@@ -18,15 +18,37 @@ import {
 } from '@/services/openfoodfacts/openfoodfacts-service.js';
 import { untilCancelled } from '@/utils/until-cancelled.js';
 import { brandKeys } from './brand-keys.js';
-import { nameSpellings } from './name-spellings.js';
+import { nameSpellings, slugSpellings } from './name-spellings.js';
 import { streamSafeNfc } from './stream-safe.js';
 import { LANGUAGE_PREFIX, tagIdOf } from './tag-id.js';
 import { breaksLiveSearch, holdsLiveSyntax } from './tag-operators.js';
 
+/** Detail fields are absent when unrecorded, or when the page notice identifies an unread tag. */
 export type TaxonomyEntry = {
   id: string;
   name: string;
+  parents?: string[];
+  children?: string[];
+  additive_classes?: string[];
+  efsa_overexposure_risk?: string;
+  efsa_evaluation?: string;
 };
+
+// Some entries have a blank evaluation alongside recorded classes and links.
+const english = z
+  .object({ en: z.string().nullish() })
+  .nullish()
+  .transform((field) => (field?.en?.trim() ? field.en : undefined));
+const links = z.array(z.string().min(1)).optional();
+/** Unknown IDs return {}. Known foreign tags can carry name: {} alongside usable links. */
+const detailRecord = z.object({
+  name: z.record(z.string(), z.string()),
+  parents: links,
+  children: links,
+  additives_classes: english,
+  efsa_evaluation_overexposure_risk: english,
+  efsa_evaluation: english,
+});
 
 /**
  * An embedded entry plus the human-friendly terms it must stay searchable under. Several canonical
@@ -573,7 +595,7 @@ export type LookupFailure =
  */
 export type CanonicalTag =
   | { value: string; resolution: 'vocabulary' }
-  | { value: string; resolution: 'normalized'; reason: 'no_match' }
+  | { value: string; resolution: 'normalized'; reason: 'no_match'; candidates?: readonly string[] }
   | ({ value: string; resolution: 'normalized'; reason: 'lookup_failed' } & LookupFailure);
 
 /**
@@ -599,7 +621,7 @@ function lookupFailure(error: unknown): LookupFailure {
  * The notice for a search the live lookup failed, so answered from the offline sample, or with
  * nothing for a facet that has none; `listed` says which. Only an unavailable vocabulary is blamed
  * on the vocabulary, with the failure's own message: a spent budget sent nothing, and a 429 is a
- * limit to wait out. Each names its wait when one is known. `afterEmpty` marks a failure of the
+ * limit to wait out. Each names its wait when one is known. `unchecked` marks a failure of the
  * check that follows an empty answer (`vocabularyAnswers`): the term's own lookup was sent and
  * answered nothing, and what went unchecked is whether the vocabulary answers at all.
  */
@@ -608,14 +630,17 @@ function fallbackNotice(
   facet: string,
   message: string,
   listed: string,
-  afterEmpty: boolean,
+  status: Exclude<LiveAnswer['status'], 'answered'>,
 ): string {
-  const unchecked = afterEmpty
-    ? `the live ${facet} vocabulary, which answered nothing for this term, could not be checked against a term it holds`
-    : `the live ${facet} vocabulary went unchecked`;
+  const unchecked =
+    status === 'multilingual'
+      ? `the multilingual ${facet} lookup went unchecked`
+      : status !== 'failed'
+        ? `the live ${facet} vocabulary, which answered nothing for this term, could not be checked against a term it holds`
+        : `the live ${facet} vocabulary went unchecked`;
   switch (failure.cause) {
     case 'budget_spent':
-      return `This server's own per-minute taxonomy budget is spent, so ${afterEmpty ? '' : 'nothing was sent to Open Food Facts and '}${unchecked}. ${listed} A lookup slot frees in about ${failure.retryAfter} s; retry then for an authoritative answer.`;
+      return `This server's own per-minute taxonomy budget is spent, so ${status === 'failed' ? 'nothing was sent to Open Food Facts and ' : ''}${unchecked}. ${listed} A lookup slot frees in about ${failure.retryAfter} s; retry then for an authoritative answer.`;
     case 'rate_limited':
       return `Open Food Facts is rate-limiting this server's taxonomy lookups (HTTP 429), so ${unchecked}. ${listed} ${failure.retryAfter === undefined ? 'Retry in about a minute for an authoritative answer.' : `Open Food Facts asked for a wait of ${failure.retryAfter} s; retry then for an authoritative answer.`}`;
     case 'unavailable':
@@ -706,10 +731,7 @@ export function brandTextIds(value: string): [string, ...string[]] {
   const keys = [...brandKeys(value)];
   if (name.includes('ʼ')) keys.push(...brandKeys(value.replaceAll('ʼ', "'")));
   const keyed = keys.flatMap((key) =>
-    [...new Set([key, key.replace(/σ/g, 'Σ').toLowerCase()])].flatMap((spelling) => [
-      spelling,
-      `xx:${spelling}`,
-    ]),
+    slugSpellings(key).flatMap((spelling) => [spelling, `xx:${spelling}`]),
   );
   const ids = new Set(keyed);
   for (const spelling of typedBrandNames(name, keys)) ids.add(`xx:${spelling}`);
@@ -856,7 +878,11 @@ const CHECK_OUT_OF_TIME: VocabularyCheck = {
  */
 type LiveAnswer =
   | { status: 'answered'; suggestions: LiveSuggestion[] }
-  | { status: 'failed' | 'unchecked' | 'silent'; failure: LookupFailure; message: string };
+  | {
+      status: 'failed' | 'unchecked' | 'silent' | 'multilingual';
+      failure: LookupFailure;
+      message: string;
+    };
 
 const errorMessage = (error: unknown): string =>
   error instanceof Error ? error.message : String(error);
@@ -903,9 +929,9 @@ export type TaxonomySearchResult = {
 
 export class TaxonomyService {
   /**
-   * Settled resolutions per facet and the value's accept-key `ids`; failed lookups are never
-   * stored. Keyed on every ID, not the normalized one alone: `EL:ΣΑΛΑΤΕΣ` and a typed `el:σαλατεσ`
-   * normalize alike, but only the first carries the final-ς ID an entry can confirm it by.
+   * Key on every candidate ID (including final ς) and the name used for exact matches.
+   * "lait!" and "lait" share a slug, but only the latter confirms the French name for milk.
+   * Failed lookups are never stored.
    */
   private readonly canonicalCache = new Map<string, CanonicalTag>();
   /** Live lookups in flight, keyed as `canonicalCache` is, removed once each settles. */
@@ -955,7 +981,7 @@ export class TaxonomyService {
     return await this.lookUp(
       facet,
       { trimmed, term, key },
-      `${facet}\u0000${key.ids.join('\u0000')}`,
+      JSON.stringify([facet, key.ids, key.name]),
       deadlineAt,
       ctx,
     );
@@ -1015,7 +1041,7 @@ export class TaxonomyService {
   }
 
   /**
-   * The live half of `canonicalizeTag`: one autocomplete lookup (`liveAnswer`), the accept rule
+   * The live half of `canonicalizeTag`: English and multilingual autocomplete, the accept rule
    * (`confirmedTag`) over the sample and its answer, and the cache write for a settled answer.
    */
   private async resolveLive(
@@ -1027,7 +1053,7 @@ export class TaxonomyService {
   ): Promise<CanonicalTag> {
     const { trimmed, term, key } = value;
     const { normalized } = key;
-    const answer = await this.liveAnswer(facet, term, deadlineAt, ctx);
+    const answer = await this.lookupTerm(facet, term, key, deadlineAt, ctx);
     if (answer.status !== 'answered') {
       const { failure } = answer;
       const details = {
@@ -1052,10 +1078,15 @@ export class TaxonomyService {
       return { value: normalized, resolution: 'normalized', reason: 'lookup_failed', ...failure };
     }
 
-    const confirmed = confirmedTag(key, sampleOf(facet), answer.suggestions);
+    const { confirmed, candidates } = answer;
     const resolved: CanonicalTag = confirmed
       ? { value: confirmed.id, resolution: 'vocabulary' }
-      : { value: normalized, resolution: 'normalized', reason: 'no_match' };
+      : {
+          value: normalized,
+          resolution: 'normalized',
+          reason: 'no_match',
+          ...(candidates && { candidates }),
+        };
 
     if (this.canonicalCache.size >= MAX_CANONICAL_CACHE_ENTRIES) {
       const oldest = this.canonicalCache.keys().next().value;
@@ -1063,6 +1094,39 @@ export class TaxonomyService {
     }
     this.canonicalCache.set(cacheKey, resolved);
     return resolved;
+  }
+
+  /** English wins. A browse also keeps English prefix matches before slicing its page. */
+  private async lookupTerm(
+    facet: LiveFacet,
+    term: string,
+    key: AcceptKey,
+    deadlineAt: number,
+    ctx: Context,
+    browse?: { offline: TaxonomyEntry[]; match: MatchTerm },
+  ) {
+    const english = await this.liveAnswer(facet, term, deadlineAt, ctx);
+    if (english.status !== 'answered') return english;
+    const confirmed = confirmedTag(key, sampleOf(facet), english.suggestions);
+    if (
+      confirmed ||
+      (browse &&
+        (browse.offline.length ||
+          english.suggestions.some((entry) => matchesLive(entry, browse.match))))
+    ) {
+      return { ...english, confirmed, candidates: undefined };
+    }
+    const fallback = await this.liveAnswer(facet, term, deadlineAt, ctx, true);
+    if (fallback.status !== 'answered') return { ...fallback, status: 'multilingual' as const };
+    const exact = new Map<string, LiveSuggestion>();
+    for (const entry of fallback.suggestions) {
+      if (comparableName(matchedText(entry)) === key.name) exact.set(entry.id, entry);
+    }
+    return {
+      ...fallback,
+      confirmed: exact.size === 1 ? exact.values().next().value : undefined,
+      candidates: exact.size > 1 ? [...exact.keys()] : undefined,
+    };
   }
 
   /**
@@ -1077,6 +1141,7 @@ export class TaxonomyService {
     term: string,
     deadlineAt: number,
     ctx: Context,
+    multilingual = false,
   ): Promise<LiveAnswer> {
     let suggestions: LiveSuggestion[];
     try {
@@ -1085,6 +1150,7 @@ export class TaxonomyService {
         term,
         ctx,
         deadlineAt - Date.now(),
+        multilingual,
       );
     } catch (error) {
       // A caller that went away ends the call as cancelled; only an upstream failure degrades.
@@ -1187,6 +1253,65 @@ export class TaxonomyService {
     return { status: answers ? 'answers' : 'silent' };
   }
 
+  /** Enrich only this page. A failed detail read must neither lose a tag nor change its rank. */
+  async withDetails(page: TaxonomySearchResult, ctx: Context): Promise<TaxonomySearchResult> {
+    if (!page.tags.length || page.total_in_facet !== undefined) return page;
+    const notice = (note: string) => [page.notice, note].filter(Boolean).join(' ');
+    let records: Record<string, unknown>;
+    try {
+      records = await this.off.taxonomyDetails(
+        page.facet,
+        page.tags.map((tag) => tag.id),
+        ctx,
+      );
+    } catch (error) {
+      if (ctx.signal.aborted || !(error instanceof McpError)) throw error;
+      const failure = lookupFailure(error);
+      const reason =
+        failure.cause === 'budget_spent'
+          ? 'taxonomy budget spent'
+          : failure.cause === 'rate_limited'
+            ? 'Open Food Facts rate limit'
+            : 'detail lookup unavailable';
+      const wait =
+        'retryAfter' in failure && failure.retryAfter !== undefined
+          ? ` after ${failure.retryAfter} s`
+          : ' later';
+      return { ...page, notice: notice(`Tag details unread (${reason}). Retry this page${wait}.`) };
+    }
+    const unread: string[] = [];
+    const tags = page.tags.map((tag) => {
+      const record = detailRecord.safeParse(records[tag.id]);
+      if (!record.success) {
+        unread.push(tag.id);
+        return tag;
+      }
+      const {
+        parents,
+        children,
+        additives_classes,
+        efsa_evaluation,
+        efsa_evaluation_overexposure_risk,
+      } = record.data;
+      const enriched = { ...tag };
+      if (parents) enriched.parents = parents;
+      if (children) enriched.children = children;
+      if (page.facet === 'additives') {
+        if (additives_classes)
+          enriched.additive_classes = additives_classes.split(',').map((value) => value.trim());
+        if (efsa_evaluation) enriched.efsa_evaluation = efsa_evaluation;
+        if (efsa_evaluation_overexposure_risk)
+          enriched.efsa_overexposure_risk = efsa_evaluation_overexposure_risk;
+      }
+      return enriched;
+    });
+    return {
+      ...page,
+      tags,
+      ...(unread.length && { notice: notice(`Tag details unread for ${unread.join(', ')}.`) }),
+    };
+  }
+
   /**
    * Resolve tags for a facet. With a search term, the live Open Food Facts vocabulary is queried
    * and its suggestions merged behind the embedded matches, led by the tag the term names
@@ -1260,7 +1385,7 @@ export class TaxonomyService {
      * so reading everything is what makes the match count below exact, up to the size a lookup
      * asks for.
      */
-    const answer = await this.liveAnswer(facet, term, deadlineAt, ctx);
+    const answer = await this.lookupTerm(facet, term, key, deadlineAt, ctx, { offline, match });
     if (answer.status !== 'answered') {
       const { failure, message } = answer;
       const details = { facet, term, cause: failure.cause, error: message };
@@ -1286,7 +1411,7 @@ export class TaxonomyService {
         tags,
         lookup_failed: true,
         ...(fallback.length > 0 && { matched_in_facet: fallback.length }),
-        notice: fallbackNotice(failure, facet, message, listed, answer.status !== 'failed'),
+        notice: fallbackNotice(failure, facet, message, listed, answer.status),
       };
     }
 
@@ -1313,11 +1438,13 @@ export class TaxonomyService {
     }
     const merged = confirmedFirst(
       [...offline.map(toTag), ...rankExactTagFirst(liveMatches, term)],
-      confirmedTag(key, embedded, answer.suggestions),
+      answer.confirmed,
       embedded,
     );
     const hint = NO_MATCH_HINT[facet];
     const caveats = [
+      answer.candidates &&
+        `Several tags match "${term}" exactly: ${answer.candidates.join(', ')}. Pass the intended tag ID.`,
       merged.length === 0 &&
         `No ${facet} tag matched "${term}" in the Open Food Facts vocabulary, which completes a term from the start of a tag's name or one of its synonyms: try fewer words, from the start of the name you mean ("hummus" rather than "hummus dip")${hint ? `; note also that ${hint}` : ''}.`,
       answer.suggestions.length >= MAX_AUTOCOMPLETE_SIZE &&

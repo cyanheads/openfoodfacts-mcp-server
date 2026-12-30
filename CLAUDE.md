@@ -213,13 +213,14 @@ src/
       mirror-text-query.ts              # A caller's query as the FTS5 match over the mirror's names index, or why only the text index can answer it
     openfoodfacts/
       openfoodfacts-service.ts          # Open Food Facts API client (HTTP, rate limiting, retry); reads the mirror first when one is ready
+      green-score.ts                    # World adjustments and French points shared by live and mirror reads
       packager-code.ts                  # Printed establishment marks and packager tag IDs
       user-agent.ts                     # Identifying User-Agent for product, price and mirror requests
       nutrition-sets.ts                 # Nutrition figures with their modifiers, and stored as-sold sets: choosing one for a prepared-only read
       text-search-langs.ts              # The languages a text search covers, shared by the text path and the mirror
       types.ts                          # Domain types
     openprices/
-      openprices-service.ts             # Price observations, pagination and independent request budget
+      openprices-service.ts             # Price observations and summaries, pagination and independent request budget
     taxonomy/
       name-spellings.ts                 # Store and brand spellings and query apostrophes
       taxonomy-service.ts               # Tag vocabulary — live resolution, offline sample, merge/fallback policy, tag-value canonicalization
@@ -235,7 +236,9 @@ src/
     tools/count-limit.ts                # Capped count inputs: served at the cap with a notice, or refused under OFF_CLAMP_LIMITS=false
     tools/read-source.ts                # How tool text names an answer's source (off_api / off_mirror) and the mirror freshness note
     tools/barcode-groups.ts             # Shared comparison and price lookup groups
+    tools/barcode-check-digit.ts        # GS1 mismatch guidance after a confirmed miss
     tools/nutriscore-components.ts       # Score breakdown and scoring class
+    tools/product-details.ts            # Packaging, earlier Nutri-Score and Green-Score evidence
     tools/record-metadata.ts            # Completeness, record dates and withdrawal status
     tools/search-facets.ts              # Grade and tag counts, uncertainty and text output
     tools/definitions/

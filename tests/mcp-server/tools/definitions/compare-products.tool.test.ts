@@ -339,6 +339,29 @@ describe('off_compare_products', () => {
     expect(nutella?.energy_kcal_100g).toBe(539);
   });
 
+  it.each([true, false])(
+    'marks only ordinary misses with mismatched check digits (mixed batch %s)',
+    async (mixed) => {
+      mockGetProductFields
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce(mixed ? liveRead({ product_name: 'Recorded' }) : null);
+      const result = await runToolContract(offCompareProductsTool, {
+        barcodes: ['3017620422004', '03017620422004', '9876543219848', '1234567890123'],
+      });
+      const data = offCompareProductsTool.output.parse(result.structuredContent);
+      expect(data.products.map((row) => row.check_digit_valid)).toEqual([
+        false,
+        undefined,
+        mixed ? undefined : false,
+      ]);
+      expect(data.succeeded).toBe(mixed ? 1 : 0);
+      expect(contractText(result)).toContain('GS1 check digit');
+      expect(contractText(result)).toContain('3017620422004');
+      expect(mockGetProductFields).toHaveBeenCalledTimes(3);
+    },
+  );
+
   it('marks missing barcodes as not_found without throwing', async () => {
     mockGetProductFields
       .mockResolvedValueOnce(
@@ -2725,7 +2748,6 @@ describe('off_compare_products', () => {
       for (const modifier of ['"~"', '"<"', '"≤"', '">"', '"≥"']) {
         expect(row.modifiers.description).toContain(modifier);
       }
-      expect(row.modifiers.description).toContain('mirror_fields_unread');
       expect(prepared.modifiers.description).toContain("the row's own modifiers");
       // Spelled as off_get_product spells a nutrient, never as the figure's own field.
       for (const modifiers of [row.modifiers, prepared.modifiers]) {
@@ -3409,25 +3431,15 @@ describe('off_compare_products', () => {
       expect(row.ecoscore_score.description).toContain('100');
       for (const field of [row.nutriscore_score, row.ecoscore_score]) {
         expect(field.description).toMatch(/never derived from/);
-        expect(field.description).toContain('mirror_fields_unread');
       }
       expect(offCompareProductsTool.description).toMatch(/points/);
     });
 
-    describe('a row the local copy holds from before it stored the points', () => {
-      const UNREAD = {
-        fields: ['nutriscore_score', 'ecoscore_score'],
-        outcome: 'skipped',
-      } as const;
-      const NOTE =
-        "nutriscore_score and ecoscore_score are absent because they were not read, not because Open Food Facts lacks them: this server's local copy of this product predates them, and no live read was sent for them; off_get_product reads them for this barcode.";
-      const FOOTER_UNREAD =
-        '*Data: Open Food Facts (ODbL 1.0) — crowd-sourced. "N/A" = not yet entered; unread fields = not read.*';
-
-      it('serves the row without the points, naming them unread on both surfaces', async () => {
+    describe('scores from the local copy', () => {
+      it('shows stored grades without points on both surfaces', async () => {
         const { nutriscore_score: _n, ecoscore_score: _e, ...stored } = BARILLA;
         mockGetProductFields
-          .mockResolvedValueOnce({ ...mirrorRead(stored), unread: UNREAD })
+          .mockResolvedValueOnce(mirrorRead(stored))
           .mockResolvedValueOnce(liveRead(BANZA));
 
         const result = await runToolContract(offCompareProductsTool, {
@@ -3440,21 +3452,16 @@ describe('off_compare_products', () => {
           source: 'off_mirror',
           nutriscore_grade: 'b',
           ecoscore_grade: 'a',
-          mirror_fields_unread: NOTE,
         });
         expect(rows[0]).not.toHaveProperty('nutriscore_score');
         expect(rows[0]).not.toHaveProperty('ecoscore_score');
-        expect(rows[1]).not.toHaveProperty('mirror_fields_unread');
+        expect(rows[0]).not.toHaveProperty('mirror_fields_unread');
         const text = contractText(result);
         expect(scoreCells(text)).toEqual([
           ['b', 'a'],
           ['a (-8)', 'unknown'],
         ]);
-        const lines = text.split('\n');
-        const at = lines.indexOf('**Unread fields:**');
-        expect(at).toBeGreaterThan(-1);
-        expect(lines[at - 1]?.startsWith('**Source:**')).toBe(true);
-        expect(lines.slice(at + 1, at + 3)).toEqual([`- 0076808003888: ${NOTE}`, FOOTER_UNREAD]);
+        expect(text).not.toContain('**Unread fields:**');
       });
 
       it('keeps the plain footer and no unread list when no row lacks a field', async () => {
@@ -3475,10 +3482,10 @@ describe('off_compare_products', () => {
         );
       });
 
-      it('describes mirror_fields_unread in off_get_product’s terms', () => {
-        const row = offCompareProductsTool.output.shape.products.element.shape;
-        expect(row.mirror_fields_unread.description).toContain('source is "off_mirror"');
-        expect(row.mirror_fields_unread.description).toContain('not read rather than not entered');
+      it('exposes no reader version note in the schema', () => {
+        expect(offCompareProductsTool.output.shape.products.element.shape).not.toHaveProperty(
+          'mirror_fields_unread',
+        );
       });
     });
   });

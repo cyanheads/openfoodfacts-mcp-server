@@ -13,7 +13,7 @@ const code = '3017620422003';
 const request = { page: 1, page_size: 20 };
 const fetchPage = vi.fn<typeof fetch>();
 const lookup = (signal = new AbortController().signal) =>
-  getOpenPricesService()(code, request, signal);
+  getOpenPricesService().page({ product_code: code }, request, signal);
 
 beforeEach(() => {
   vi.stubGlobal('fetch', fetchPage.mockReset());

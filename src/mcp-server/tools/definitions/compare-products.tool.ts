@@ -5,6 +5,7 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
+import { hasCheckDigitMismatch } from '@/mcp-server/tools/barcode-check-digit.js';
 import {
   BARCODE_CAP,
   barcodeAliases,
@@ -16,7 +17,6 @@ import {
   mirrorSnapshotTrailer,
   type SourceGroup,
   sourcesLine,
-  unreadFieldsNote,
 } from '@/mcp-server/tools/read-source.js';
 import {
   completenessScore,
@@ -24,7 +24,6 @@ import {
   withdrawalFields,
   withdrawalLine,
 } from '@/mcp-server/tools/record-metadata.js';
-import { UNREAD_MODIFIERS } from '@/services/mirror/record-builder.js';
 import {
   applyAsSoldSelection,
   holdsOnlyPreparedFigures,
@@ -37,7 +36,6 @@ import {
   SISTER_DATABASES,
   SisterProductError,
   type StoredAsSoldRead,
-  type UnreadFields,
 } from '@/services/openfoodfacts/openfoodfacts-service.js';
 import type { RawNutriments, RawProduct } from '@/services/openfoodfacts/types.js';
 import { mdInline } from '@/utils/markdown.js';
@@ -51,11 +49,11 @@ const COMPARE_FIELDS =
 
 /** The `nutriscore_score` output field's description, one for both product tools. */
 export const NUTRISCORE_POINTS_DESCRIPTION =
-  'Nutri-Score points behind nutriscore_grade; lower is better. They rank products of one kind only: beverages, and fats, oils, nuts, and seeds, have their own grade thresholds. Absent when none was computed (points are never derived from the grade) or mirror_fields_unread names it.';
+  'Nutri-Score points behind nutriscore_grade; lower is better. They rank products of one kind only: beverages, and fats, oils, nuts, and seeds, have their own grade thresholds. Absent when none was computed (points are never derived from the grade).';
 
 /** The `ecoscore_score` output field's description, one for both product tools. */
 export const GREEN_SCORE_POINTS_DESCRIPTION =
-  'Green-Score points behind ecoscore_grade: the world score, higher meaning lower environmental impact ("a" from 75, "a-plus" from 90); bonuses can take it past 100. Absent when Open Food Facts computed none (it is never derived from the grade) or mirror_fields_unread names it.';
+  'Green-Score points behind ecoscore_grade: the world score, higher meaning lower environmental impact ("a" from 75, "a-plus" from 90); bonuses can take it past 100. Absent when Open Food Facts computed none (it is never derived from the grade).';
 
 /**
  * A grade as the text shows it, with the points behind it when the read carried them: `b (1)`.
@@ -77,7 +75,7 @@ export function figureText(value: number, modifier: string | undefined): string 
 
 /** What a `modifiers` entry means, and what a missing one does: one wording for both product tools. */
 export const MODIFIERS_MEANING =
-  '"~" means about: entered that way, traces recorded as 0, estimated, or computed from other figures. "<", "≤", ">", and "≥" are bounds from the label, so the figure is the limit and not the amount. A figure with no entry is as entered, and the map is absent when no figure has one, unless mirror_fields_unread names it.';
+  '"~" means about: entered that way, traces recorded as 0, estimated, or computed from other figures. "<", "≤", ">", and "≥" are bounds from the label, so the figure is the limit and not the amount. A figure with no entry is as entered, and the map is absent when no figure has one.';
 
 /**
  * Most distinct barcodes one call fetches. More, up to the input's hard ceiling, are listed in
@@ -171,6 +169,7 @@ type CompareRow = NutritionFigures &
     brands?: string;
     found: boolean;
     product_type?: SisterProductError['productType'];
+    check_digit_valid?: false;
     nutriscore_grade?: string;
     nutriscore_score?: number;
     nova_group?: number;
@@ -181,7 +180,6 @@ type CompareRow = NutritionFigures &
     stored_as_sold?: StoredAsSold;
     source?: ReadSource['source'];
     mirror_as_of?: string;
-    mirror_fields_unread?: string;
   };
 
 /**
@@ -405,24 +403,6 @@ export function storedAsSoldSchema(subject: string) {
 }
 
 /**
- * The fields a mirror row predates, as its note names them after the row's stored as-sold set was
- * settled. Every row keeps its stored sets whole, modifiers included, so when one supplied the
- * as-sold fields their modifiers were read, and only the prepared figures' were not.
- */
-export function unreadBesideStoredSet(
-  unread: UnreadFields,
-  storedAsSold: StoredAsSold | undefined,
-): UnreadFields {
-  if (storedAsSold?.status !== 'read') return unread;
-  return {
-    ...unread,
-    fields: unread.fields.map((field) =>
-      field === UNREAD_MODIFIERS ? `${field} for the prepared figures` : field,
-    ),
-  };
-}
-
-/**
  * Reasons whose declared contract says a repeat of the same request can succeed. `upstream_rejected`
  * is the one that cannot — the tool's own contract for it says the request will be refused again —
  * so an all-rejected batch is never told to wait and retry.
@@ -513,10 +493,7 @@ function sourceGroups(
   return groups;
 }
 
-/**
- * Build a comparison row from a raw product, the read it came from (its source, and the fields a
- * mirror row predates and so lacks), and how its stored as-sold read went when one ran.
- */
+/** Build a comparison row from a product, its source and any stored as-sold read. */
 function buildCompareRow(
   barcode: string,
   raw: RawProduct,
@@ -543,15 +520,7 @@ function buildCompareRow(
   }
   if (storedAsSold) row.stored_as_sold = storedAsSold;
   row.source = from.source;
-  if (from.source === 'off_mirror') {
-    row.mirror_as_of = from.mirrorAsOf;
-    if (from.unread) {
-      row.mirror_fields_unread = unreadFieldsNote(
-        unreadBesideStoredSet(from.unread, storedAsSold),
-        from.mirrorAsOf,
-      );
-    }
-  }
+  if (from.source === 'off_mirror') row.mirror_as_of = from.mirrorAsOf;
 
   return row;
 }
@@ -587,6 +556,12 @@ export const offCompareProductsTool = tool('off_compare_products', {
             found: z
               .boolean()
               .describe('False if Open Food Facts has no food record for this barcode.'),
+            check_digit_valid: z
+              .literal(false)
+              .optional()
+              .describe(
+                'The first spelling has 12–14 digits and failed the GS1 check after an ordinary miss. Reread all digits.',
+              ),
             product_type: z
               .enum(['beauty', 'petfood', 'product'])
               .optional()
@@ -648,12 +623,6 @@ export const offCompareProductsTool = tool('off_compare_products', {
               .optional()
               .describe(
                 'ISO 8601 time up to which the local copy reflects every product contributed or edited on Open Food Facts. Present only when source is "off_mirror".',
-              ),
-            mirror_fields_unread: z
-              .string()
-              .optional()
-              .describe(
-                'Present when source is "off_mirror" and the local copy predates fields a comparison reads (such as nutriscore_score); names those fields, which are not read rather than not entered — off_get_product reads them.',
               ),
           })
           .describe(
@@ -761,11 +730,8 @@ export const offCompareProductsTool = tool('off_compare_products', {
     const { selected, aliases, unprocessed } = groupBarcodes(input.barcodes);
     const compared = selected.map(({ barcode }) => barcode);
 
-    // A row the local copy holds from before it stored a compared field is served as it is, the
-    // field named unread, rather than read live: a reload rewrites rows over hours, and reading each
-    // such barcode live would spend the product budget the copy exists to spare.
     const settlements = await Promise.allSettled(
-      compared.map((barcode) => svc.getProductFields(barcode, COMPARE_FIELDS, ctx, 'serve_row')),
+      compared.map((barcode) => svc.getProductFields(barcode, COMPARE_FIELDS, ctx)),
     );
 
     /*
@@ -817,7 +783,11 @@ export const offCompareProductsTool = tool('off_compare_products', {
       const followUp = followUps[i];
       const read = followUp?.status === 'fulfilled' ? followUp.value : undefined;
       if (!productRead) {
-        products.push({ barcode, found: false });
+        products.push({
+          barcode,
+          found: false,
+          ...(hasCheckDigitMismatch(barcode) && { check_digit_valid: false as const }),
+        });
         not_found.push(barcode);
       } else {
         const settled = read && settleStoredAsSold(barcode, productRead.product, read);
@@ -882,6 +852,11 @@ export const offCompareProductsTool = tool('off_compare_products', {
     );
     if (ordinary.length > 0) {
       lines.push(`**Not found:** ${ordinary.join(', ')} (not yet entered in Open Food Facts)\n`);
+      const mismatches = result.products
+        .filter((row) => row.check_digit_valid === false)
+        .map((row) => row.barcode);
+      if (mismatches.length)
+        lines.push(`**GS1 check digit mismatch:** ${mismatches.join(', ')}. Reread all digits.\n`);
     }
     if (sisters.length) {
       const listed = result.products.flatMap(({ barcode, product_type }) =>
@@ -1015,20 +990,11 @@ export const offCompareProductsTool = tool('off_compare_products', {
     // Scoped rather than dropped when an "as prepared" table prints: Scores keeps its N/As even
     // when no as-sold table does.
     const naScope = `${sisters.length ? ' for food records' : ''}${asPrepared.length > 0 ? ' outside the "as prepared" table' : ''}`;
-    // The rows' sources, one line for the whole comparison, close the answer above its footer,
-    // with the fields rows the local copy predates lack. Those are missing because they were not
-    // read, so the footer's claim narrows to exclude them.
     const [firstSource, ...otherSources] = sourceGroups(result.products);
-    const unread = found.flatMap((p) =>
-      p.mirror_fields_unread === undefined
-        ? []
-        : [`- ${p.barcode}: ${mdInline(p.mirror_fields_unread)}`],
-    );
     lines.push(
       '',
       ...(firstSource ? [sourcesLine([firstSource, ...otherSources])] : []),
-      ...(unread.length > 0 ? ['**Unread fields:**', ...unread] : []),
-      `*Data: Open Food Facts (ODbL 1.0) — crowd-sourced. "N/A"${naScope} = not yet entered${unread.length > 0 ? '; unread fields = not read' : ''}.*`,
+      `*Data: Open Food Facts (ODbL 1.0) — crowd-sourced. "N/A"${naScope} = not yet entered.*`,
     );
 
     return [{ type: 'text' as const, text: lines.join('\n') }];

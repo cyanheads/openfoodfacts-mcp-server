@@ -1,5 +1,5 @@
 /**
- * @fileoverview One bounded Open Prices page per product, with an independent request budget.
+ * @fileoverview Open Prices pages and summaries share a rolling request budget.
  * @module services/openprices/openprices-service
  */
 
@@ -19,10 +19,27 @@ const Page = z.object({
 
 const InvalidPage = z.object({ detail: z.literal('Invalid page.') });
 const label = z.string().nullish();
+const Statistics = z.union([
+  z.object({
+    price__count: z.literal(0),
+    price__min: z.null(),
+    price__max: z.null(),
+    price__avg: z.null(),
+  }),
+  z
+    .object({
+      price__count: z.int().positive(),
+      price__min: z.number(),
+      price__max: z.number(),
+      price__avg: z.number(),
+    })
+    .refine((row) => row.price__min <= row.price__max),
+]);
 
 // Project only fields about the observation, shop and package. Never forward nested records.
 const Observation = z.object({
-  product_code: z.string(),
+  type: z.unknown().optional(),
+  product_code: label,
   price: z.number(),
   currency: label,
   date: z.iso.date().nullish(),
@@ -47,11 +64,25 @@ const Observation = z.object({
     .nullish(),
 });
 
-interface PriceQuery {
+const CategoryFields = z.object({
+  type: z.literal('CATEGORY').nullish(),
+  category_tag: z.string(),
+  origins_tags: z.array(z.string()).nullish(),
+  labels_tags: z.array(z.string()).nullish(),
+});
+
+type Target = { product_code: string } | { category_tag: string };
+
+interface Filters {
   country_code?: string | undefined;
+  currency?: string | undefined;
   date_from?: string | undefined;
+}
+
+interface PriceQuery extends Filters {
   page: number;
   page_size: number;
+  sort_by?: 'date' | 'price' | undefined;
 }
 
 function failure(
@@ -61,7 +92,7 @@ function failure(
   return { status: 'failed' as const, reason, ...(retryAfter !== undefined && { retryAfter }) };
 }
 
-function readPage(body: unknown, code: string, query: PriceQuery) {
+function readPage(body: unknown, target: Target, query: PriceQuery) {
   const envelope = Page.safeParse(body);
   if (!envelope.success) return failure('upstream_error');
   const { page, size, total, pages, items } = envelope.data;
@@ -77,8 +108,15 @@ function readPage(body: unknown, code: string, query: PriceQuery) {
 
   const observations = items.flatMap((item) => {
     const parsed = Observation.safeParse(item);
-    if (!parsed.success || parsed.data.product_code !== code) return [];
+    if (!parsed.success) return [];
     const row = parsed.data;
+    let category: z.infer<typeof CategoryFields> | undefined;
+    if ('category_tag' in target) {
+      if (row.product_code != null) return [];
+      category = CategoryFields.safeParse(item).data;
+      if (category?.category_tag !== target.category_tag) return [];
+    } else if (row.product_code !== target.product_code || row.type === 'CATEGORY') return [];
+    if (query.currency && row.currency !== query.currency) return [];
     const { location, product } = row;
     const country = location?.osm_address_country_code;
     if (query.country_code && country?.toUpperCase() !== query.country_code) return [];
@@ -100,6 +138,8 @@ function readPage(body: unknown, code: string, query: PriceQuery) {
           amount_before_discount: row.price_without_discount,
         }),
         ...(row.price_per && { price_per: row.price_per }),
+        ...(category?.origins_tags && { origins_tags: category.origins_tags }),
+        ...(category?.labels_tags && { labels_tags: category.labels_tags }),
         ...(store && { store }),
         ...(location?.osm_address_city && { city: location.osm_address_city }),
         ...(country && { country_code: country }),
@@ -122,7 +162,7 @@ function readPage(body: unknown, code: string, query: PriceQuery) {
 function createService({ baseUrl, requestsPerMinute }: ReturnType<typeof getPricesConfig>) {
   const recent: number[] = [];
   const endpoint = `${baseUrl.replace(/\/+$/, '')}/api/v1/prices`;
-  return async (code: string, query: PriceQuery, signal: AbortSignal) => {
+  async function request(url: URL, signal: AbortSignal) {
     signal.throwIfAborted();
     const now = Date.now();
     while (recent[0] !== undefined && recent[0] <= now - 60_000) recent.shift();
@@ -130,16 +170,7 @@ function createService({ baseUrl, requestsPerMinute }: ReturnType<typeof getPric
     if (oldest !== undefined && recent.length >= requestsPerMinute) {
       return failure('rate_limited', Math.ceil((oldest + 60_000 - now) / 1000));
     }
-    const url = new URL(endpoint);
-    url.searchParams.set('product_code', code);
-    url.searchParams.set('order_by', '-date,-id');
-    url.searchParams.set('page', String(query.page));
-    url.searchParams.set('size', String(query.page_size));
-    if (query.country_code)
-      url.searchParams.set('location__osm_address_country_code', query.country_code);
-    if (query.date_from) url.searchParams.set('date__gte', query.date_from);
-
-    // One request buys one page. A retry would spend a sibling's slot.
+    // A retry would spend a sibling's slot.
     recent.push(now);
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(20_000)]);
     let body: unknown;
@@ -174,12 +205,47 @@ function createService({ baseUrl, requestsPerMinute }: ReturnType<typeof getPric
       return failure('upstream_error');
     }
     signal.throwIfAborted();
-    if (response.status === 404) {
-      return InvalidPage.safeParse(body).success
-        ? { status: 'past_end' as const }
-        : failure('upstream_rejected');
-    }
-    return readPage(body, code, query);
+    return { status: response.status, body };
+  }
+
+  function filter(url: URL, query: Filters) {
+    if (query.country_code)
+      url.searchParams.set('location__osm_address_country_code', query.country_code);
+    if (query.date_from) url.searchParams.set('date__gte', query.date_from);
+    if (query.currency) url.searchParams.set('currency', query.currency);
+  }
+
+  return {
+    async page(target: Target, query: PriceQuery, signal: AbortSignal) {
+      const url = new URL(endpoint);
+      if ('product_code' in target) url.searchParams.set('product_code', target.product_code);
+      else url.searchParams.set('category_tag', target.category_tag);
+      url.searchParams.set('order_by', query.sort_by === 'price' ? 'price,-date,-id' : '-date,-id');
+      url.searchParams.set('page', String(query.page));
+      url.searchParams.set('size', String(query.page_size));
+      filter(url, query);
+      const result = await request(url, signal);
+      if (result.status === 'failed') return result;
+      if (result.status === 404) {
+        return InvalidPage.safeParse(result.body).success
+          ? { status: 'past_end' as const }
+          : failure('upstream_rejected');
+      }
+      return readPage(result.body, target, query);
+    },
+    async summary(code: string, query: Filters & { currency: string }, signal: AbortSignal) {
+      const url = new URL(`${endpoint}/stats`);
+      url.searchParams.set('product_code', code);
+      filter(url, query);
+      url.searchParams.set('duplicate_of__isnull', 'true');
+      const result = await request(url, signal);
+      if (result.status === 'failed') return result;
+      if (result.status === 404) return failure('upstream_rejected');
+      const stats = Statistics.safeParse(result.body);
+      if (!stats.success) return failure('upstream_error');
+      const { price__count: count, price__min: min, price__max: max, price__avg: avg } = stats.data;
+      return { status: 'ok' as const, count, ...(min !== null && { min, max, avg }) };
+    },
   };
 }
 
